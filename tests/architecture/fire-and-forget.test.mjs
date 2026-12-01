@@ -98,8 +98,8 @@ function chainsCatch(lines, index) {
 export function discardedWiringTicket(lines, index) {
 	// Allow optional chaining and optional calls: void tickets?.foo?.(x);
 	if (/\bvoid\s+[A-Za-z_$][\w$]*[\w$?.]*\s*\(/.test(lines[index])) return !chainsCatch(lines, index);
-	// Ticket call, possibly optional-chained: tickets?.fooTicket?.(x);
-	if (!/^\s*(?:await\s+)?[A-Za-z_$][\w$]*(?:\?\.[\w$]+)*[\w$]*Ticket[\w$?.]*\s*\(/.test(lines[index])) return false;
+	// Ticket call, possibly optional-chained: tickets?.fooTicket?.(x) OR tickets.fooTicket(x);
+	if (!/^\s*(?:await\s+)?[A-Za-z_$][\w$.?]*Ticket[\w$?.]*\s*\(/.test(lines[index])) return false;
 	if (/^\s*await\b/.test(lines[index])) return false;
 	if (/\.catch\s*\(/.test(lines[index])) return false;
 	return startsStatement(lines, index) && !chainsCatch(lines, index);
@@ -169,8 +169,11 @@ test("T-021: multi-line station chains and optional-chaining wiring", () => {
 	expect(consumedTicketResult(one("this.#tickets.runStage(x)\n\t.then(f);"), 0)).toBe(true);
 	expect(consumedTicketResult(one("this.#tickets.runStage(x)\n\t.finally(f);"), 0)).toBe(true);
 	expect(consumedTicketResult(one("this.#tickets.runStage(x);"), 0)).toBe(false);
-	// Optional chaining wiring
+	// Optional-chained wiring ticket (no .catch → discarded)
 	expect(discardedWiringTicket(one("tickets?.fooTicket?.(x);"), 0)).toBe(true);
 	expect(discardedWiringTicket(one("tickets?.fooTicket?.(x).catch(f);"), 0)).toBe(false);
 	expect(discardedWiringTicket(one("await tickets?.fooTicket?.(x);"), 0)).toBe(false);
+	// Plain-dot wiring ticket (no .catch → discarded)
+	expect(discardedWiringTicket(one("tickets.fooTicket(x);"), 0)).toBe(true);
+	expect(discardedWiringTicket(one("detach(tickets.fooTicket(x), fail);"), 0)).toBe(false);
 });
