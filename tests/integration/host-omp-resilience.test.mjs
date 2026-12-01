@@ -114,6 +114,19 @@ describe("corrupt board quarantine", () => {
 		});
 	}
 
+	test("legacy card timeout restores without quarantine", async () => {
+		const cwd = tmp();
+		mkdirSync(path.join(cwd, ".kanban"));
+		writeFileSync(path.join(cwd, ".kanban", "board.json"), JSON.stringify({
+			version: 1, triage: [], cards: [], limits: { cardTimeoutMs: 900000 },
+		}));
+		const host = pi({ sendUserMessage() {} });
+		wireExtension(host, {}, { cwd, runSubprocess: async () => ({}) });
+		await host.emit("session_start", {}, { cwd, hasUI: false, sessionManager: {}, agent: { id: "main" } });
+		expect(readdirSync(path.join(cwd, ".kanban")).some((n) => n.includes("corrupt"))).toBe(false);
+		expect(snapshot().some((r) => r.domain === "restore")).toBe(false);
+	});
+
 	test("missing board.json is a clean fresh start with no quarantine", async () => {
 		const cwd = tmp();
 		const host = pi({ sendUserMessage() {} });

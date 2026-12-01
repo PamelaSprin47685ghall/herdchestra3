@@ -529,9 +529,12 @@ describe("Crash recovery & usage-limit circuit breaker", () => {
 		h.station.executePropose(c2.id, s2.epoch, { items: [{ title: "Side", body: "Needs review" }] });
 		h.station.claimWakeBatch(h.wakes[0].wakeEpoch);
 
-		const serialized = h.station.serializedBoard();
+		const legacy = JSON.parse(h.station.serializedBoard());
+		legacy.limits.cardTimeoutMs = 900000;
+		const serialized = JSON.stringify(legacy);
 		const parsed = deserializeBoard(serialized);
 		expect(parsed.ok).toBe(true);
+		expect(parsed.state.limits).not.toHaveProperty("cardTimeoutMs");
 		expect(parsed.recoveredCardIds.sort()).toEqual([c1.id, c2.id].sort());
 
 		const restoredC1 = parsed.state.cards.find((c) => c.id === c1.id);

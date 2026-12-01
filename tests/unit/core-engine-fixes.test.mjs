@@ -9,6 +9,7 @@ import {
 	summarizeContextUsage,
 } from "../../src/station/domain/context-usage.mjs";
 import { DEFAULT_LIMITS, normalizeLimits } from "../../src/station/domain/card-fsm.mjs";
+import { buildStewardSystemPrompt, buildWorkerPrompt } from "../../src/station/domain/prompts.mjs";
 import { createPersistTicket } from "../../src/tickets/persist-ticket.mjs";
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
@@ -70,58 +71,32 @@ describe("persist ticket revision fence", () => {
 	});
 });
 
-describe("per-card wall-clock timeout", () => {
-	test("limit sanitizing", () => {
-		expect(DEFAULT_LIMITS.cardTimeoutMs).toBe(900_000);
-		expect(normalizeLimits({ cardTimeoutMs: 50 }).cardTimeoutMs).toBe(50);
-		expect(normalizeLimits({ cardTimeoutMs: -1 }).cardTimeoutMs).toBe(900_000);
-		expect(normalizeLimits({ cardTimeoutMs: Infinity }).cardTimeoutMs).toBe(900_000);
-	});
-
-	test("hung runner is aborted, slot freed, card blocked with CARD_TIMEOUT triage; late resolve fenced", async () => {
-		const runs = [];
-		const resolvers = [];
+describe("card execution without a wall-clock limit", () => {
+	test("legacy timeout limit is ignored and a delayed card completes", async () => {
+		expect(normalizeLimits({ cardTimeoutMs: 1 })).toEqual(DEFAULT_LIMITS);
+		let run;
+		let resolve;
 		const engine = createEngine({
-			limits: { cardTimeoutMs: 50, maxConcurrent: 1 },
+			limits: { cardTimeoutMs: 1, maxConcurrent: 1 },
 			coalesceWakeMs: 1000,
-			host: {
-				task: {
-					run: (spec) => {
-						runs.push(spec);
-						return new Promise((resolve) => {
-							resolvers.push(resolve);
-							if (spec.cardId === "K-002") spec.signal.addEventListener("abort", () => {}, { once: true });
-						});
-					},
-				},
-			},
+			host: { task: { run: (spec) => { run = spec; return new Promise((r) => { resolve = r; }); } } },
 		});
 		const st = engine.station;
-		const t0 = st.onUserPrompt("go").triageItem.id;
-		st.executeTriageApply({ consume: [t0], emit: [card("A"), card("B")] });
-		expect(runs.length).toBe(1);
-		expect(runs[0].timeoutMs).toBe(50);
-		const started = Date.now();
-		await tick(120);
-		expect(runs[0].signal.aborted).toBe(true);
-		expect(runs[0].signal.reason?.code).toBe("CARD_TIMEOUT");
-		expect(Date.now() - started).toBeGreaterThanOrEqual(45);
-		const snap = st.snapshot();
-		const a = snap.cards.find((c) => c.title === "A");
-		expect(a.column).toBe("blocked");
-		const b = snap.cards.find((c) => c.title === "B");
-		expect(runs.length).toBeGreaterThanOrEqual(2); // freed slot lets B start
-		expect(["in-progress", "blocked"]).toContain(b.column);
-		const blocker = snap.triage.find((t) => t.kind === "blocker" && t.fromCardId === a.id);
-		expect(blocker.title).toContain("CARD_TIMEOUT");
-		expect(blocker.body).toContain("CARD_TIMEOUT");
-		const epoch = a.epoch;
-		const revBefore = st.revision();
-		resolvers[0]({ ok: true, text: "late" });
+		const id = st.onUserPrompt("go").triageItem.id;
+		st.executeTriageApply({ consume: [id], emit: [card("A")] });
+		await tick(30);
+		expect(run.signal.aborted).toBe(false);
+		expect(st.snapshot().cards[0].column).toBe("in-progress");
+		resolve({ ok: true, text: "done" });
 		await tick(10);
-		expect(st.snapshot().cards.find((c) => c.id === a.id).column).toBe("blocked");
-		expect(st.snapshot().cards.find((c) => c.id === a.id).epoch).toBe(epoch);
-		expect(st.revision()).toBeGreaterThanOrEqual(revBefore);
+		expect(st.snapshot().cards[0].column).toBe("done");
+	});
+
+	test("sizing and patience guidance is steward-only", () => {
+		const prompt = buildStewardSystemPrompt();
+		expect(prompt).toContain("one fresh context window");
+		expect(prompt).toContain("do not complain or cancel merely because it is slow");
+		expect(buildWorkerPrompt({ ...card("A"), id: "K-001", scope: [] }, null)).not.toContain("wall-clock kill");
 	});
 });
 

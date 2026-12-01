@@ -33,7 +33,6 @@ export const DEFAULT_LIMITS = Object.freeze({
 	maxRevisions: 2,
 	maxNudges: 2,
 	maxConcurrent: 3,
-	cardTimeoutMs: 900_000,
 });
 
 function positiveInt(value, fallback, min = 1) {
@@ -50,7 +49,6 @@ export function normalizeLimits(raw = {}) {
 		maxRevisions: positiveInt(src.maxRevisions, DEFAULT_LIMITS.maxRevisions, 0),
 		maxNudges: positiveInt(src.maxNudges, DEFAULT_LIMITS.maxNudges, 0),
 		maxConcurrent: positiveInt(src.maxConcurrent, DEFAULT_LIMITS.maxConcurrent, 1),
-		cardTimeoutMs: positiveInt(src.cardTimeoutMs, DEFAULT_LIMITS.cardTimeoutMs, 1),
 	});
 }
 
@@ -514,10 +512,7 @@ export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, no
 	}
 
 	const text = trimOrNull(outcome?.text);
-	const timedOut = outcome?.timedOut === true;
-	const errorText = timedOut
-		? `CARD_TIMEOUT: stage "${stage}" of ${card.id} exceeded the ${outcome?.timeoutMs ?? state.limits.cardTimeoutMs}ms wall-clock limit.`
-		: trimOrNull(outcome?.error);
+	const errorText = trimOrNull(outcome?.error);
 	const cleanExit = Boolean(outcome?.ok) && !outcome?.aborted && !errorText;
 
 	// Worker exited normally without calling kanban_finish:
@@ -550,7 +545,7 @@ export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, no
 		kind: "blocker",
 		fromCardId: card.id,
 		gen: card.gen,
-		title: `[Blocked: ${timedOut ? "CARD_TIMEOUT" : `${stage} exit`}] ${card.title}`,
+		title: `[Blocked: ${stage} exit] ${card.title}`,
 		body: reason,
 		scope: [...card.scope],
 		presented: false,

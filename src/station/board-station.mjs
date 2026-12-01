@@ -252,7 +252,6 @@ export class BoardStation {
 				readOnly: isVerify,
 				model: isVerify ? (launch.card.verifierModel ?? launch.card.model) : launch.card.model,
 				signal: controller.signal,
-				timeoutMs: this.#state.limits.cardTimeoutMs,
 			});
 		}
 		return stageSpecs;
@@ -718,8 +717,7 @@ export class BoardStation {
 
 		this.#recordUsage(cardId, epoch, slot, rawResult);
 
-		const timedOut = rawResult?.timedOut === true;
-		const sessionErr = timedOut ? null : extractSessionError(rawResult);
+		const sessionErr = extractSessionError(rawResult);
 		// Usage-limit circuit breaker fires even if the stage exited with a swallowed error.
 		if (!slot?.cancelled && sessionErr && isUsageLimitError(sessionErr)) {
 			return this.#triggerGlobalPause(`Provider usage limit detected: ${sessionErr}`, {
@@ -739,8 +737,6 @@ export class BoardStation {
 					aborted: Boolean(rawResult?.aborted),
 					text: rawResult?.text ?? null,
 					error: sessionErr,
-					timedOut,
-					timeoutMs: rawResult?.timeoutMs,
 				},
 				now,
 			});

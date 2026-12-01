@@ -38,6 +38,8 @@ export function buildStewardSystemPrompt() {
 		"- Use `kanban_triage_apply({ consume, emit, note })` to atomically consume triage items and emit 0..N vertical `todo` cards:",
 		"  * Pure chat / acknowledgment / dismiss 'much ado about nothing' -> `emit: []` and reply to user if ready.",
 		"  * Cohesive work -> emit 1 vertical card (Worker reads, edits, tests end-to-end). Only split into parallel cards for genuinely orthogonal subproblems.",
+		"  * Right-size each card before dispatch: one fresh context window should be enough to implement and verify it cleanly. Split when context, ownership, or verification boundaries justify it; avoid context bloat that degrades work, but do not over-split cohesive work.",
+		"  * Once dispatched, a card has no wall-clock kill. Be patient: do not complain or cancel merely because it is slow.",
 		"  * Light investigation: do NOT split read-only research and editing when one card with guarded commands can solve locally or emit side-triage to fan out.",
 		"  * Fan-in (A, B -> C): emit [A, B]; when A's report arrives first while B still runs, consume A with `emit: []`; when B arrives, consume B and emit [C] with both conclusions.",
 		"- Every emitted card MUST specify:",
