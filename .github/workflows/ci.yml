@@ -1,0 +1,62 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun run lint
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun install
+        working-directory: host-omp
+      - run: bun run test
+
+  test-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun install
+        working-directory: host-omp
+      - run: bun run test:gate
+
+  host-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OMP_HOST: ${{ github.workspace }}/.omp-host
+      OMP_SMOKE_STRICT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun install
+        working-directory: host-omp
+      - name: Check out the latest omp host
+        uses: actions/checkout@v4
+        with:
+          repository: can1357/oh-my-pi
+          path: .omp-host
+      - run: bun scripts/smoke-omp.mjs

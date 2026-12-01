@@ -1,0 +1,675 @@
+// Pure 5-column Kanban FSM + Steward flatMap(Triage+ -> Todo*) transitions.
+//
+// Enforces CSP safety and liveness invariants by construction:
+//   - No static dependency edges -> acyclic task graph (zero DAG deadlock/orphans).
+//   - D1 Unique Terminal Emission: a review:true card emits 0 triage on in-progress -> in-review;
+//     every card entering done/yielded/blocked emits exactly 1 terminal triage (report/blocker).
+//   - D6/D7 Well-founded variant (maxCards - N, maxGen - g, maxRevisions - r) prevents livelock.
+//   - D9 Per-card monotonic epoch fences stale/cancelled tool calls and late completions.
+
+import {
+	cloneCard,
+	cloneTriageItem,
+	failure,
+	formatId,
+	isNonEmptyString,
+	isPlainObject,
+	normalizeStringList,
+	ok,
+	summarizeTitle,
+	trimOrNull,
+} from "./primitives.mjs";
+
+export const TRIAGE_KINDS = Object.freeze(["user", "side", "report", "blocker"]);
+export const ACTIVE_CARD_COLUMNS = Object.freeze(["todo", "in-progress", "in-review"]);
+export const TERMINAL_CARD_COLUMNS = Object.freeze(["done", "yielded", "blocked", "cancelled"]);
+export const ALL_CARD_COLUMNS = Object.freeze([...ACTIVE_CARD_COLUMNS, ...TERMINAL_CARD_COLUMNS]);
+
+const TERMINAL_SET = new Set(TERMINAL_CARD_COLUMNS);
+
+export const DEFAULT_LIMITS = Object.freeze({
+	maxGen: 3,
+	maxCards: 24,
+	maxRevisions: 2,
+	maxNudges: 2,
+	maxConcurrent: 3,
+	cardTimeoutMs: 900_000,
+});
+
+function positiveInt(value, fallback, min = 1) {
+	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+	const n = Math.trunc(value);
+	return n >= min ? n : fallback;
+}
+
+export function normalizeLimits(raw = {}) {
+	const src = isPlainObject(raw) ? raw : {};
+	return Object.freeze({
+		maxGen: positiveInt(src.maxGen, DEFAULT_LIMITS.maxGen, 0),
+		maxCards: positiveInt(src.maxCards, DEFAULT_LIMITS.maxCards, 1),
+		maxRevisions: positiveInt(src.maxRevisions, DEFAULT_LIMITS.maxRevisions, 0),
+		maxNudges: positiveInt(src.maxNudges, DEFAULT_LIMITS.maxNudges, 0),
+		maxConcurrent: positiveInt(src.maxConcurrent, DEFAULT_LIMITS.maxConcurrent, 1),
+		cardTimeoutMs: positiveInt(src.cardTimeoutMs, DEFAULT_LIMITS.cardTimeoutMs, 1),
+	});
+}
+
+export function createInitialBoardState(limits = {}) {
+	return {
+		version: 1,
+		revision: 0,
+		nextTriageSeq: 1,
+		nextCardSeq: 1,
+		turnCardsEmitted: 0,
+		limits: normalizeLimits(limits),
+		enginePaused: false,
+		globalPause: false,
+		pauseReason: null,
+		triage: [],
+		cards: [],
+		steward: {
+			state: "IDLE",
+			awaitingUser: false,
+			wakeNudgeStreak: 0,
+			wakeEpoch: 0,
+		},
+	};
+}
+
+function findCardIndex(cards, cardId) {
+	return cards.findIndex((card) => card.id === cardId);
+}
+
+function replaceCardAt(cards, index, nextCard) {
+	const copy = cards.slice();
+	copy[index] = nextCard;
+	return copy;
+}
+
+/**
+ * Record an explicit user prompt into the triage inbox.
+ * Resets the per-user-request card emission budget and nudge streak.
+ */
+export function enqueueUserPrompt(state, text, now = Date.now()) {
+	const body = trimOrNull(text);
+	if (!body) return failure("EMPTY_PROMPT", "User prompt must be a non-empty string.");
+	const id = formatId("T", state.nextTriageSeq);
+	const item = {
+		id,
+		kind: "user",
+		fromCardId: null,
+		// User input sits at gen = -1 so flatMap emits gen = 0 cards.
+		gen: -1,
+		title: summarizeTitle(body),
+		body,
+		scope: [],
+		presented: true,
+		createdAt: now,
+	};
+	const nextState = {
+		...state,
+		revision: state.revision + 1,
+		nextTriageSeq: state.nextTriageSeq + 1,
+		turnCardsEmitted: 0,
+		triage: [...state.triage, item],
+		steward: {
+			...state.steward,
+			awaitingUser: false,
+			wakeNudgeStreak: 0,
+		},
+	};
+	return ok({ triageItem: cloneTriageItem(item), nextState });
+}
+
+/**
+ * Worker or Verifier side-triage proposal. Non-blocking: never changes the card's column.
+ */
+export function enqueueSideProposals(state, { cardId, epoch, items, now = Date.now() }) {
+	const idx = findCardIndex(state.cards, cardId);
+	if (idx === -1) return failure("CARD_NOT_FOUND", `Card "${cardId}" does not exist.`);
+	const card = state.cards[idx];
+	if (card.epoch !== epoch) {
+		return failure("CARD_STALE", `Card "${cardId}" epoch mismatch (expected ${card.epoch}, got ${epoch}).`);
+	}
+	if (card.column !== "in-progress" && card.column !== "in-review") {
+		return failure("INVALID_STATE", `Card "${cardId}" is in "${card.column}" and cannot propose side-triage.`);
+	}
+	if (!Array.isArray(items) || items.length === 0) {
+		return failure("INVALID_PROPOSALS", "kanban_propose requires a non-empty items array.");
+	}
+	const created = [];
+	let seq = state.nextTriageSeq;
+	for (let i = 0; i < items.length; i += 1) {
+		const raw = items[i];
+		if (!isPlainObject(raw)) {
+			return failure("INVALID_PROPOSALS", `Proposal #${i} must be an object.`);
+		}
+		const title = trimOrNull(raw.title);
+		const body = trimOrNull(raw.body ?? raw.description);
+		if (!title || !body) {
+			return failure("INVALID_PROPOSALS", `Proposal #${i} requires non-empty title and body.`);
+		}
+		created.push({
+			id: formatId("T", seq),
+			kind: "side",
+			fromCardId: card.id,
+			gen: card.gen,
+			title,
+			body,
+			scope: normalizeStringList(raw.scope),
+			presented: false,
+			createdAt: now,
+		});
+		seq += 1;
+	}
+	const nextState = {
+		...state,
+		revision: state.revision + 1,
+		nextTriageSeq: seq,
+		triage: [...state.triage, ...created],
+		steward: {
+			...state.steward,
+			awaitingUser: false,
+		},
+	};
+	return ok({ triageItems: created.map(cloneTriageItem), nextState });
+}
+
+function validateEmitCard(raw, index) {
+	if (!isPlainObject(raw)) return failure("INVALID_CARD", `emit[${index}] must be an object.`);
+	const title = trimOrNull(raw.title);
+	const mission = trimOrNull(raw.mission);
+	const guards = normalizeStringList(raw.guards);
+	const checks = normalizeStringList(raw.checks);
+	if (!title) return failure("INVALID_CARD", `emit[${index}].title must be a non-empty string.`);
+	if (!mission) return failure("INVALID_CARD", `emit[${index}].mission must be a non-empty string.`);
+	if (guards.length === 0) {
+		return failure("INVALID_CARD", `emit[${index}].guards must contain at least one guarded-command outcome.`);
+	}
+	if (checks.length === 0) {
+		return failure("INVALID_CARD", `emit[${index}].checks must contain at least one AI manual check.`);
+	}
+	const review = raw.review === undefined ? true : Boolean(raw.review);
+	const scope = normalizeStringList(raw.scope);
+	const model = trimOrNull(raw.model);
+	const verifierModel = trimOrNull(raw.verifierModel);
+	return ok({
+		spec: { title, mission, guards, checks, scope, review, model, verifierModel },
+	});
+}
+
+/**
+ * Steward atomic flatMap: Triage+ -> Todo*.
+ *
+ * Atomically deletes every ID in `consume` from `triage` and appends 0..N new
+ * cards into `todo`. Any validation or variant failure rejects the entire batch.
+ */
+export function applyTriageFlatMap(state, { consume, emit = [], note = null, now = Date.now() }) {
+	if (!Array.isArray(consume) || consume.length === 0) {
+		return failure("INVALID_CONSUME", "kanban_triage_apply requires at least one triage ID in consume.");
+	}
+	if (!Array.isArray(emit)) {
+		return failure("INVALID_EMIT", "emit must be an array (use [] to acknowledge or dismiss without emitting cards).");
+	}
+	const consumeIds = [];
+	const consumeSet = new Set();
+	for (const rawId of consume) {
+		const id = trimOrNull(rawId);
+		if (!id) return failure("INVALID_CONSUME", "Every ID in consume must be a non-empty string.");
+		if (consumeSet.has(id)) {
+			return failure("DUPLICATE_CONSUME", `Duplicate triage ID "${id}" in consume.`);
+		}
+		consumeSet.add(id);
+		consumeIds.push(id);
+	}
+
+	const triageById = new Map(state.triage.map((item) => [item.id, item]));
+	const consumedItems = [];
+	for (const id of consumeIds) {
+		const item = triageById.get(id);
+		if (!item) {
+			return failure("TRIAGE_NOT_FOUND", `Triage item "${id}" does not exist or was already consumed.`, { id });
+		}
+		consumedItems.push(item);
+	}
+
+	const maxConsumedGen = Math.max(...consumedItems.map((item) => item.gen));
+	const nextGen = Math.max(0, maxConsumedGen + 1);
+
+	const validatedSpecs = [];
+	if (emit.length > 0) {
+		if (nextGen > state.limits.maxGen) {
+			return failure(
+				"GEN_LIMIT_EXCEEDED",
+				`Derivation generation ${nextGen} exceeds maxGen (${state.limits.maxGen}). Consume with emit: [] to converge and report to the user.`,
+				{ nextGen, maxGen: state.limits.maxGen },
+			);
+		}
+		if (state.turnCardsEmitted + emit.length > state.limits.maxCards) {
+			return failure(
+				"CARD_LIMIT_EXCEEDED",
+				`Emitting ${emit.length} card(s) would reach ${state.turnCardsEmitted + emit.length}, exceeding maxCards (${state.limits.maxCards}). Consume with emit: [] to converge.`,
+				{
+					turnCardsEmitted: state.turnCardsEmitted,
+					requested: emit.length,
+					maxCards: state.limits.maxCards,
+				},
+			);
+		}
+		for (let i = 0; i < emit.length; i += 1) {
+			const res = validateEmitCard(emit[i], i);
+			if (!res.ok) return res;
+			validatedSpecs.push(res.spec);
+		}
+	}
+
+	let nextCardSeq = state.nextCardSeq;
+	const newCards = [];
+	for (const spec of validatedSpecs) {
+		newCards.push({
+			id: formatId("K", nextCardSeq),
+			column: "todo",
+			title: spec.title,
+			mission: spec.mission,
+			guards: spec.guards,
+			checks: spec.checks,
+			scope: spec.scope,
+			review: spec.review,
+			model: spec.model,
+			verifierModel: spec.verifierModel,
+			gen: nextGen,
+			epoch: 0,
+			revisions: 0,
+			lastFeedback: null,
+			workerReport: null,
+			report: null,
+			sourceTriageIds: [...consumeIds],
+			note: trimOrNull(note),
+			createdAt: now,
+			updatedAt: now,
+			startedAt: null,
+			finishedAt: null,
+		});
+		nextCardSeq += 1;
+	}
+
+	const remainingTriage = state.triage.filter((item) => !consumeSet.has(item.id));
+	const nextState = {
+		...state,
+		revision: state.revision + 1,
+		nextCardSeq,
+		turnCardsEmitted: state.turnCardsEmitted + newCards.length,
+		triage: remainingTriage,
+		cards: [...state.cards, ...newCards],
+		steward: {
+			...state.steward,
+			wakeNudgeStreak: 0,
+		},
+	};
+	return ok({
+		consumed: consumeIds,
+		emitted: newCards.map(cloneCard),
+		note: trimOrNull(note),
+		nextState,
+	});
+}
+
+/**
+ * Worker terminal transition (`kanban_finish`).
+ *
+ * - status="done" & review=true  -> in-review (emits 0 triage)
+ * - status="done" & review=false -> done (emits 1 report triage)
+ * - status="yield"               -> yielded (emits 1 blocker triage)
+ */
+export function finishWorker(state, { cardId, epoch, status, report, now = Date.now() }) {
+	if (status !== "done" && status !== "yield") {
+		return failure("INVALID_STATUS", `kanban_finish status must be "done" or "yield", got "${status}".`);
+	}
+	const cleanReport = trimOrNull(report);
+	if (!cleanReport) {
+		return failure("INVALID_REPORT", "kanban_finish requires a non-empty report.");
+	}
+	const idx = findCardIndex(state.cards, cardId);
+	if (idx === -1) return failure("CARD_NOT_FOUND", `Card "${cardId}" does not exist.`);
+	const card = state.cards[idx];
+	if (card.epoch !== epoch) {
+		return failure("CARD_STALE", `Card "${cardId}" epoch mismatch (expected ${card.epoch}, got ${epoch}).`);
+	}
+	if (card.column !== "in-progress") {
+		return failure("INVALID_STATE", `Card "${cardId}" is in "${card.column}", expected "in-progress".`);
+	}
+
+	if (status === "done" && card.review) {
+		const nextCard = {
+			...card,
+			column: "in-review",
+			workerReport: cleanReport,
+			epoch: card.epoch + 1,
+			updatedAt: now,
+		};
+		const nextState = {
+			...state,
+			revision: state.revision + 1,
+			cards: replaceCardAt(state.cards, idx, nextCard),
+		};
+		return ok({
+			card: cloneCard(nextCard),
+			triageItem: null,
+			stopLoop: true,
+			nextState,
+		});
+	}
+
+	const isYield = status === "yield";
+	const nextColumn = isYield ? "yielded" : "done";
+	const triageKind = isYield ? "blocker" : "report";
+	const titlePrefix = isYield ? "[Yielded]" : "[Done]";
+	const nextCard = {
+		...card,
+		column: nextColumn,
+		workerReport: isYield ? card.workerReport : cleanReport,
+		report: cleanReport,
+		epoch: card.epoch + 1,
+		updatedAt: now,
+		finishedAt: now,
+	};
+	const triageItem = {
+		id: formatId("T", state.nextTriageSeq),
+		kind: triageKind,
+		fromCardId: card.id,
+		gen: card.gen,
+		title: `${titlePrefix} ${card.title}`,
+		body: cleanReport,
+		scope: [...card.scope],
+		presented: false,
+		createdAt: now,
+	};
+	const nextState = {
+		...state,
+		revision: state.revision + 1,
+		nextTriageSeq: state.nextTriageSeq + 1,
+		cards: replaceCardAt(state.cards, idx, nextCard),
+		triage: [...state.triage, triageItem],
+		steward: {
+			...state.steward,
+			awaitingUser: false,
+		},
+	};
+	return ok({
+		card: cloneCard(nextCard),
+		triageItem: cloneTriageItem(triageItem),
+		stopLoop: true,
+		nextState,
+	});
+}
+
+/**
+ * Verifier terminal transition (`kanban_verdict`).
+ *
+ * - APPROVE  -> done + 1 report triage
+ * - REVISE   -> todo (revisions+1, 0 triage) when revisions < maxRevisions; else blocked + 1 blocker triage
+ * - ESCALATE -> blocked + 1 blocker triage
+ */
+export function applyVerdict(state, { cardId, epoch, decision, report, now = Date.now() }) {
+	if (decision !== "APPROVE" && decision !== "REVISE" && decision !== "ESCALATE") {
+		return failure("INVALID_DECISION", `kanban_verdict decision must be APPROVE, REVISE, or ESCALATE.`);
+	}
+	const cleanReport = trimOrNull(report);
+	if (!cleanReport) {
+		return failure("INVALID_REPORT", "kanban_verdict requires a non-empty report.");
+	}
+	const idx = findCardIndex(state.cards, cardId);
+	if (idx === -1) return failure("CARD_NOT_FOUND", `Card "${cardId}" does not exist.`);
+	const card = state.cards[idx];
+	if (card.epoch !== epoch) {
+		return failure("CARD_STALE", `Card "${cardId}" epoch mismatch (expected ${card.epoch}, got ${epoch}).`);
+	}
+	if (card.column !== "in-review") {
+		return failure("INVALID_STATE", `Card "${cardId}" is in "${card.column}", expected "in-review".`);
+	}
+
+	if (decision === "REVISE" && card.revisions < state.limits.maxRevisions) {
+		const nextCard = {
+			...card,
+			column: "todo",
+			revisions: card.revisions + 1,
+			lastFeedback: cleanReport,
+			epoch: card.epoch + 1,
+			updatedAt: now,
+		};
+		const nextState = {
+			...state,
+			revision: state.revision + 1,
+			cards: replaceCardAt(state.cards, idx, nextCard),
+		};
+		return ok({
+			card: cloneCard(nextCard),
+			triageItem: null,
+			stopLoop: true,
+			nextState,
+		});
+	}
+
+	const approved = decision === "APPROVE";
+	const nextColumn = approved ? "done" : "blocked";
+	const triageKind = approved ? "report" : "blocker";
+	const titlePrefix = approved
+		? "[Approved]"
+		: decision === "ESCALATE"
+			? "[Escalated]"
+			: `[Blocked: ${card.revisions}/${state.limits.maxRevisions} revisions]`;
+	const nextCard = {
+		...card,
+		column: nextColumn,
+		lastFeedback: approved ? card.lastFeedback : cleanReport,
+		report: cleanReport,
+		epoch: card.epoch + 1,
+		updatedAt: now,
+		finishedAt: now,
+	};
+	const triageItem = {
+		id: formatId("T", state.nextTriageSeq),
+		kind: triageKind,
+		fromCardId: card.id,
+		gen: card.gen,
+		title: `${titlePrefix} ${card.title}`,
+		body: cleanReport,
+		scope: [...card.scope],
+		presented: false,
+		createdAt: now,
+	};
+	const nextState = {
+		...state,
+		revision: state.revision + 1,
+		nextTriageSeq: state.nextTriageSeq + 1,
+		cards: replaceCardAt(state.cards, idx, nextCard),
+		triage: [...state.triage, triageItem],
+		steward: {
+			...state.steward,
+			awaitingUser: false,
+		},
+	};
+	return ok({
+		card: cloneCard(nextCard),
+		triageItem: cloneTriageItem(triageItem),
+		stopLoop: true,
+		nextState,
+	});
+}
+
+/**
+ * Reconcile a Worker or Verifier task that returned WITHOUT calling its terminal tool.
+ * Guarantees no card ever vanishes silently.
+ */
+export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, now = Date.now() }) {
+	const idx = findCardIndex(state.cards, cardId);
+	if (idx === -1) return ok({ stale: true, card: null, triageItem: null, nextState: state });
+	const card = state.cards[idx];
+	if (card.epoch !== epoch) {
+		return ok({ stale: true, card: cloneCard(card), triageItem: null, nextState: state });
+	}
+	const expectedColumn = stage === "verify" ? "in-review" : "in-progress";
+	if (card.column !== expectedColumn) {
+		return ok({ stale: true, card: cloneCard(card), triageItem: null, nextState: state });
+	}
+
+	const text = trimOrNull(outcome?.text);
+	const timedOut = outcome?.timedOut === true;
+	const errorText = timedOut
+		? `CARD_TIMEOUT: stage "${stage}" of ${card.id} exceeded the ${outcome?.timeoutMs ?? state.limits.cardTimeoutMs}ms wall-clock limit.`
+		: trimOrNull(outcome?.error);
+	const cleanExit = Boolean(outcome?.ok) && !outcome?.aborted && !errorText;
+
+	// Worker exited normally without calling kanban_finish:
+	// - review:true  -> send to in-review so Verifier runs manual checks.
+	// - review:false -> done + report triage.
+	if (stage === "execute" && cleanExit) {
+		const report = text ?? "(Worker exited normally without an explicit kanban_finish report.)";
+		return finishWorker(state, { cardId, epoch, status: "done", report, now });
+	}
+
+	// Execution failed, unexpectedly aborted, or Verifier exited without verdict -> blocked + blocker triage.
+	const reason =
+		errorText ??
+		(outcome?.aborted
+			? `Stage "${stage}" was aborted unexpectedly.`
+			: stage === "verify"
+				? `Verifier exited without calling kanban_verdict.${text ? `\n\nLast output:\n${text}` : ""}`
+				: `Worker failed without calling kanban_finish.${text ? `\n\nLast output:\n${text}` : ""}`);
+
+	const nextCard = {
+		...card,
+		column: "blocked",
+		report: reason,
+		epoch: card.epoch + 1,
+		updatedAt: now,
+		finishedAt: now,
+	};
+	const triageItem = {
+		id: formatId("T", state.nextTriageSeq),
+		kind: "blocker",
+		fromCardId: card.id,
+		gen: card.gen,
+		title: `[Blocked: ${timedOut ? "CARD_TIMEOUT" : `${stage} exit`}] ${card.title}`,
+		body: reason,
+		scope: [...card.scope],
+		presented: false,
+		createdAt: now,
+	};
+	const nextState = {
+		...state,
+		revision: state.revision + 1,
+		nextTriageSeq: state.nextTriageSeq + 1,
+		cards: replaceCardAt(state.cards, idx, nextCard),
+		triage: [...state.triage, triageItem],
+		steward: {
+			...state.steward,
+			awaitingUser: false,
+		},
+	};
+	return ok({
+		stale: false,
+		card: cloneCard(nextCard),
+		triageItem: cloneTriageItem(triageItem),
+		nextState,
+	});
+}
+
+/**
+ * Steward cancels any non-terminal card. Increments epoch to fence late writes.
+ */
+export function cancelCard(state, { id, reason = null, now = Date.now() }) {
+	const cardId = trimOrNull(id);
+	if (!cardId) return failure("INVALID_ID", "kanban_cancel requires a non-empty card id.");
+	const idx = findCardIndex(state.cards, cardId);
+	if (idx === -1) return failure("CARD_NOT_FOUND", `Card "${cardId}" does not exist.`);
+	const card = state.cards[idx];
+	if (TERMINAL_SET.has(card.column)) {
+		return failure("ALREADY_TERMINAL", `Card "${cardId}" is already in terminal column "${card.column}".`);
+	}
+	const wasInFlight = card.column === "in-progress" || card.column === "in-review";
+	const nextCard = {
+		...card,
+		column: "cancelled",
+		report: trimOrNull(reason) ?? "Cancelled by Steward.",
+		epoch: card.epoch + 1,
+		updatedAt: now,
+		finishedAt: now,
+	};
+	const nextState = {
+		...state,
+		revision: state.revision + 1,
+		cards: replaceCardAt(state.cards, idx, nextCard),
+	};
+	return ok({ card: cloneCard(nextCard), wasInFlight, nextState });
+}
+
+/**
+ * Hard stop / usage-limit circuit breaker: return all in-progress and in-review
+ * cards safely to `todo` (bumping epoch, preserving revisions/feedback) without
+ * marking them failed, and set globalPause = true.
+ */
+export function enterGlobalPause(state, { reason, emitBlocker = false, now = Date.now() }) {
+	const cleanReason = trimOrNull(reason) ?? "Stopped by operator.";
+	const affectedCardIds = [];
+	const nextCards = state.cards.map((card) => {
+		if (card.column !== "in-progress" && card.column !== "in-review") return card;
+		affectedCardIds.push(card.id);
+		return {
+			...card,
+			column: "todo",
+			epoch: card.epoch + 1,
+			updatedAt: now,
+		};
+	});
+
+	let nextTriageSeq = state.nextTriageSeq;
+	let nextTriage = state.triage;
+	let triageItem = null;
+	if (emitBlocker) {
+		triageItem = {
+			id: formatId("T", nextTriageSeq),
+			kind: "blocker",
+			fromCardId: null,
+			gen: 0,
+			title: `[Paused] ${summarizeTitle(cleanReason, 56)}`,
+			body: affectedCardIds.length > 0
+				? `${cleanReason}\nReturned in-flight cards to todo: ${affectedCardIds.join(", ")}.`
+				: cleanReason,
+			scope: [],
+			presented: false,
+			createdAt: now,
+		};
+		nextTriageSeq += 1;
+		nextTriage = [...state.triage, triageItem];
+	}
+
+	const nextState = {
+		...state,
+		revision: state.revision + 1,
+		nextTriageSeq,
+		globalPause: true,
+		pauseReason: cleanReason,
+		cards: nextCards,
+		triage: nextTriage,
+	};
+	return ok({
+		affectedCardIds,
+		triageItem: triageItem ? cloneTriageItem(triageItem) : null,
+		nextState,
+	});
+}
+
+export function setPauseMode(state, { enginePaused, globalPause, pauseReason = null }) {
+	const nextEnginePaused = enginePaused !== undefined ? Boolean(enginePaused) : state.enginePaused;
+	const nextGlobalPause = globalPause !== undefined ? Boolean(globalPause) : state.globalPause;
+	const nextReason = nextGlobalPause || nextEnginePaused ? trimOrNull(pauseReason) ?? state.pauseReason : null;
+	const nextState = {
+		...state,
+		revision: state.revision + 1,
+		enginePaused: nextEnginePaused,
+		globalPause: nextGlobalPause,
+		pauseReason: nextReason,
+	};
+	return ok({ nextState });
+}

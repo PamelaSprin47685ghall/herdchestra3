@@ -1,0 +1,27 @@
+{
+	"name": "herdchestra3-host-omp",
+	"version": "3.0.0",
+	"description": "OMP host binding for Herdchestra 3: native task runner, per-path write lock, bash singleton lock, role tool gate, and Kanban slash commands",
+	"type": "module",
+	"license": "SEE LICENSE IN LICENSE",
+	"private": true,
+	"exports": {
+		".": "./src/main.mjs",
+		"./package.json": "./package.json"
+	},
+	"omp": {
+		"extensions": ["./src/main.mjs"]
+	},
+	"pi": {
+		"extensions": ["./src/main.mjs"]
+	},
+	"files": [
+		"src/"
+	],
+	"engines": {
+		"bun": ">=1.4.4"
+	},
+	"dependencies": {
+		"herdchestra3": "link:.."
+	}
+}

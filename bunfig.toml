@@ -1,0 +1,2 @@
+[test]
+pathIgnorePatterns = ["host-omp-ui/web/node_modules/**"]

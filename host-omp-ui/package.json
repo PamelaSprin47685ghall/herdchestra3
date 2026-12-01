@@ -1,0 +1,14 @@
+{
+  "name": "herdchestra3-host-omp-ui",
+  "version": "3.0.0",
+  "description": "Independent OMP + Herdchestra 3 Kanban Web UI plugin",
+  "type": "module",
+  "private": true,
+  "license": "SEE LICENSE IN LICENSE",
+  "exports": { ".": "./src/main.mjs", "./package.json": "./package.json" },
+  "omp": { "extensions": ["./src/main.mjs"] },
+  "pi": { "extensions": ["./src/main.mjs"] },
+  "files": ["src/", "shared/", "web/dist/", "assets/"],
+  "engines": { "bun": ">=1.4.4" },
+  "scripts": { "build:web": "bun web/scripts/build.mjs" }
+}

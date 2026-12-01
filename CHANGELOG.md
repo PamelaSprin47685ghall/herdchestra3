@@ -1,0 +1,11 @@
+# Changelog
+
+## 3.0.0
+
+First release of Herdchestra 3, a rewrite of the Kanban orchestrator around the Ticket Station Method.
+
+- Steward, Worker, and Verifier stages run as native OMP subprocesses with shared board state, a per-path write lock, and a single bash lock.
+- Cards carry Guarded Commands and AI Manual Checks; the Verifier decides whether a card is done.
+- Three packages: a host-free core, an OMP host extension, and a web UI extension with a session manager.
+- Architecture ratchets enforce a synchronous station core, fire-and-forget tickets, package boundaries, and valid documentation paths.
+- `bun run sync:dev` publishes a sanitized build and links it into the OMP plugin directory.

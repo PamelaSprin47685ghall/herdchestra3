@@ -1,0 +1,41 @@
+{
+	"name": "herdchestra3",
+	"version": "3.0.0",
+	"description": "Herdchestra 3: pure CPS Kanban orchestrator built with the Ticket Station Method (Steward = flatMap(Triage -> Todo*), Guarded Commands, AI Manual Checks)",
+	"type": "module",
+	"license": "SEE LICENSE IN LICENSE",
+	"private": true,
+	"exports": {
+		".": "./src/index.mjs",
+		"./package.json": "./package.json"
+	},
+	"omp": {
+		"extensions": [
+			"./host-omp/src/main.mjs",
+			"./host-omp-ui/src/main.mjs"
+		]
+	},
+	"files": [
+		"src/",
+		"host-omp/",
+		"host-omp-ui/",
+		"AGENTS.md",
+		"LICENSE",
+		"NOTICE",
+		"THIRD_PARTY_NOTICES"
+	],
+	"engines": {
+		"bun": ">=1.4.4"
+	},
+	"scripts": {
+		"test": "bun test tests",
+		"test:gate": "bun test tests/architecture tests/property",
+		"lint": "eslint .",
+		"build:ui": "bun run --cwd host-omp-ui build:web",
+		"sync:dev": "bun scripts/sync-plugin.mjs"
+	},
+	"devDependencies": {
+		"eslint": "10.15.0",
+		"fast-check": "^4.11.0"
+	}
+}

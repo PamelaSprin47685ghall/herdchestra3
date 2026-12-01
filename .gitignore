@@ -1,0 +1,13 @@
+node_modules/
+*.log
+.DS_Store
+.omp/
+.kanban/
+coverage/
+host-omp/node_modules/
+host-omp/bun.lock
+host-omp-ui/node_modules/
+host-omp-ui/bun.lock
+host-omp-ui/web/node_modules
+host-omp-ui/web/bun.lock
+host-omp-ui/web/dist/

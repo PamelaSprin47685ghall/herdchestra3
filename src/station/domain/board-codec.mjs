@@ -1,0 +1,174 @@
+// `.kanban/board.json` serialization & crash recovery codec.
+//
+// On restart, any orphaned `in-progress` or `in-review` cards fall back cleanly
+// to `todo` (preserving revisions, feedback, and workerReport, bumping epoch),
+// and all unconsumed `triage` items reset `presented = false` so Steward wakes.
+
+import {
+	ALL_CARD_COLUMNS,
+	TRIAGE_KINDS,
+	createInitialBoardState,
+	normalizeLimits,
+} from "./card-fsm.mjs";
+import {
+	cloneCard,
+	cloneTriageItem,
+	failure,
+	isNonEmptyString,
+	isPlainObject,
+	normalizeStringList,
+	ok,
+	trimOrNull,
+} from "./primitives.mjs";
+
+export const BOARD_SCHEMA_VERSION = 1;
+
+const COLUMN_SET = new Set(ALL_CARD_COLUMNS);
+const TRIAGE_KIND_SET = new Set(TRIAGE_KINDS);
+
+export function serializeBoard(state) {
+	const payload = {
+		version: BOARD_SCHEMA_VERSION,
+		revision: state.revision,
+		nextTriageSeq: state.nextTriageSeq,
+		nextCardSeq: state.nextCardSeq,
+		turnCardsEmitted: state.turnCardsEmitted,
+		limits: { ...state.limits },
+		enginePaused: Boolean(state.enginePaused),
+		globalPause: Boolean(state.globalPause),
+		pauseReason: state.pauseReason ?? null,
+		triage: state.triage.map(cloneTriageItem),
+		cards: state.cards.map(cloneCard),
+	};
+	return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+function nonNegInt(value, fallback = 0) {
+	return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : fallback;
+}
+
+function posSeq(value, fallback = 1) {
+	return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : fallback;
+}
+
+export function deserializeBoard(raw, { limitsOverride = null, now = Date.now() } = {}) {
+	let parsed = raw;
+	if (typeof raw === "string") {
+		try {
+			parsed = JSON.parse(raw);
+		} catch (error) {
+			return failure("INVALID_JSON", `Corrupt board.json: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+	if (!isPlainObject(parsed)) {
+		return failure("INVALID_BOARD", "Persisted board must be a JSON object.");
+	}
+	if (parsed.version !== BOARD_SCHEMA_VERSION) {
+		return failure(
+			"UNSUPPORTED_VERSION",
+			`Unsupported board schema version ${String(parsed.version)} (expected ${BOARD_SCHEMA_VERSION}).`,
+		);
+	}
+	if (!Array.isArray(parsed.triage) || !Array.isArray(parsed.cards)) {
+		return failure("INVALID_BOARD", "Persisted board requires triage and cards arrays.");
+	}
+
+	const base = createInitialBoardState(limitsOverride ?? parsed.limits ?? {});
+	const limits = normalizeLimits(limitsOverride ? { ...parsed.limits, ...limitsOverride } : parsed.limits);
+
+	const triage = [];
+	const seenTriage = new Set();
+	for (let i = 0; i < parsed.triage.length; i += 1) {
+		const item = parsed.triage[i];
+		if (!isPlainObject(item) || !isNonEmptyString(item.id) || !TRIAGE_KIND_SET.has(item.kind)) {
+			return failure("INVALID_BOARD", `Invalid triage entry at index ${i}.`);
+		}
+		if (seenTriage.has(item.id)) {
+			return failure("INVALID_BOARD", `Duplicate triage id "${item.id}".`);
+		}
+		seenTriage.add(item.id);
+		triage.push({
+			id: item.id.trim(),
+			kind: item.kind,
+			fromCardId: trimOrNull(item.fromCardId),
+			gen: typeof item.gen === "number" && Number.isInteger(item.gen) ? item.gen : 0,
+			title: trimOrNull(item.title) ?? "(untitled)",
+			body: trimOrNull(item.body) ?? "",
+			scope: normalizeStringList(item.scope),
+			// Crash recovery: re-present all unconsumed triage items on restart.
+			presented: false,
+			createdAt: nonNegInt(item.createdAt, now),
+		});
+	}
+
+	const cards = [];
+	const seenCards = new Set();
+	const recoveredCardIds = [];
+	for (let i = 0; i < parsed.cards.length; i += 1) {
+		const card = parsed.cards[i];
+		if (!isPlainObject(card) || !isNonEmptyString(card.id) || !COLUMN_SET.has(card.column)) {
+			return failure("INVALID_BOARD", `Invalid card entry at index ${i}.`);
+		}
+		if (seenCards.has(card.id)) {
+			return failure("INVALID_BOARD", `Duplicate card id "${card.id}".`);
+		}
+		seenCards.add(card.id);
+		const isOrphan = card.column === "in-progress" || card.column === "in-review";
+		if (isOrphan) recoveredCardIds.push(card.id.trim());
+		cards.push({
+			id: card.id.trim(),
+			column: isOrphan ? "todo" : card.column,
+			title: trimOrNull(card.title) ?? "(untitled)",
+			mission: trimOrNull(card.mission) ?? "",
+			guards: normalizeStringList(card.guards),
+			checks: normalizeStringList(card.checks),
+			scope: normalizeStringList(card.scope),
+			review: card.review === undefined ? true : Boolean(card.review),
+			model: trimOrNull(card.model),
+			verifierModel: trimOrNull(card.verifierModel),
+			gen: nonNegInt(card.gen, 0),
+			epoch: nonNegInt(card.epoch, 0) + (isOrphan ? 1 : 0),
+			revisions: nonNegInt(card.revisions, 0),
+			lastFeedback: trimOrNull(card.lastFeedback),
+			workerReport: trimOrNull(card.workerReport),
+			report: trimOrNull(card.report),
+			sourceTriageIds: normalizeStringList(card.sourceTriageIds),
+			note: trimOrNull(card.note),
+			createdAt: nonNegInt(card.createdAt, now),
+			updatedAt: isOrphan ? now : nonNegInt(card.updatedAt, now),
+			startedAt: typeof card.startedAt === "number" ? card.startedAt : null,
+			finishedAt: typeof card.finishedAt === "number" ? card.finishedAt : null,
+		});
+	}
+
+	const maxTriageNum = triage.reduce((max, t) => {
+		const m = /^T-(\d+)$/.exec(t.id);
+		return m ? Math.max(max, Number(m[1])) : max;
+	}, 0);
+	const maxCardNum = cards.reduce((max, c) => {
+		const m = /^K-(\d+)$/.exec(c.id);
+		return m ? Math.max(max, Number(m[1])) : max;
+	}, 0);
+
+	const state = {
+		...base,
+		version: BOARD_SCHEMA_VERSION,
+		revision: nonNegInt(parsed.revision, 0) + (recoveredCardIds.length > 0 ? 1 : 0),
+		nextTriageSeq: Math.max(posSeq(parsed.nextTriageSeq, 1), maxTriageNum + 1),
+		nextCardSeq: Math.max(posSeq(parsed.nextCardSeq, 1), maxCardNum + 1),
+		turnCardsEmitted: nonNegInt(parsed.turnCardsEmitted, 0),
+		limits,
+		enginePaused: Boolean(parsed.enginePaused),
+		globalPause: Boolean(parsed.globalPause),
+		pauseReason: trimOrNull(parsed.pauseReason),
+		triage,
+		cards,
+		steward: {
+			state: "IDLE",
+			awaitingUser: false,
+			wakeNudgeStreak: 0,
+			wakeEpoch: 0,
+		},
+	};
+	return ok({ state, recoveredCardIds });
+}
