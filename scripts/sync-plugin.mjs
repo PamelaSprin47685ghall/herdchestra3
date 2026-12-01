@@ -106,7 +106,8 @@ const LINKS = [
 /** Facts the published build must carry. Any miss means stale code shipped. */
 const FINGERPRINTS = [
   { file: "src/index.mjs", needle: "createEngine", min: 1 },
-  { file: "src/tickets/card-ticket.mjs", needle: "AbortController", min: 1 },
+  { file: "src/tickets/card-ticket.mjs", needle: "host.task.run", min: 1 },
+  { file: "src/tickets/card-ticket.mjs", needle: "CARD_TIMEOUT", min: 0, max: 0 },
   { file: "host-omp/src/host/task-runner.mjs", needle: "resolvedModel", min: 1 },
   { file: "host-omp/src/host/task-runner.mjs", needle: "timeoutMs", min: 0, max: 0 },
 ];
