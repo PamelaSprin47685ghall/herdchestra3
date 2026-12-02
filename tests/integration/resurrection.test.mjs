@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import { createEngine } from "../../src/index.mjs";
 import { BoardStation } from "../../src/station/board-station.mjs";
 import { buildStewardSystemPrompt } from "../../src/station/domain/prompts.mjs";
+import { executeDocument } from "../../host-omp/src/host/kanban-protocol.mjs";
 
-function harness() {
+function harness(limits) {
 	const launches = [];
-	const station = new BoardStation({ tickets: {
+	const station = new BoardStation({ limits, tickets: {
 		runStage: (spec) => launches.push(spec), wakeSteward() {}, persistBoard() {}, publishBoard() {}, syncRunHold() {},
 	} });
 	return { station, launches };
@@ -14,10 +15,69 @@ function harness() {
 const contract = { title: "Check the contract", mission: "Old mission", guards: ["Guard"], checks: ["Check"] };
 const ref = { agentId: "K-001-devops", sessionFile: "/saved/K-001-devops.jsonl", compatibilityKey: "hash", model: "p/m", effort: "low" };
 
+for (const released of [false, true]) {
+	test(`editing a yielded mission requeues it once (old slot released: ${released})`, () => {
+		const { station, launches } = harness();
+		const id = start(station, false);
+		const initial = launches[0];
+		station.reconcileDevOpsSessionRef(id, initial.epoch, ref);
+		const yielded = station.executeFinish(id, initial.epoch, { status: "yield", report: "Blocked on old mission" });
+		if (released) station.reconcileStage(id, initial.epoch, "devops", { ok: true, sessionRef: ref });
+		const uri = `kanban://${id}`;
+		const doc = station.readKanban(uri);
+		expect(station.writeKanban(uri, doc.content, { role: "steward" }).requeued).toBeFalsy();
+		expect(station.cardView(id).card.column).toBe("yielded");
+		const result = station.editKanban(uri + "#mission", { role: "steward", oldText: "Old mission", newText: "Clarified mission" });
+		expect(result.requeued).toBe(true);
+		if (!released) {
+			expect(launches).toHaveLength(1);
+			station.reconcileStage(id, initial.epoch, "devops", { ok: true, sessionRef: ref });
+		}
+		expect(station.executeTriageApply({ consume: [yielded.triageItem.id], emit: [] }).ok).toBe(true);
+		expect(launches).toHaveLength(2);
+		const follow = launches[1];
+		expect(follow.epoch).toBeGreaterThan(initial.epoch);
+		expect(follow.allowResume).toBe(true);
+		expect(follow.prompt).toContain("Clarified mission");
+		expect(follow.resumePrompt).toContain("Clarified mission");
+		expect(station.snapshot().resurrectionsThisTurn).toBe(1);
+		expect(station.executeFinish(id, initial.epoch, { status: "yield", report: "Late duplicate" }).code).toBe("CARD_STALE");
+		expect(station.executeFinish(id, follow.epoch, { status: "done", report: "Clarification verified" }).ok).toBe(true);
+	});
+}
+
 function start(station, review = true) {
 	station.onUserPrompt();
 	return station.executeTriageApply({ emit: [{ ...contract, review }] }).emitted[0].id;
 }
+
+test("yielded metadata edits stay archived; a contract write queues once within pause and budget limits", async () => {
+	const { station, launches } = harness({ maxResurrections: 1 });
+	const id = start(station, false);
+	const uri = `kanban://${id}`;
+	const first = launches[0];
+	station.executeFinish(id, first.epoch, { status: "yield", report: "Needs clarification" });
+	station.reconcileStage(id, first.epoch, "devops", { ok: true });
+	const rename = station.editKanban(uri, { role: "steward", oldText: "Check the contract", newText: "Documented blocker" });
+	expect(rename.ok).toBe(true);
+	expect(station.cardView(id).card.column).toBe("yielded");
+	station.onPauseToggle("soft");
+	const doc = station.readKanban(uri);
+	const write = await executeDocument({ engine: station }, "steward", "write", uri, { content: doc.content.replace("- Guard", "- New guard") });
+	expect(write.details.requeued).toBe(true);
+	expect(write.content[0].text).toContain("requeued");
+	expect(station.cardView(id).card.column).toBe("todo");
+	expect(launches).toHaveLength(1);
+	station.onPauseToggle("resume");
+	const follow = launches[1];
+	expect(follow.prompt).toContain("New guard");
+	station.executeFinish(id, follow.epoch, { status: "yield", report: "Another blocker" });
+	station.reconcileStage(id, follow.epoch, "devops", { ok: true });
+	const before = station.snapshot();
+	expect(station.editKanban(uri + "#mission", { role: "steward", oldText: "Old mission", newText: "Unaffordable revision" }).code).toBe("RESURRECTION_LIMIT_EXCEEDED");
+	expect(station.snapshot()).toEqual(before);
+	expect(launches).toHaveLength(2);
+});
 
 function toReview(station, launches) {
 	const id = start(station);
