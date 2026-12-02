@@ -193,6 +193,7 @@ export class BoardStation {
 				stage: launch.stage,
 				epoch: launch.epoch,
 				controller,
+				lastContractEdit: null,
 				terminalCommitted: false,
 				cancelled: false,
 			});
@@ -302,7 +303,9 @@ export class BoardStation {
 	writeKanban(uri, content, options = {}) {
 		const plan = planKanbanWrite(this.#state, uri, content, options, this.#ownerId, this.#now());
 		if (!plan.ok) return plan;
+		const slot = this.#runningSlots.get(slotKeyOf(plan.id, plan.epoch));
 		this.#state = plan.nextState;
+		if (slot && plan.contractChanged) slot.lastContractEdit = plan.nextState.revision;
 		this.#delta.subscribe(options.subscriberId ?? "steward", plan.id);
 		this.#tailDispatch({ persist: true, publish: true });
 		return ok({ id: plan.id, revision: plan.nextState.revision });
@@ -693,22 +696,7 @@ export class BoardStation {
 			report: params?.report,
 			now,
 		});
-		if (!res.ok) return res;
-		const wakePlan = planWakeForUnpresented(res.nextState);
-		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
-		if (slot) slot.terminalCommitted = true;
-		if (slot) this.#delta.unsubscribe(`${cardId}:${slot.stage}#${epoch}`);
-		this.#state = wakePlan.nextState;
-		this.#tailDispatch({
-			persist: true,
-			publish: true,
-			wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch, nudge: false } : null,
-		});
-		return ok({
-			card: res.card,
-			triageItem: res.triageItem,
-			stopLoop: true,
-		});
+		return this.#commitTerminal(cardId, epoch, params?.baseRevision, res);
 	}
 
 	executeVerdict(cardId, epoch, params) {
@@ -720,9 +708,19 @@ export class BoardStation {
 			report: params?.report,
 			now,
 		});
+		return this.#commitTerminal(cardId, epoch, params?.baseRevision, res);
+	}
+
+	#commitTerminal(cardId, epoch, baseRevision, res) {
 		if (!res.ok) return res;
-		const wakePlan = planWakeForUnpresented(res.nextState);
 		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
+		// Steering a delta only queues it. Fence terminal decisions until the
+		// worker cites a board read covering the latest edit to its own contract.
+		if (slot?.lastContractEdit != null &&
+			(!Number.isSafeInteger(baseRevision) || baseRevision < slot.lastContractEdit || baseRevision > this.#state.revision)) {
+			return failure("CONTRACT_CHANGED", `Read kanban://${cardId} and reassess the revised contract. When ready, retry with its @board number as baseRevision.`);
+		}
+		const wakePlan = planWakeForUnpresented(res.nextState);
 		if (slot) slot.terminalCommitted = true;
 		if (slot) this.#delta.unsubscribe(`${cardId}:${slot.stage}#${epoch}`);
 		this.#state = wakePlan.nextState;

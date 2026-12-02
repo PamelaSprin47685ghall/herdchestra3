@@ -52,6 +52,70 @@ describe("collective memory", () => {
 		station.editKanban(`kanban://${id}`, { role: "steward", oldText: "Revised", newText: "Again" });
 		expect(delivered.some((d) => d.subscriberId === "reader")).toBe(false);
 	});
+	for (const status of ["yield", "done"]) {
+		test(`stale DevOps ${status} keeps the worker running across contract edits`, () => {
+			const { station, launches } = setup();
+			const id = create(station);
+			const uri = `kanban://${id}`;
+			const { epoch } = launches[0];
+			const tools = createToolCatalog({ station, host: { session: { roleOf: () => ({ role: "devops", cardId: id, epoch }) } } });
+			const finish = tools.find((tool) => tool.name === "kanban_finish");
+			const call = (args) => finish.execute("call", args, null, null, {});
+			const original = station.readKanban(uri);
+			expect(station.editKanban(`${uri}#mission`, { role: "steward", oldText: "Secret mission", newText: "Clarified mission" }).ok).toBe(true);
+			const firstEdit = station.readKanban(uri);
+			expect(station.writeKanban(uri, firstEdit.content.replace("- verify", "- verify boundary"), { role: "steward" }).ok).toBe(true);
+			const current = station.readKanban(uri);
+			const snapshot = station.snapshot();
+
+			for (const baseRevision of [undefined, original.revision, firstEdit.revision, current.revision + 1]) {
+				const result = call({ status, report: "Based on earlier instructions", baseRevision });
+				expect(result.isError).toBe(true);
+				expect(result.details.code).toBe("CONTRACT_CHANGED");
+				expect(result.details.stopLoop).toBeUndefined();
+				expect(result.content[0].text).toContain(uri);
+				expect(station.snapshot()).toEqual(snapshot);
+			}
+
+			// Unrelated board activity after the worker's read still permits its decision.
+			expect(station.executePropose(id, epoch, { items: [{ title: "Observation", body: "Other activity" }] }).ok).toBe(true);
+			expect(call({ status, report: "Reassessed the clarified mission and check", baseRevision: current.revision }).details.stopLoop).toBe(true);
+			expect(station.cardView(id).card.column).toBe(status === "done" ? "in-review" : "yielded");
+			expect(call({ status, report: "Duplicate", baseRevision: current.revision }).details.code).toBe("CARD_STALE");
+			expect(launches).toHaveLength(1);
+		});
+	}
+	test("QA reviews the current contract and a fresh stage inherits earlier edits", () => {
+		const { station, launches } = setup();
+		const id = create(station);
+		const uri = `kanban://${id}`;
+		const dev = launches[0];
+		expect(station.writeKanban(uri, station.readKanban(uri).content, { role: "steward" }).ok).toBe(true);
+		expect(station.executeFinish(id, dev.epoch, { status: "done", report: "Ready" }).ok).toBe(true);
+		station.reconcileStage(id, dev.epoch, dev.stage, { ok: true });
+		const qa = launches[1];
+		const verdict = { decision: "REVISE", report: "Exercise the revised check" };
+		const edit = station.editKanban(`${uri}#checks`, { role: "steward", oldText: "verify", newText: "verify boundary" });
+		expect(edit.ok).toBe(true);
+		expect(station.executeVerdict(id, qa.epoch, verdict).code).toBe("CONTRACT_CHANGED");
+		expect(station.cardView(id).card.column).toBe("in-review");
+		expect(station.executeVerdict(id, qa.epoch, { ...verdict, baseRevision: station.readKanban(uri).revision }).ok).toBe(true);
+		station.reconcileStage(id, qa.epoch, qa.stage, { ok: true });
+		const next = launches[2];
+		expect(next.prompt).toContain("verify boundary");
+		expect(station.executeFinish(id, next.epoch, { status: "yield", report: "Still blocked" }).ok).toBe(true);
+	});
+	test("editing one card does not fence a different worker", () => {
+		const { station, launches } = setup();
+		const id = create(station);
+		const other = create(station);
+		const uri = `kanban://${id}`;
+		expect(station.editKanban(uri, { role: "steward", oldText: "Secret mission", newText: "Clarified" }).ok).toBe(true);
+		const terminal = { status: "yield", report: "Still blocked" };
+		expect(station.executeFinish(other, launches[1].epoch, terminal).ok).toBe(true);
+		// The card read now carries a board revision newer than its last edit.
+		expect(station.executeFinish(id, launches[0].epoch, { ...terminal, baseRevision: station.readKanban(uri).revision }).ok).toBe(true);
+	});
 	test("legacy restore and foreign ownership", () => {
 		const { station } = setup();
 		const id = create(station);

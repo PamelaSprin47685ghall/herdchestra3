@@ -58,7 +58,12 @@ export function planKanbanWrite(state, uri, content, options, ownerId, now) {
 		if (Object.keys(journal).length) next.pendingDevopsEdits = journal;
 		else delete next.pendingDevopsEdits;
 	}
-	return ok({ id: card.id, nextState: { ...state, revision: state.revision + 1, cards: state.cards.map((c) => c.id === card.id ? next : c) } });
+	return ok({
+		id: card.id,
+		epoch: card.epoch,
+		contractChanged: Boolean(journal),
+		nextState: { ...state, revision: state.revision + 1, cards: state.cards.map((c) => c.id === card.id ? next : c) },
+	});
 }
 
 export function planStageSpec(launch, summary, signal) {
