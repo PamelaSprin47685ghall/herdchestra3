@@ -10,15 +10,16 @@ function setup(onDelta = null) {
 	return { station: new BoardStation({ tickets, onDelta, ownerId: "mine" }), launches };
 }
 function create(station) {
-	const t = station.onUserPrompt("request").triageItem.id;
-	return station.executeTriageApply({ consume: [t], emit: [{ title: "Searchable title", mission: "Secret mission", guards: ["finish"], checks: ["verify"] }] }).emitted[0].id;
+	station.onUserPrompt();
+	return station.executeTriageApply({ emit: [{ title: "Searchable title", mission: "Secret mission", guards: ["finish"], checks: ["verify"] }] }).emitted[0].id;
 }
 describe("collective memory", () => {
 	test("documents, revisions, roles and lifecycle protection", () => {
-		const { station } = setup();
-		const t = station.onUserPrompt("body").triageItem.id;
+		const { station, launches } = setup();
+		station.onUserPrompt();
+		const id = station.executeTriageApply({ emit: [{ title: "Title", mission: "Mission text", guards: ["guard"], checks: ["check"] }] }).emitted[0].id;
+		const t = station.executePropose(id, launches[0].epoch, { items: [{ title: "Side", body: "body" }] }).triageIds[0];
 		expect(station.readKanban(`kanban://${t}`).content).toContain("body");
-		const id = station.executeTriageApply({ consume: [t], emit: [{ title: "Title", mission: "Mission text", guards: ["guard"], checks: ["check"] }] }).emitted[0].id;
 		const uri = `kanban://${id}`;
 		expect(station.readKanban("kanban://").content).toBe(station.readKanban("kanban://index").content);
 		expect(station.readKanban("kanban://").content).not.toContain("Mission text");
@@ -70,8 +71,8 @@ describe("collective memory", () => {
 		let identity = { role: "steward" };
 		const tools = createToolCatalog({ station, host: { session: { roleOf: () => identity } } });
 		const call = (name, args) => tools.find((tool) => tool.name === name).execute("call", args, null, null, {});
-		const triage = station.onUserPrompt("request").triageItem.id;
-		const applied = call("kanban_triage_apply", { consume: [triage], emit: [{ title: "private title", mission: "private mission", guards: ["g"], checks: ["c"] }] });
+		station.onUserPrompt();
+		const applied = call("kanban_triage_apply", { emit: [{ title: "private title", mission: "private mission", guards: ["g"], checks: ["c"] }] });
 		expect(applied.content[0].text).not.toContain("private");
 		const spec = launches[0];
 		identity = { role: "devops", cardId: spec.cardId, epoch: spec.epoch };

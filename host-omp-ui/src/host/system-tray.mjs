@@ -137,6 +137,9 @@ app.run()
 function launch({ command, args, onClick, env }) {
 	return new Promise((resolve, reject) => {
 		const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], env: env ? { ...process.env, ...env } : process.env });
+		child.stdin?.on("error", () => {});
+		child.stdout?.on("error", () => {});
+		child.stderr?.on("error", () => {});
 		let settled = false;
 		let errors = "";
 		const lines = createInterface({ input: child.stdout });

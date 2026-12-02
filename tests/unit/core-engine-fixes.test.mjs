@@ -82,8 +82,8 @@ describe("card execution without a wall-clock limit", () => {
 			host: { task: { run: (spec) => { run = spec; return new Promise((r) => { resolve = r; }); } } },
 		});
 		const st = engine.station;
-		const id = st.onUserPrompt("go").triageItem.id;
-		st.executeTriageApply({ consume: [id], emit: [card("A")] });
+		st.onUserPrompt();
+		st.executeTriageApply({ emit: [card("A")] });
 		await tick(30);
 		expect(run.signal.aborted).toBe(false);
 		expect(st.snapshot().cards[0].column).toBe("in-progress");
@@ -174,8 +174,8 @@ describe("context-usage", () => {
 				publishBoard: () => {},
 			},
 		});
-		const t0 = station.onUserPrompt("x").triageItem.id;
-		station.executeTriageApply({ consume: [t0], emit: [card("A")] });
+		station.onUserPrompt();
+		station.executeTriageApply({ emit: [card("A")] });
 		expect(station.snapshot().contextUsage).toBeUndefined();
 		const spec = dispatches[0];
 		station.executeCancel({ id: spec.cardId });
@@ -186,7 +186,8 @@ describe("context-usage", () => {
 		});
 		expect(station.snapshot().contextUsage).toBeUndefined(); // stale epoch ignored
 
-		station.executeTriageApply({ consume: [station.onUserPrompt("y").triageItem.id], emit: [card("B")] });
+		station.onUserPrompt();
+		station.executeTriageApply({ emit: [card("B")] });
 		const spec2 = dispatches[1];
 		station.reconcileStage(spec2.cardId, spec2.epoch, spec2.stage, {
 			ok: true,

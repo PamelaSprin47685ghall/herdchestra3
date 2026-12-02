@@ -15,7 +15,8 @@ const contract = { title: "Check the contract", mission: "Old mission", guards: 
 const ref = { agentId: "K-001-devops", sessionFile: "/saved/K-001-devops.jsonl", compatibilityKey: "hash", model: "p/m", effort: "low" };
 
 function start(station, review = true) {
-	return station.executeTriageApply({ consume: [station.onUserPrompt("Start").triageItem.id], emit: [{ ...contract, review }] }).emitted[0].id;
+	station.onUserPrompt();
+	return station.executeTriageApply({ emit: [{ ...contract, review }] }).emitted[0].id;
 }
 
 function toReview(station, launches) {

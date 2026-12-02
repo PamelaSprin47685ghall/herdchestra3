@@ -165,13 +165,14 @@ export function installToolGate({ pi, roleOf, writeQueue, protocolFor, onAgent, 
 	pi.on("session_start", async (_event, ctx) => { await syncRoleTools(ctx); });
 	pi.on("before_agent_start", async (_event, ctx) => { await syncRoleTools(ctx, true); });
 	pi.on("tool_call", async (event, ctx) => {
-		const synced = await syncRoleTools(ctx);
 		const { role } = roleOf(ctx);
+		if (!BLACKLIST[role]) return undefined;
+		const synced = await syncRoleTools(ctx);
 		const name = event.toolName;
 		const uri = virtualPath(name, event.input);
 		const reason = documentDenial(role, name, uri);
 		if (reason) return { block: true, reason };
-		if (!BLACKLIST[role] || BLACKLIST[role].has(name)) return { block: true, reason: `${role} cannot call ${name}.` };
+		if (BLACKLIST[role].has(name)) return { block: true, reason: `${role} cannot call ${name}.` };
 		if (!synced.has(name)) {
 			if (uri) return { block: true, reason: "The native kanban:// tool binding is unavailable." };
 			if (isWriteTool(name)) return { block: true, reason: "The native tool lock binding is unavailable." };

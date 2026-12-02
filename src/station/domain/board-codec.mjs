@@ -1,8 +1,14 @@
 // `.kanban/board.json` serialization & crash recovery codec.
 //
-// On restart, any orphaned `in-progress` or `in-review` cards fall back cleanly
-// to `todo` (preserving revisions, feedback, and devopsReport, bumping epoch),
-// and all unconsumed `triage` items reset `presented = false` so Steward wakes.
+// On restart, nothing auto-runs before the user speaks:
+//   - If the board was not explicitly paused, any leftover active cards
+//     (`todo`, `in-progress`, `in-review`) are recovered to `yielded` (preserving
+//     revisions, feedback, devopsReport, and devopsSessionRef, bumping epoch) so
+//     Steward can resurrect them only if the user asks to continue.
+//   - If the board was explicitly paused (`enginePaused` / `globalPause`),
+//     `in-progress` / `in-review` orphans fall back to `todo` while staying paused.
+//   - Unconsumed `triage` items keep `presented = true` so startup never wakes
+//     Steward unprompted; they remain visible in `kanban://` when the user speaks.
 
 import {
 	ALL_CARD_COLUMNS,
@@ -97,12 +103,14 @@ export function deserializeBoard(raw, { limitsOverride = null, now = Date.now() 
 			title: trimOrNull(item.title) ?? "(untitled)",
 			body: trimOrNull(item.body) ?? "",
 			scope: normalizeStringList(item.scope),
-			// Crash recovery: re-present all unconsumed triage items on restart.
-			presented: false,
+			// Never auto-wake Steward on restart before the user speaks; items stay
+			// visible in kanban:// and the session baseline for the user's next turn.
+			presented: true,
 			createdAt: nonNegInt(item.createdAt, now),
 		});
 	}
 
+	const wasPaused = Boolean(parsed.enginePaused || parsed.globalPause);
 	const cards = [];
 	const seenCards = new Set();
 	const recoveredCardIds = [];
@@ -115,12 +123,18 @@ export function deserializeBoard(raw, { limitsOverride = null, now = Date.now() 
 			return failure("INVALID_BOARD", `Duplicate card id "${card.id}".`);
 		}
 		seenCards.add(card.id);
-		const isOrphan = card.column === "in-progress" || card.column === "in-review";
+		const isInFlight = card.column === "in-progress" || card.column === "in-review";
+		const isUnconfirmedActive = !wasPaused && (isInFlight || card.column === "todo");
+		const isOrphan = isInFlight || isUnconfirmedActive;
 		if (isOrphan) recoveredCardIds.push(card.id.trim());
+		const recoveredColumn = isUnconfirmedActive ? "yielded" : isInFlight ? "todo" : card.column;
+		const recoveredReport = isUnconfirmedActive
+			? (trimOrNull(card.report) ?? "Interrupted when previous session exited; awaiting user confirmation to continue or cancel.")
+			: trimOrNull(card.report);
 		cards.push({
 			id: card.id.trim(),
 			...(card.ownerId ? { ownerId: card.ownerId } : {}),
-			column: isOrphan ? "todo" : card.column,
+			column: recoveredColumn,
 			title: trimOrNull(card.title) ?? "(untitled)",
 			mission: trimOrNull(card.mission) ?? "",
 			guards: normalizeStringList(card.guards),
@@ -143,13 +157,13 @@ export function deserializeBoard(raw, { limitsOverride = null, now = Date.now() 
 			...(isPlainObject(card.contextUsage) ? { contextUsage: { ...card.contextUsage } } : {}),
 			lastFeedback: trimOrNull(card.lastFeedback),
 			devopsReport: trimOrNull(card.devopsReport),
-			report: trimOrNull(card.report),
+			report: recoveredReport,
 			sourceTriageIds: normalizeStringList(card.sourceTriageIds),
 			note: trimOrNull(card.note),
 			createdAt: nonNegInt(card.createdAt, now),
 			updatedAt: isOrphan ? now : nonNegInt(card.updatedAt, now),
 			startedAt: typeof card.startedAt === "number" ? card.startedAt : null,
-			finishedAt: typeof card.finishedAt === "number" ? card.finishedAt : null,
+			finishedAt: isUnconfirmedActive ? now : (typeof card.finishedAt === "number" ? card.finishedAt : null),
 		});
 	}
 

@@ -3,7 +3,7 @@ import { createEngine } from "../../src/index.mjs";
 import { KanbanDelta } from "../../src/station/domain/kanban-delta.mjs";
 import { renderYamlView } from "../../src/station/domain/yaml-view.mjs";
 import { renderYamlView as reference } from "../../host-omp/src/host/yaml-view.mjs";
-import { applyTriageFlatMap, createInitialBoardState, enqueueUserPrompt, finishDevOps, reconcileAbnormalExit } from "../../src/station/domain/card-fsm.mjs";
+import { applyTriageFlatMap, beginUserTurn, createInitialBoardState, finishDevOps, reconcileAbnormalExit } from "../../src/station/domain/card-fsm.mjs";
 import { deserializeBoard, serializeBoard } from "../../src/station/domain/board-codec.mjs";
 import { parseKanbanWrite, renderKanbanDocument } from "../../src/station/domain/kanban-document.mjs";
 import { buildDevOpsPrompt, buildQaPrompt } from "../../src/station/domain/prompts.mjs";
@@ -33,8 +33,8 @@ describe("YAML, resync and soft estimates", () => {
  test("baseline respects UTF-8 byte budget for long titles", () => {
   for (const title of ["估".repeat(80), "a".repeat(80), '"\\'.repeat(80)]) {
    const engine = createEngine();
-   const id = engine.station.onUserPrompt("work").triageItem.id;
-   engine.station.executeTriageApply({ consume: [id], emit: Array.from({ length: 24 }, (_, i) => ({ title: title + i, mission: "m", guards: ["g"], checks: ["c"] })) });
+   engine.station.onUserPrompt();
+   engine.station.executeTriageApply({ emit: Array.from({ length: 24 }, (_, i) => ({ title: title + i, mission: "m", guards: ["g"], checks: ["c"] })) });
    engine.subscribe("s", "*");
    for (const card of engine.station.snapshot().cards.slice(0, 6)) engine.subscribe("s", card.id);
    engine.markNeedsFullResync("s");
@@ -45,8 +45,8 @@ describe("YAML, resync and soft estimates", () => {
   }
  });
  test("estimate persists and produces a soft terminal appraisal", () => {
-  const initial = enqueueUserPrompt(createInitialBoardState(), "work", 0).nextState;
-  const created = applyTriageFlatMap(initial, { consume: [initial.triage[0].id], emit: [{ title: "A", mission: "M", guards: ["G"], checks: ["C"], review: false, estimatedMinutes: "10m" }], now: 0 });
+  const initial = beginUserTurn(createInitialBoardState()).nextState;
+  const created = applyTriageFlatMap(initial, { emit: [{ title: "A", mission: "M", guards: ["G"], checks: ["C"], review: false, estimatedMinutes: "10m" }], now: 0 });
   const card = { ...created.emitted[0], column: "in-progress", startedAt: 0 };
   expect(card.estimatedMinutes).toBe(10);
   expect(buildDevOpsPrompt(card, null).match(/Soft estimate/g)).toHaveLength(1);

@@ -23,15 +23,8 @@ import { wireCommands } from "./commands.mjs";
 import { wireHooks } from "./hooks.mjs";
 import { buildBridgeCapabilities } from "./tickets.mjs";
 
-let runtime = null;
-
 function diagnostics() {
 	return { record };
-}
-
-function status() {
-	if (runtime?.url) return { url: runtime.url, reason: null };
-	return { url: null, reason: runtime?.reason ?? "no active main session" };
 }
 
 const startRuntime = createStartRuntimeTicket({ record });
@@ -39,8 +32,8 @@ const startRuntime = createStartRuntimeTicket({ record });
 // Teardown order matters. `disposed` goes first so a boot still in flight
 // cannot install a runtime; then we wait for that boot to settle (bounded),
 // so its later writes land before the final flush; then the flush runs while
-// `runtime` still resolves dispatch; only then do we clear and tear down.
-// A boot that is already past its disposed checks closes its own server.
+// the caller's runtime still resolves dispatch; only then do we clear and tear
+// down. A boot that is already past its disposed checks closes its own server.
 function settleBoot(boot, deadlineMs) {
 	if (!boot) return Promise.resolve();
 	return new Promise((resolve) => {
@@ -58,18 +51,18 @@ function settleBoot(boot, deadlineMs) {
 }
 
 // A station's dispatch must resolve through the runtimeRef it was born with.
-// Reading the module-level current runtime at flush time would deliver one
+// Reading a shared runtime reference at flush time would deliver one
 // session's pending deltas to whichever session was installed most recently.
 export function bindStationDispatch(runtimeRef) {
 	return (event) => runtimeRef?.capabilitiesDispatch?.(event);
 }
 
-export async function shutdownRuntime(current, { deadlineMs = 2000 } = {}) {
+export async function shutdownRuntime(current, { deadlineMs = 2000, onClear = null } = {}) {
 	if (!current) return;
 	current.disposed = true;
 	await settleBoot(current.bootPromise, deadlineMs);
 	current.station?.flushDeltas?.();
-	if (runtime === current) runtime = null;
+	onClear?.(current);
 	current.unsubscribeCapture?.();
 	try {
 		current.editorBinding?.dispose?.();
@@ -104,11 +97,28 @@ export async function shutdownRuntime(current, { deadlineMs = 2000 } = {}) {
 }
 
 export function wireUiExtension(pi, env = {}) {
+	// Strictly per extension instance: in-process subagents load this module
+	// too and must never overwrite, receive events from, or tear down the main
+	// session's UI runtime.
+	let runtime = null;
+
+	function status() {
+		if (runtime?.url) return { url: runtime.url, reason: null };
+		return { url: null, reason: runtime?.reason ?? "no active main session" };
+	}
+
+	const clearIfCurrent = (target) => {
+		if (runtime === target) runtime = null;
+	};
+
 	const onSessionStart = async (_event, ctx) => {
 		try {
-			if (!ctx || ctx.agent?.kind === "sub") {
+			if (!ctx || (ctx.agent?.kind && ctx.agent.kind !== "main")) {
 				runtime = { reason: "session is not a main session", url: null };
 				return;
+			}
+			if (runtime?.station || runtime?.server) {
+				await shutdownRuntime(runtime, { onClear: clearIfCurrent });
 			}
 			const isTui = isTuiSurface(ctx);
 			const modules = isTui ? await loadTuiModules(pi) : null;
@@ -191,7 +201,8 @@ export function wireUiExtension(pi, env = {}) {
 	};
 
 	const onSessionShutdown = async () => {
-		await shutdownRuntime(runtime);
+		const current = runtime;
+		await shutdownRuntime(current, { onClear: clearIfCurrent });
 	};
 
 	wireHooks({

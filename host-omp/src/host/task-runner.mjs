@@ -96,10 +96,18 @@ export function createTaskRunner({
 		const rootCtx = getRootContext?.() ?? null;
 		const cwd = rootCtx?.cwd ?? process.cwd();
 		const devops = spec.role === "devops";
-		const agentId = devops ? `${spec.cardId}-devops` : spec.id;
-		const artifactsDir = devops ? join(cwd, ".kanban", "agent-sessions") : undefined;
-		const sessionFile = artifactsDir ? join(artifactsDir, `${agentId}.jsonl`) : undefined;
+		const agentId = devops ? `${spec.cardId}-devops` : `${spec.cardId}-qa-${spec.epoch}`;
 		const parent = rootCtx?.sessionManager;
+		const parentSessionFile = parent?.getSessionFile?.();
+		// OMP Agent Hub filters `AgentRegistry.global()` to refs whose `sessionFile`
+		// lives inside `<parentSessionFile without .jsonl>/` (`isSessionTreeRef`).
+		// Keep both DevOps and QA transcripts in the parent session's artifacts tree
+		// whenever the main session is on disk so every worker appears in Agent Hub.
+		const sessionArtifactsDir = typeof parentSessionFile === "string" && parentSessionFile.endsWith(".jsonl")
+			? parentSessionFile.slice(0, -".jsonl".length)
+			: null;
+		const artifactsDir = sessionArtifactsDir ?? (devops ? join(cwd, ".kanban", "agent-sessions") : undefined);
+		const sessionFile = artifactsDir ? join(artifactsDir, `${agentId}.jsonl`) : undefined;
 		const parentAgentId = rootCtx?.agent?.id ?? runtime?.MAIN_AGENT_ID;
 		const rootSessionId = parent?.getSessionId?.();
 		let sessionResumed = false;
@@ -192,12 +200,15 @@ export function createTaskRunner({
 			const ompRegistry = runtime?.AgentRegistry?.global();
 			const nativeRegistry = devops ? ompRegistry : null;
 			const rootSession = parentAgentId ? ompRegistry?.get(parentAgentId)?.session : null;
+			const subagentEventBus = rootSession?.subagentEventBus ?? pi?.events;
 			const shared = {
 				id: agentId,
 				index,
 				description: spec.label,
 				agent,
+				detached: true,
 				eventBus: pi?.events,
+				subagentEventBus,
 				artifactsDir,
 				signal: runController.signal,
 				onProgress(progress) {
@@ -223,6 +234,30 @@ export function createTaskRunner({
 					});
 				},
 			};
+			const matchesLiveContract = (liveSession) => {
+				if (!liveSession || !ref) return false;
+				const effort = liveSession.configuredThinkingLevel?.() ?? "off";
+				const liveModel = liveSession.model;
+				const identity = liveModel && `${liveModel.provider}/${liveModel.id}`;
+				if ((ref.effort ?? "off") !== effort || ref.modelIdentity !== identity) return false;
+				const enabled = new Set(liveSession.getEnabledToolNames?.() ?? []);
+				const liveTools = typeof liveSession.getAllToolInfos === "function"
+					? liveSession.getAllToolInfos().filter(({ name }) => enabled.has(name))
+					: null;
+				return liveTools ? ref.toolFingerprint === toolFingerprint(liveTools) : false;
+			};
+			const releasePriorAgent = async (prior) => {
+				if (!prior || !ompRegistry) return;
+				if (prior.session) {
+					if (typeof runtime?.AgentLifecycleManager?.global === "function") {
+						await runtime.AgentLifecycleManager.global().release(agentId, prior);
+					} else if (typeof runtime?.finalizeSubagentLifecycle === "function") {
+						await runtime.finalizeSubagentLifecycle({ id: agentId, session: prior.session, aborted: false, keepAlive: false, isolated: false, agentIdleTtlMs: 0, reviveSession: null });
+					}
+				}
+				const current = ompRegistry.get(agentId);
+				if (current === prior && !current.session) ompRegistry.unregister(agentId, current);
+			};
 			const canResume = devops && spec.allowResume && spec.resumePrompt && ref?.agentId === agentId && ref.sessionFile === sessionFile &&
 				key && ref.compatibilityKey === key && (!nativeRegistry || ref.toolFingerprint) && typeof runtime?.runSubagentFollowUpTurn === "function";
 			let singleResult;
@@ -232,12 +267,17 @@ export function createTaskRunner({
 				let registered;
 				try {
 					registered = nativeRegistry?.get(agentId);
-					// One-shot OMP runs normally unregister; an aborted run leaves a tombstone.
-					// Either parked registration or native tombstone reopening uses the cold reviver.
+					// A kept-alive DevOps worker stays `idle` or `parked` in AgentRegistry
+					// so it remains visible in Agent Hub. Re-register only after a cold restart.
 					if (!registered && nativeRegistry) {
 						registered = nativeRegistry.register({ id: agentId, displayName: agent.name, kind: "sub", parentId: parentAgentId, sessionFile, session: null, status: "parked", history: { rootSessionId } });
 					}
 					if (registered && registered.sessionFile !== sessionFile) throw new Error("DevOps agent ID is owned by a different session.");
+					if (registered?.session) {
+						// Live `idle` sessions skip cold revival (`replayRevivedAgentStart`), so validate the contract up front.
+						contractVerified = matchesLiveContract(registered.session);
+						if (!contractVerified) throw new Error("DevOps live session contract drifted.");
+					}
 					singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, signal: AbortSignal.any([runController.signal, resumeController.signal]), get message() {
 						// OMP reads the message after reviving the session and replaying its start hooks.
 						runController.signal.throwIfAborted();
@@ -248,12 +288,7 @@ export function createTaskRunner({
 					sessionResumed = !resumeController.signal.aborted && (terminalCommitted || (singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted));
 				} catch (error) {
 					record("task-runner", error, { cardId: spec.cardId, phase: "revive" });
-				} finally {
-					// Follow-up adopts the cold session; Kanban stages are one-shot.
-					const live = nativeRegistry?.get(agentId);
-					if (live?.sessionFile === sessionFile && live.session) {
-						await runtime.finalizeSubagentLifecycle({ id: agentId, session: live.session, aborted: false, keepAlive: false, isolated: false, agentIdleTtlMs: 0, reviveSession: null });
-					} else if (registered?.status === "parked") nativeRegistry.unregister(agentId, registered);
+					if (registered?.status === "parked" && !registered.session) nativeRegistry?.unregister(agentId, registered);
 				}
 				resuming = false;
 			}
@@ -261,10 +296,10 @@ export function createTaskRunner({
 				observedContract = undefined;
 				lastUsage = undefined;
 				if (artifactsDir) {
-					spec.onSessionRef?.(null);
+					if (devops) spec.onSessionRef?.(null);
 					await mkdir(artifactsDir, { recursive: true });
-					const old = nativeRegistry?.get(agentId);
-					if (old?.sessionFile === sessionFile && !old.session) nativeRegistry.unregister(agentId, old);
+					const old = ompRegistry?.get(agentId);
+					if (old && old.sessionFile === sessionFile) await releasePriorAgent(old);
 					// runSubprocess opens an existing file in place, which isn't a fresh session.
 					await archiveSession(sessionFile);
 				}
@@ -278,16 +313,19 @@ export function createTaskRunner({
 					parentActiveProvider: rootCtx?.model?.provider,
 					modelRegistry: rootCtx?.modelRegistry,
 					settings: rootSession?.settings,
+					asyncJobManager: rootSession?.asyncJobManager,
 					preloadedExtensionPaths: extensions,
 					preloadedPreparedExtensions: rootSession?.preparedExtensions,
-					sessionFile: parent?.getSessionFile?.(),
+					sessionFile: parentSessionFile,
 					parentAgentId,
 					rootSessionId,
 					parentSessionKey: rootSessionId,
 					enableIrc: false,
 					// OMP's cold reviver doesn't expose MCP management in bash. Match it on spawn.
 					...(devops && rootSession ? { enableMCP: false, enableLsp: Boolean(rootSession.getToolByName?.("lsp")) } : {}),
-					keepAlive: false,
+					// Keep transcript-backed Kanban workers registered in AgentRegistry (`idle` -> TTL `parked`)
+					// so `kanban_finish`/`kanban_verdict` leave them visible as Done in Agent Hub rather than tombstoned/unregistered.
+					keepAlive: Boolean(sessionFile),
 					taskDepth: 0,
 				});
 			}

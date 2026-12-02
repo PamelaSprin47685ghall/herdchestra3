@@ -90,22 +90,55 @@ export function getProcessRegistry() {
 					}
 				},
 
-				drainSession(engine, subscriberId) {
+				drainSession(engine, subscriberId, retryContext = null) {
 					const session = getState().liveSessions.get(engine)?.get(subscriberId);
 					if (!session) return undefined;
+					const formatStaged = (staged) => {
+						if (!staged) return undefined;
+						if (staged.baseline !== null) {
+							return { customType: "kanban-delta", content: `[Kanban baseline]\n${staged.baseline}${staged.deltas.length ? `\n${deltaText(engine, staged.deltas)}` : ""}`, display: false, attribution: "agent" };
+						}
+						if (!staged.deltas.length) return undefined;
+						return { customType: "kanban-delta", content: deltaText(engine, staged.deltas), display: false, attribution: "agent" };
+					};
+					const mergeDeltas = (existing, incoming) => {
+						const bySeq = new Map();
+						for (const item of existing) bySeq.set(item.seq, item);
+						for (const item of incoming) bySeq.set(item.seq, item);
+						return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+					};
+					const isPolicyRetry = Boolean(
+						retryContext &&
+						session.staged &&
+						session.staged.prompt === retryContext.prompt &&
+						session.staged.systemPromptSig !== retryContext.systemPromptSig,
+					);
 					const unseen = engine.drainDeltas(subscriberId);
+					const pending = session.pending.splice(0);
+					let staged = isPolicyRetry ? session.staged : null;
 					if (!Array.isArray(unseen)) {
-						const deltas = [...unseen.deltas, ...session.pending].sort((a, b) => a.seq - b.seq);
-						session.pending.length = 0;
-						return { customType: "kanban-delta", content: `[Kanban baseline]\n${unseen.baseline}${deltas.length ? `\n${deltaText(engine, deltas)}` : ""}`, display: false, attribution: "agent" };
+						staged = {
+							baseline: unseen.baseline,
+							deltas: mergeDeltas(unseen.deltas, pending),
+							prompt: retryContext?.prompt ?? null,
+							systemPromptSig: retryContext?.systemPromptSig ?? null,
+						};
+					} else if (unseen.length || pending.length) {
+						staged = {
+							baseline: staged?.baseline ?? null,
+							deltas: mergeDeltas(staged?.deltas ?? [], [...unseen, ...pending]),
+							prompt: retryContext?.prompt ?? null,
+							systemPromptSig: retryContext?.systemPromptSig ?? null,
+						};
+					} else if (staged && retryContext) {
+						staged = { ...staged, systemPromptSig: retryContext.systemPromptSig };
 					}
-					if (!session.pending.length && !unseen.length) return undefined;
-					if (session.pending.length) {
-						unseen.push(...session.pending);
-						unseen.sort((a, b) => a.seq - b.seq);
-						session.pending.length = 0;
-					}
-					return { customType: "kanban-delta", content: deltaText(engine, unseen), display: false, attribution: "agent" };
+					session.staged = retryContext ? staged : null;
+					return formatStaged(staged);
+				},
+				commitSession(engine, subscriberId) {
+					const session = getState().liveSessions.get(engine)?.get(subscriberId);
+					if (session) session.staged = null;
 				},
 				/** First-writer-wins engine slot per canonical project cwd. */
 				engineFor(cwd, create) {

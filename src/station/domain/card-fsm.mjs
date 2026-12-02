@@ -90,39 +90,32 @@ function replaceCardAt(cards, index, nextCard) {
 }
 
 /**
- * Record an explicit user prompt into the triage inbox.
- * Resets the per-user-request card emission budget and nudge streak.
+ * Begin a new user turn: reset per-user-turn emission/resurrection budgets and
+ * nudge state without duplicating the user's message into `triage` (DRY: user
+ * prompts stay in Steward's conversation; `triage` holds async DevOps/QA items).
+ * Idempotent across host `before_agent_start` policy retries.
  */
-export function enqueueUserPrompt(state, text, now = Date.now()) {
-	const body = trimOrNull(text);
-	if (!body) return failure("EMPTY_PROMPT", "User prompt must be a non-empty string.");
-	const id = formatId("T", state.nextTriageSeq);
-	const item = {
-		id,
-		kind: "user",
-		fromCardId: null,
-		// User input sits at gen = -1 so flatMap emits gen = 0 cards.
-		gen: -1,
-		title: summarizeTitle(body),
-		body,
-		scope: [],
-		presented: true,
-		createdAt: now,
-	};
+export function beginUserTurn(state) {
+	if (
+		state.turnCardsEmitted === 0 &&
+		state.resurrectionsThisTurn === 0 &&
+		!state.steward.awaitingUser &&
+		state.steward.wakeNudgeStreak === 0
+	) {
+		return ok({ changed: false, nextState: state });
+	}
 	const nextState = {
 		...state,
 		revision: state.revision + 1,
-		nextTriageSeq: state.nextTriageSeq + 1,
 		turnCardsEmitted: 0,
 		resurrectionsThisTurn: 0,
-		triage: [...state.triage, item],
 		steward: {
 			...state.steward,
 			awaitingUser: false,
 			wakeNudgeStreak: 0,
 		},
 	};
-	return ok({ triageItem: cloneTriageItem(item), nextState });
+	return ok({ changed: true, nextState });
 }
 
 /**
@@ -205,17 +198,22 @@ function validateEmitCard(raw, index) {
 }
 
 /**
- * Steward atomic flatMap: Triage+ -> Todo*.
+ * Steward atomic dispatch & flatMap: Triage* -> Todo*.
  *
- * Atomically deletes every ID in `consume` from `triage` and appends 0..N new
- * cards into `todo`. Any validation or variant failure rejects the entire batch.
+ * Atomically deletes every ID in `consume` (empty when dispatching directly from
+ * a user message) and appends 0..N new cards into `todo`. Requires at least one
+ * consumed triage ID or at least one emitted card; any validation or variant
+ * failure rejects the entire batch.
  */
-export function applyTriageFlatMap(state, { consume, emit = [], note = null, now = Date.now() }) {
-	if (!Array.isArray(consume) || consume.length === 0) {
-		return failure("INVALID_CONSUME", "kanban_triage_apply requires at least one triage ID in consume.");
+export function applyTriageFlatMap(state, { consume = [], emit = [], note = null, now = Date.now() }) {
+	if (!Array.isArray(consume)) {
+		return failure("INVALID_CONSUME", "consume must be an array of triage IDs (omit or pass [] for direct user dispatch).");
 	}
 	if (!Array.isArray(emit)) {
 		return failure("INVALID_EMIT", "emit must be an array (use [] to acknowledge or dismiss without emitting cards).");
+	}
+	if (consume.length === 0 && emit.length === 0) {
+		return failure("INVALID_CONSUME", "kanban_triage_apply requires at least one triage ID in consume or at least one card in emit.");
 	}
 	const consumeIds = [];
 	const consumeSet = new Set();
@@ -239,7 +237,7 @@ export function applyTriageFlatMap(state, { consume, emit = [], note = null, now
 		consumedItems.push(item);
 	}
 
-	const maxConsumedGen = Math.max(...consumedItems.map((item) => item.gen));
+	const maxConsumedGen = consumedItems.length > 0 ? Math.max(...consumedItems.map((item) => item.gen)) : -1;
 	const nextGen = Math.max(0, maxConsumedGen + 1);
 
 	const validatedSpecs = [];

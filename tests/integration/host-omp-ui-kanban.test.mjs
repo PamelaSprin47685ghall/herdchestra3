@@ -12,6 +12,7 @@ import path from "node:path";
 import { wireExtension } from "../../host-omp/src/activation/index.mjs";
 import { resetProcessRegistry } from "../../host-omp/src/host/process-registry.mjs";
 import { createKanbanStorage } from "../../host-omp/src/host/storage.mjs";
+import { wireUiExtension } from "../../host-omp-ui/src/activation/index.mjs";
 import { createKanbanObserver } from "../../host-omp-ui/src/host/kanban-watcher.mjs";
 import { createHostTickets } from "../../host-omp-ui/src/host/tickets/host-tickets.mjs";
 import { buildBridgeCapabilities } from "../../host-omp-ui/src/activation/tickets.mjs";
@@ -98,10 +99,9 @@ describe("host-omp-ui Kanban integration", () => {
 		});
 
 		try {
-			// Steward adds triage and emits a card on host-omp.
-			const t0 = wired.engine.station.onUserPrompt("Ship Kanban UI").triageItem.id;
+			// Steward emits a card directly on host-omp.
+			wired.engine.station.onUserPrompt();
 			const applied = wired.engine.station.executeTriageApply({
-				consume: [t0],
 				emit: [
 					{
 						title: "Build Kanban 5-column board",
@@ -157,5 +157,58 @@ describe("host-omp-ui Kanban integration", () => {
 		} finally {
 			observer.dispose();
 		}
+	});
+
+	test("subagent wireUiExtension lifecycle does not clobber or tear down the main session UI runtime", async () => {
+		const cwd = makeTempDir();
+		const makeUiPi = () => {
+			const handlers = new Map();
+			const commands = new Map();
+			return {
+				handlers,
+				commands,
+				events: createSharedEventBus(),
+				on(ev, fn) {
+					if (!handlers.has(ev)) handlers.set(ev, []);
+					handlers.get(ev).push(fn);
+				},
+				async emit(ev, payload, ctx) {
+					for (const fn of handlers.get(ev) ?? []) await fn(payload, ctx);
+				},
+				registerCommand(name, def) {
+					commands.set(name, def);
+				},
+			};
+		};
+		const mainPi = makeUiPi();
+		const subPi = makeUiPi();
+		wireUiExtension(mainPi, { port: 0, token: "test-token" });
+		wireUiExtension(subPi, { port: 0, token: "test-token" });
+
+		const mainNotes = [];
+		const mainCtx = {
+			cwd,
+			mode: "headless",
+			hasUI: false,
+			agent: { id: "Main", kind: "main" },
+			sessionManager: { getSessionId: () => "s1", getSessionFile: () => null, getSessionName: () => null, getCwd: () => cwd, getBranch: () => [] },
+			ui: { notify: (msg, level) => mainNotes.push({ msg, level }) },
+		};
+		const subCtx = {
+			cwd,
+			mode: "headless",
+			hasUI: false,
+			agent: { id: "K-001-devops", kind: "sub" },
+			sessionManager: { getSessionId: () => "s2", getSessionFile: () => null, getSessionName: () => null, getCwd: () => cwd, getBranch: () => [] },
+		};
+
+		await mainPi.emit("session_start", {}, mainCtx);
+		await subPi.emit("session_start", {}, subCtx);
+		await subPi.emit("session_shutdown", {}, subCtx);
+
+		await mainPi.commands.get("web").handler("", mainCtx);
+		expect(mainNotes.at(-1)?.msg ?? "").not.toContain("session is not a main session");
+		expect(mainNotes.at(-1)?.msg ?? "").not.toContain("no active main session");
+		await mainPi.emit("session_shutdown", {}, mainCtx);
 	});
 });

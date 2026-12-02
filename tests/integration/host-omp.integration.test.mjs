@@ -193,6 +193,48 @@ const text = (result) => result.content[0].text;
 const cardInput = (title, mission) => ({ title, mission, guards: ["Finish"], checks: ["Verify"], review: false });
 
 describe("host-omp integration", () => {
+	test("DRY user input: policy retries create zero triage, keep baseline, and allow direct emit", async () => {
+		const cwd = makeTempDir();
+		const pi = createFakePi();
+		const root = attachTools(pi, makeRootCtx(cwd, { hasUI: true }));
+		const wired = wireExtension(pi, {}, { cwd, loadOmp, runSubprocess: () => new Promise(() => {}) });
+		await pi.emit("session_start", {}, root);
+		// Simulate OMP AGENT_START_POLICY_MAX_ATTEMPTS retrying before_agent_start when base systemPrompt changes.
+		const attempt1 = await pi.emit("before_agent_start", { reason: "prompt", prompt: "fix bug", systemPrompt: ["base-v1"] }, root);
+		const attempt2 = await pi.emit("before_agent_start", { reason: "prompt", prompt: "fix bug", systemPrompt: ["base-v2"] }, root);
+		expect(attempt1.message.content).toContain("[Kanban baseline]");
+		expect(attempt2.message.content).toContain("[Kanban baseline]");
+		expect(wired.engine.station.snapshot().triage).toHaveLength(0);
+		await pi.emit("agent_start", {}, root);
+		// Committed turn clears staged baseline so the next turn does not repeat it.
+		const nextTurn = await pi.emit("before_agent_start", { reason: "prompt", prompt: "fix bug", systemPrompt: ["base-v2"] }, root);
+		expect(nextTurn.message).toBeUndefined();
+		expect(wired.engine.station.snapshot().triage).toHaveLength(0);
+		// Steward dispatches directly without consuming a redundant user triage item.
+		const applied = await execute(pi, root, "kanban_triage_apply", { emit: [cardInput("Fix bug", "Patch root cause")] });
+		expect(applied.isError).toBeUndefined();
+		expect(text(applied)).toStartWith("emit:K-001");
+		wired.engine.station.onPauseToggle("hard", "cleanup");
+		await pi.emit("session_shutdown", {}, root);
+	});
+	test("unbound external subagents do not hijack Steward tools or shut down the main engine", async () => {
+		const cwd = makeTempDir();
+		const pi = createFakePi();
+		const root = attachTools(pi, makeRootCtx(cwd, { hasUI: true }));
+		const wired = wireExtension(pi, {}, { cwd, loadOmp });
+		await pi.emit("session_start", {}, root);
+		const extPi = createFakePi();
+		wireExtension(extPi, {}, { cwd, loadOmp });
+		const extCtx = attachTools(extPi, makeRootCtx(cwd, { hasUI: false }));
+		extCtx.agent = { id: "native-scout-1", kind: "sub" };
+		await extPi.emit("session_start", {}, extCtx);
+		expect(await extPi.emit("tool_call", { toolName: "bash", input: {} }, extCtx)).toBeUndefined();
+		expect(await extPi.emit("before_agent_start", { reason: "prompt", prompt: "scout task", systemPrompt: ["base"] }, extCtx)).toBeUndefined();
+		await extPi.emit("session_shutdown", {}, extCtx);
+		// Main Steward engine remains live in the shared process registry.
+		expect(wired.registry.peekEngine(cwd)).toBe(wired.engine);
+		await pi.emit("session_shutdown", {}, root);
+	});
 	test("goal continuation follows two real card wakes without affecting devops sessions", async () => {
 		const cwd = makeTempDir();
 		const pi = createFakePi();
@@ -217,7 +259,7 @@ describe("host-omp integration", () => {
 		await pi.emit("before_agent_start", { prompt: "ordinary user prompt", systemPrompt: [] }, root);
 		for (let cycle = 0; cycle < 2; cycle++) {
 			const ids = wired.engine.station.snapshot().triage.map((item) => item.id);
-			await pi.tools.get("kanban_triage_apply").execute(`apply-${cycle}`, { consume: ids, emit: [{ title: `Card ${cycle}`, mission: "Complete work", guards: ["Finish"], checks: ["Check"], review: false }] }, undefined, undefined, root);
+			await pi.tools.get("kanban_triage_apply").execute(`apply-${cycle}`, { ...(ids.length ? { consume: ids } : {}), emit: [{ title: `Card ${cycle}`, mission: "Complete work", guards: ["Finish"], checks: ["Check"], review: false }] }, undefined, undefined, root);
 			await pi.emit("agent_end", { messages: [] }, root);
 			expect(root.session.goalRuntime.buildContinuationPrompt()).toBeUndefined();
 			await untilStageReady(() => pending.length > 0);
@@ -365,8 +407,7 @@ describe("host-omp integration", () => {
 		const wired = wireExtension(pi, {}, { cwd, loadOmp, runSubprocess: (opts) => new Promise((resolve) => runs.push({ opts, resolve })) });
 		await pi.emit("session_start", {}, root);
 		await pi.emit("before_agent_start", { prompt: "Two independent tasks" }, root);
-		const triageId = wired.engine.station.snapshot().triage[0].id;
-		const applied = await execute(pi, root, "kanban_triage_apply", { consume: [triageId], emit: [cardInput("A", "Initial mission"), cardInput("B", "Other mission")] });
+		const applied = await execute(pi, root, "kanban_triage_apply", { emit: [cardInput("A", "Initial mission"), cardInput("B", "Other mission")] });
 		const [{ id: a }, { id: b }] = applied.details.emitted;
 		await untilStageReady(() => runs.length === 2);
 		const uri = `kanban://${a}#mission`;
@@ -438,8 +479,8 @@ describe("host-omp integration", () => {
 			await emit("session_start");
 			const station = wired.engine.station;
 			station.onPauseToggle("hard", "Peer test");
-			const triageId = station.onUserPrompt("Peer task").triageItem.id;
-			const { id } = station.executeTriageApply({ consume:[triageId], emit:[{ title:"Peer card", mission:"Peer mission", guards:["Finish"], checks:["Verify"] }] }).emitted[0];
+			station.onUserPrompt();
+			const { id } = station.executeTriageApply({ emit:[{ title:"Peer card", mission:"Peer mission", guards:["Finish"], checks:["Verify"] }] }).emitted[0];
 			const { ownerId } = wired.registry;
 			const reader = createKanbanStorage(ctx.cwd);
 			for (let i=0; i<100 && !(await reader.loadPeer(ownerId))?.cards.length; i++) await Bun.sleep(5);
@@ -454,8 +495,8 @@ describe("host-omp integration", () => {
 			await pi.emit("session_start", {}, root);
 			const station = wired.engine.station;
 			station.onPauseToggle("hard", "Local test");
-			const triageId = station.onUserPrompt("Local task").triageItem.id;
-			const local = await execute(pi, root, "kanban_triage_apply", { consume: [triageId], emit: [cardInput("Local card", "Local mission")] });
+			station.onUserPrompt();
+			const local = await execute(pi, root, "kanban_triage_apply", { emit: [cardInput("Local card", "Local mission")] });
 			const localUri = `kanban://${local.details.emitted[0].id}`;
 			const peerUri = `kanban://peer:${ownerId}/${id}`;
 			expect(ownerId).not.toBe(wired.registry.ownerId);
@@ -513,7 +554,7 @@ describe("host-omp integration", () => {
 		const rootCtx = makeRootCtx(cwd, { hasUI: false });
 		await pi.emit("session_start", { type: "session_start" }, rootCtx);
 
-		// 1. User prompt enters before_agent_start -> T-001 created, Steward prompt injected, runHold armed.
+		// 1. User prompt enters before_agent_start -> zero duplicate user triage, Steward prompt injected.
 		const startResult = await pi.emit(
 			"before_agent_start",
 			{ reason: "prompt", prompt: "Fix parser bug", systemPrompt: ["base"] },
@@ -521,12 +562,11 @@ describe("host-omp integration", () => {
 		);
 		expect(startResult.systemPrompt.length).toBe(2);
 		expect(startResult.systemPrompt[1]).toContain("Steward = flatMap");
-		expect(wired.runHold.isHeld()).toBe(true);
+		expect(wired.engine.station.snapshot().triage).toHaveLength(0);
+		expect(wired.runHold.isHeld()).toBe(false);
 
-		// 2. Steward consumes T-001 and emits K-001.
-		const triageId = wired.engine.station.snapshot().triage[0].id;
+		// 2. Steward dispatches K-001 directly -> runHold arms while card runs.
 		const applied = await pi.tools.get("kanban_triage_apply").execute("a1", {
-			consume: [triageId],
 			emit: [
 				{
 					title: "Fix parser bug",
@@ -538,6 +578,7 @@ describe("host-omp integration", () => {
 			],
 		}, undefined, undefined, rootCtx);
 		expect(applied.isError).toBeUndefined();
+		expect(wired.runHold.isHeld()).toBe(true);
 		await pi.emit("agent_end", { messages: [] }, rootCtx);
 
 		// Wait for async devops + qa tickets to finish and wake Steward.
@@ -598,9 +639,8 @@ describe("host-omp integration", () => {
 		const rootCtx = makeRootCtx(cwd, { hasUI: true });
 		await pi.emit("session_start", { type: "session_start" }, rootCtx);
 
-		const t0 = wired.engine.station.onUserPrompt("Long task").triageItem.id;
+		wired.engine.station.onUserPrompt();
 		wired.engine.station.executeTriageApply({
-			consume: [t0],
 			emit: [
 				{
 					title: "Long card",

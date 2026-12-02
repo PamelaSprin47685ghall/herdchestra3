@@ -9,10 +9,10 @@
 import {
 	applyTriageFlatMap,
 	applyVerdict,
+	beginUserTurn,
 	cancelCard,
 	createInitialBoardState,
 	enqueueSideProposals,
-	enqueueUserPrompt,
 	enterGlobalPause,
 	finishDevOps,
 	reconcileAbnormalExit,
@@ -311,20 +311,24 @@ export class BoardStation {
 		if (previous !== this.#state) {
 			const before = new Map([...previous.cards, ...previous.triage].map((item) => [item.id, item]));
 			const after = new Map([...this.#state.cards, ...this.#state.triage].map((item) => [item.id, item]));
+			let entityChanged = false;
 			for (const id of new Set([...before.keys(), ...after.keys()])) {
 				const a = before.get(id), b = after.get(id);
 				if (a === b) continue;
 				const changes = {};
 				for (const key of new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})])) {
-					if (key === "pendingDevopsEdits" || key === "pendingResume" || key === "devopsSessionRef" || key === "lastResurrection") continue;
+					if (key === "pendingDevopsEdits" || key === "pendingResume" || key === "devopsSessionRef" || key === "lastResurrection" || key === "presented") continue;
 					if (JSON.stringify(a?.[key]) !== JSON.stringify(b?.[key])) {
 						const value = b?.[key];
 						changes[key] = !a || !b ? true : typeof value === "string" ? value.slice(0, 160) : Array.isArray(value) ? `${value.length} items` : value ?? null;
 					}
 				}
-				if (Object.keys(changes).length) this.#delta.append(revision, id, !a ? "created" : !b ? "removed" : "updated", changes);
+				if (Object.keys(changes).length) {
+					entityChanged = true;
+					this.#delta.append(revision, id, !a ? "created" : !b ? "removed" : "updated", changes);
+				}
 			}
-			if (previous.revision !== revision) this.#delta.append(revision, "index", "updated", { revision: true });
+			if (entityChanged && previous.revision !== revision) this.#delta.append(revision, "index", "updated", { revision: true });
 			this.#deltaState = this.#state;
 		}
 		const deliveries = this.#onDelta ? this.#delta.deliveries(this.#canDeliverDelta) : [];
@@ -548,22 +552,20 @@ export class BoardStation {
 			now,
 		});
 		if (!res.ok) return res;
-		// Compute & Commit
+		// Compute & Commit: never auto-dispatch subagents or auto-wake Steward on
+		// startup before the user speaks; recovered work awaits explicit confirmation.
 		this.#state = res.state;
-		const stageSpecs = this.#commitReadyDispatches(now);
-		const wakePlan = planWakeForUnpresented(this.#state);
-		this.#state = wakePlan.nextState;
 
 		// Tail-Dispatch
 		this.#tailDispatch({
-			persist: res.recoveredCardIds.length > 0 || stageSpecs.length > 0,
+			persist: res.recoveredCardIds.length > 0,
 			publish: true,
-			stageSpecs,
-			wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch, nudge: false } : null,
+			stageSpecs: [],
+			wake: null,
 		});
 		return ok({
 			recoveredCardIds: res.recoveredCardIds,
-			dispatched: stageSpecs.map((s) => s.cardId),
+			dispatched: [],
 		});
 	}
 
@@ -571,13 +573,13 @@ export class BoardStation {
 	// Event Gatekeepers (External Host Events -> 0/1/N Tickets)
 	// =========================================================================
 
-	onUserPrompt(text) {
-		const now = this.#now();
-		const res = enqueueUserPrompt(this.#state, text, now);
+	onUserPrompt() {
+		const res = beginUserTurn(this.#state);
 		if (!res.ok) return res;
+		if (!res.changed) return ok({ changed: false });
 		this.#state = res.nextState;
 		this.#tailDispatch({ persist: true, publish: true });
-		return ok({ triageItem: res.triageItem });
+		return ok({ changed: true });
 	}
 
 	onStewardStart() {

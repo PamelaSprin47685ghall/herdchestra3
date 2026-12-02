@@ -9,8 +9,8 @@ import {
 	ALL_CARD_COLUMNS,
 	applyTriageFlatMap,
 	applyVerdict,
+	beginUserTurn,
 	createInitialBoardState,
-	enqueueUserPrompt,
 	finishDevOps,
 	resurrectCard,
 } from "../../src/station/domain/card-fsm.mjs";
@@ -74,27 +74,30 @@ function createHarness({ limits = {}, interactive = true } = {}) {
 }
 
 describe("Steward flatMap atomicity & well-founded variants", () => {
-	test("kanban_triage_apply rejects the entire batch when any consume ID is invalid", () => {
+	test("kanban_triage_apply rejects the entire batch when any consume ID is invalid or both consume and emit are empty", () => {
 		fc.assert(
 			fc.property(
 				fc.array(fc.string({ minLength: 1, maxLength: 20 }), { minLength: 1, maxLength: 5 }),
 				fc.string({ minLength: 1, maxLength: 12 }),
-				(prompts, bogusId) => {
+				(titles, bogusId) => {
 					const h = createHarness();
-					const validIds = [];
-					for (const text of prompts) {
-						const res = h.station.onUserPrompt(text.trim() || "task");
-						if (res.ok) validIds.push(res.triageItem.id);
-					}
+					expect(h.station.executeTriageApply({ consume: [], emit: [] }).ok).toBe(false);
+					const seed = h.station.executeTriageApply({ emit: [makeCardInput()] }).emitted[0].id;
+					const spec = h.latestDispatch(seed);
+					const prop = h.station.executePropose(spec.cardId, spec.epoch, {
+						items: titles.map((t) => ({ title: t.trim() || "side", body: "details" })),
+					});
+					const validIds = prop.triageIds;
 					const missingId = validIds.includes(bogusId) ? "T-999999" : bogusId;
 					const before = h.station.snapshot();
+					const dispatchesBefore = h.dispatches.length;
 					const res = h.station.executeTriageApply({
 						consume: [validIds[0], missingId],
 						emit: [makeCardInput()],
 					});
 					expect(res.ok).toBe(false);
 					expect(h.station.snapshot()).toEqual(before);
-					expect(h.dispatches.length).toBe(0);
+					expect(h.dispatches.length).toBe(dispatchesBefore);
 				},
 			),
 			{ numRuns: 50 },
@@ -108,12 +111,13 @@ describe("Steward flatMap atomicity & well-founded variants", () => {
 				fc.integer({ min: 1, max: 6 }),
 				(maxGen, maxCards) => {
 					const h = createHarness({ limits: { maxGen, maxCards, maxConcurrent: 4 } });
-					let tId = h.station.onUserPrompt("Build subsystem").triageItem.id;
+					h.station.onUserPrompt();
+					let tId = null;
 					let totalEmitted = 0;
 
 					for (let step = 0; step <= maxGen + 2; step += 1) {
 						const emitRes = h.station.executeTriageApply({
-							consume: [tId],
+							...(tId ? { consume: [tId] } : {}),
 							emit: [makeCardInput({ review: false, title: `Step ${step}` })],
 						});
 						const shouldSucceed = step <= maxGen && totalEmitted + 1 <= maxCards;
@@ -159,9 +163,8 @@ describe("CSP D1 Unique Terminal Emission & D7 Revision Bound", () => {
 				fc.constantFrom("APPROVE", "REVISE_EXHAUST", "ESCALATE", "YIELD"),
 				(maxRevisions, scenario) => {
 					const h = createHarness({ limits: { maxRevisions, maxConcurrent: 2 } });
-					const userTriage = h.station.onUserPrompt("Ship change").triageItem.id;
+					h.station.onUserPrompt();
 					const apply = h.station.executeTriageApply({
-						consume: [userTriage],
 						emit: [makeCardInput({ review: true })],
 					});
 					const cardId = apply.emitted[0].id;
@@ -231,8 +234,8 @@ describe("CSP D1 Unique Terminal Emission & D7 Revision Bound", () => {
 describe("Resurrection", () => {
 	test("requeues every source column without changing history and fences departed epochs", () => {
 		fc.assert(fc.property(fc.nat(), fc.string(), (epoch, report) => {
-			const initial = enqueueUserPrompt(createInitialBoardState(), "work").nextState;
-			const state = applyTriageFlatMap(initial, { consume: [initial.triage[0].id], emit: [makeCardInput()] }).nextState;
+			const initial = beginUserTurn(createInitialBoardState()).nextState;
+			const state = applyTriageFlatMap(initial, { emit: [makeCardInput()] }).nextState;
 			for (const column of ALL_CARD_COLUMNS) {
 				const card = { ...state.cards[0], column, epoch, report, devopsReport: report, lastFeedback: report, startedAt: 1, finishedAt: column === "todo" ? null : 10, contextUsage: { tokens: 200 }, devopsSessionRef: { agentId: "saved" } };
 				const source = { ...state, cards: [card], steward: { ...state.steward, awaitingUser: true, wakeNudgeStreak: 1 } };
@@ -249,8 +252,8 @@ describe("Resurrection", () => {
 	test("D1 counts one terminal emission per entry, with a bounded number of reentries", () => {
 		fc.assert(fc.property(fc.integer({ min: 0, max: 6 }), fc.array(fc.constantFrom("done", "yield"), { minLength: 7, maxLength: 7 }), (budget, outcomes) => {
 			const { station, dispatches } = createHarness({ limits: { maxResurrections: budget } });
-			const user = station.onUserPrompt("Ship").triageItem.id;
-			const id = station.executeTriageApply({ consume: [user], emit: [makeCardInput({ review: false })] }).emitted[0].id;
+			station.onUserPrompt();
+			const id = station.executeTriageApply({ emit: [makeCardInput({ review: false })] }).emitted[0].id;
 			for (let entry = 0; entry <= budget; entry++) {
 				const { epoch } = dispatches.at(-1);
 				const result = station.executeFinish(id, epoch, { status: outcomes[entry], report: `entry ${entry}` });
@@ -266,7 +269,7 @@ describe("Resurrection", () => {
 					expect(station.serializedBoard()).toBe(before);
 				}
 			}
-			station.onUserPrompt("New request");
+			station.onUserPrompt();
 			expect(station.executeResurrect({ id, reason: "new turn" }).ok).toBe(budget > 0);
 		}));
 	});
@@ -280,11 +283,11 @@ describe("CSP D2 Priority Scheduler (QA > DEVOPS) & maxConcurrent Cap", () => {
 				fc.integer({ min: 2, max: 8 }),
 				(maxConcurrent, cardCount) => {
 					const h = createHarness({ limits: { maxConcurrent, maxCards: 32 } });
-					const tId = h.station.onUserPrompt("Batch work").triageItem.id;
+					h.station.onUserPrompt();
 					const emit = Array.from({ length: cardCount }, (_, i) =>
 						makeCardInput({ title: `Card ${i}`, review: true }),
 					);
-					const res = h.station.executeTriageApply({ consume: [tId], emit });
+					const res = h.station.executeTriageApply({ emit });
 					expect(res.ok).toBe(true);
 					expect(h.station.runningCount()).toBe(Math.min(maxConcurrent, cardCount));
 
@@ -315,10 +318,9 @@ describe("CSP D8 Zero Lost Wakeup & Bounded Nudges", () => {
 		fc.assert(
 			fc.property(fc.integer({ min: 1, max: 5 }), (burstSize) => {
 				const h = createHarness({ interactive: false });
-				const t0 = h.station.onUserPrompt("Start").triageItem.id;
+				h.station.onUserPrompt();
 				h.station.onStewardStart();
 				const applied = h.station.executeTriageApply({
-					consume: [t0],
 					emit: [makeCardInput({ review: true })],
 				});
 				const cardId = applied.emitted[0].id;
@@ -349,20 +351,26 @@ describe("CSP D8 Zero Lost Wakeup & Bounded Nudges", () => {
 
 	test("unattended Steward nudges are strictly bounded by maxNudges and release runHold", () => {
 		const h = createHarness({ interactive: false, limits: { maxNudges: 2 } });
-		h.station.onUserPrompt("Do something");
+		h.station.onUserPrompt();
+		const cardId = h.station.executeTriageApply({ emit: [makeCardInput({ review: false })] }).emitted[0].id;
+		const spec = h.latestDispatch(cardId);
+		h.station.executeFinish(cardId, spec.epoch, { status: "done", report: "Finished" });
+		h.station.reconcileStage(cardId, spec.epoch, "devops", { ok: true });
+		// Initial wake presents the terminal report triage.
+		h.station.claimWakeBatch(h.wakes[0].wakeEpoch);
 		h.station.onStewardStart();
 
-		// Steward ignores triage and ends turn 3 times.
+		// Steward ignores the presented triage and ends turn 3 times.
 		const end1 = h.station.onStewardEnd({ askedUser: false });
 		expect(end1.woke).toBe(true);
 		expect(end1.nudge).toBe(true);
-		h.station.claimWakeBatch(h.wakes[0].wakeEpoch, { nudge: true });
+		h.station.claimWakeBatch(h.wakes[1].wakeEpoch, { nudge: true });
 		h.station.onStewardStart();
 
 		const end2 = h.station.onStewardEnd({ askedUser: false });
 		expect(end2.woke).toBe(true);
 		expect(end2.nudge).toBe(true);
-		h.station.claimWakeBatch(h.wakes[1].wakeEpoch, { nudge: true });
+		h.station.claimWakeBatch(h.wakes[2].wakeEpoch, { nudge: true });
 		h.station.onStewardStart();
 
 		const end3 = h.station.onStewardEnd({ askedUser: false });
@@ -372,9 +380,8 @@ describe("CSP D8 Zero Lost Wakeup & Bounded Nudges", () => {
 
 	test("wake failure rolls back presented flags so no triage item is ever dropped", () => {
 		const h = createHarness({ interactive: true });
-		const t0 = h.station.onUserPrompt("Start").triageItem.id;
+		h.station.onUserPrompt();
 		const cardId = h.station.executeTriageApply({
-			consume: [t0],
 			emit: [makeCardInput({ review: false })],
 		}).emitted[0].id;
 		const spec = h.latestDispatch(cardId);
@@ -396,9 +403,8 @@ describe("CSP D8 Zero Lost Wakeup & Bounded Nudges", () => {
 describe("CSP D9 Epoch Fence, Cancel, Hard Stop, and Fan-in without DAG edges", () => {
 	test("epoch fence blocks stale devops/qa calls after cancel or hard stop", () => {
 		const h = createHarness();
-		const t0 = h.station.onUserPrompt("Task").triageItem.id;
+		h.station.onUserPrompt();
 		const cardId = h.station.executeTriageApply({
-			consume: [t0],
 			emit: [makeCardInput({ review: true })],
 		}).emitted[0].id;
 		const spec = h.latestDispatch(cardId);
@@ -454,20 +460,20 @@ describe("CSP D9 Epoch Fence, Cancel, Hard Stop, and Fan-in without DAG edges", 
 		const tool = (name) => engine.tools.find((t) => t.name === name);
 		const stewardCtx = { role: "steward", cardId: null, epoch: null };
 
-		// 1. User request -> T-001
-		const t1 = engine.station.onUserPrompt("Build A and B, then integrate C").triageItem.id;
+		// 1. User request enters directly (no redundant user triage).
+		engine.station.onUserPrompt();
 		engine.station.onStewardStart();
-		expect(engine.station.shouldHoldRun()).toBe(true);
+		expect(engine.station.shouldHoldRun()).toBe(false);
 
 		// 2. Steward emits [A, B]
 		const applyAB = await tool("kanban_triage_apply").execute("c1", {
-			consume: [t1],
 			emit: [
 				makeCardInput({ title: "Card A", review: false }),
 				makeCardInput({ title: "Card B", review: false }),
 			],
 		}, undefined, undefined, stewardCtx);
 		expect(applyAB.isError).toBeUndefined();
+		expect(engine.station.shouldHoldRun()).toBe(true);
 		engine.station.onStewardEnd();
 
 		const [cardA, cardB] = applyAB.details.emitted;
@@ -547,11 +553,10 @@ describe("CSP D9 Epoch Fence, Cancel, Hard Stop, and Fan-in without DAG edges", 
 });
 
 describe("Crash recovery & usage-limit circuit breaker", () => {
-	test("roundtrip serialize/deserialize recovers in-progress & in-review orphans to todo and resets triage presented", () => {
+	test("roundtrip serialize/deserialize recovers unpaused active cards to yielded without auto-dispatch or auto-wake before user speaks", () => {
 		const h = createHarness({ limits: { maxConcurrent: 3 } });
-		const t0 = h.station.onUserPrompt("Work").triageItem.id;
+		h.station.onUserPrompt();
 		const res = h.station.executeTriageApply({
-			consume: [t0],
 			emit: [
 				makeCardInput({ title: "Card 1", review: true }),
 				makeCardInput({ title: "Card 2", review: true }),
@@ -584,25 +589,36 @@ describe("Crash recovery & usage-limit circuit breaker", () => {
 
 		const restoredC1 = parsed.state.cards.find((c) => c.id === c1.id);
 		const restoredC2 = parsed.state.cards.find((c) => c.id === c2.id);
-		expect(restoredC1.column).toBe("todo");
+		expect(restoredC1.column).toBe("yielded");
 		expect(restoredC1.revisions).toBe(1);
 		expect(restoredC1.lastFeedback).toBe("Fix edge case X");
-		expect(restoredC2.column).toBe("todo");
-		expect(parsed.state.triage.every((item) => item.presented === false)).toBe(true);
+		expect(restoredC2.column).toBe("yielded");
+		expect(parsed.state.triage.every((item) => item.presented === true)).toBe(true);
 
-		// Restoring into a fresh station immediately re-dispatches todo cards and wakes Steward.
+		// Restoring into a fresh station MUST NOT auto-dispatch subagents or auto-wake Steward before user speaks.
 		const h2 = createHarness({ limits: { maxConcurrent: 3 } });
 		const restored = h2.station.restore(serialized);
 		expect(restored.ok).toBe(true);
-		expect(restored.dispatched.length).toBe(2);
-		expect(h2.wakes.length).toBe(1);
+		expect(restored.dispatched).toEqual([]);
+		expect(h2.dispatches).toHaveLength(0);
+		expect(h2.wakes).toHaveLength(0);
+
+		// Starting unrelated new work must NOT auto-start the recovered yielded cards.
+		h2.station.onUserPrompt();
+		const fresh = h2.station.executeTriageApply({ emit: [makeCardInput({ title: "New unrelated task", review: false })] });
+		expect(fresh.ok).toBe(true);
+		expect(h2.dispatches.map((d) => d.cardId)).toEqual([fresh.emitted[0].id]);
+
+		// Only when Steward explicitly resurrects a recovered card (after user says continue) does it run.
+		const resumed = h2.station.executeResurrect({ id: c1.id, reason: "User confirmed continue" });
+		expect(resumed.ok).toBe(true);
+		expect(h2.dispatches.at(-1).cardId).toBe(c1.id);
 	});
 
 	test("usage-limit swallowed sessionError triggers globalPause and returns all in-flight cards to todo", () => {
 		const h = createHarness({ limits: { maxConcurrent: 2 } });
-		const t0 = h.station.onUserPrompt("Parallel work").triageItem.id;
+		h.station.onUserPrompt();
 		const res = h.station.executeTriageApply({
-			consume: [t0],
 			emit: [makeCardInput({ title: "A" }), makeCardInput({ title: "B" })],
 		});
 		const [cA, cB] = res.emitted;

@@ -149,12 +149,19 @@ export async function createManagerClient(options = {}) {
 			ws.onerror = (error) => { report("manager-socket", error); status("error", "无法连接管理器或认证失败"); };
 			ws.onclose = () => {
 				disconnectAll();
-				if (!closed) { status("disconnected", "管理器连接已断开，正在重试"); reconnectTimer = setTimeout(() => void connect(), 500); }
+				if (!closed) {
+					status("disconnected", "管理器连接已断开，正在重试");
+					reconnectTimer = setTimeout(() => void connect(), 500);
+					reconnectTimer.unref?.();
+				}
 			};
 		} catch (error) {
 			report("manager-connect", error);
 			status("error", String(error));
-			if (!closed) reconnectTimer = setTimeout(() => void connect(), 1000);
+			if (!closed) {
+				reconnectTimer = setTimeout(() => void connect(), 1000);
+				reconnectTimer.unref?.();
+			}
 		}
 	}
 	await connect();

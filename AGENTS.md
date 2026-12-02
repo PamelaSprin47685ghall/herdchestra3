@@ -18,8 +18,8 @@ Every subsystem in `herdchestra3` follows the Ticket Station Method:
 
 ## 2. Herdchestra 3 Core Paradigm
 
-- **Steward = `flatMap: Triage+ -> Todo*`**:
-  - Steward (Root) has no local file, shell, or spawn tools. `read`, `edit`, and `write` accept only `kanban://` virtual board documents; peer boards are read-only. Steward mediates work via `kanban_triage_apply` and `kanban_cancel`. DevOps and QA agents read Kanban documents and request revisions via `kanban_propose`.
+- **Steward = `flatMap: Triage* -> Todo*`**:
+  - Steward (Root) has no local file, shell, or spawn tools. `read`, `edit`, and `write` accept only `kanban://` virtual board documents; peer boards are read-only. User messages arrive directly in Steward's turn (never duplicated into `triage`); Steward dispatches cards directly via `kanban_triage_apply({ emit })` and cancels via `kanban_cancel`. DevOps and QA agents read Kanban documents and request revisions via `kanban_propose`.
   - No `join`, no polling, no automatic `done` push. Every finished card communicates back strictly by emitting a `side-triage` (`report` or `blocker`). Steward consumes it with `emit: []` to acknowledge/dismiss, or emits `1..N` new `todo` cards.
   - No static DAG edges (`after`/`$ref`). Fan-in happens naturally when Steward sees the arriving `side-triage` reports and manually emits the next card.
 - **Guarded Commands & AI Manual Checks**:

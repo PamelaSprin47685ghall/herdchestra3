@@ -46,17 +46,16 @@ export function createToolCatalog({ station, host }) {
 		label: "Kanban Triage Apply",
 		loadMode: "essential",
 		description:
-			"Steward flatMap(Triage+ -> Todo*): atomically consume one or more triage IDs and emit 0..N vertical todo cards (use emit: [] to acknowledge or dismiss).",
+			"Steward dispatch & flatMap(Triage* -> Todo*): emit 0..N vertical todo cards directly from the user's message (omit consume or pass []), or atomically consume DevOps/QA triage IDs (use emit: [] to acknowledge or dismiss).",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
-			required: ["consume", "emit"],
+			required: ["emit"],
 			properties: {
 				consume: {
 					type: "array",
-					minItems: 1,
 					items: { type: "string" },
-					description: "Triage item IDs to consume atomically (e.g. ['T-001']).",
+					description: "Optional triage item IDs to consume atomically (e.g. ['T-001']). Omit or pass [] when dispatching directly from the user's message.",
 				},
 				emit: {
 					type: "array",
@@ -115,7 +114,13 @@ export function createToolCatalog({ station, host }) {
 			const denied = requireRole(identity, ["steward"], "kanban_triage_apply");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executeTriageApply(params);
-			return formatResult(res, (out) => `${out.emitted.length ? `${out.consumed.join(",")}→${out.emitted.map((c) => c.id).join(",")}` : `ack:${out.consumed.join(",")}`}${out.dispatched.length ? `; run:${out.dispatched.join(",")}` : ""}`, (out) => ({ emitted: out.emitted.map(({ id }) => ({ id })) }));
+			return formatResult(res, (out) => {
+				const emittedIds = out.emitted.map((c) => c.id).join(",");
+				const head = out.emitted.length
+					? (out.consumed.length ? `${out.consumed.join(",")}→${emittedIds}` : `emit:${emittedIds}`)
+					: `ack:${out.consumed.join(",")}`;
+				return `${head}${out.dispatched.length ? `; run:${out.dispatched.join(",")}` : ""}`;
+			}, (out) => ({ emitted: out.emitted.map(({ id }) => ({ id })) }));
 		},
 	};
 
