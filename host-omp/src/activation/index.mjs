@@ -24,13 +24,14 @@ import {
 	usageSubscriberId,
 	wakeCapability,
 } from "../domain/activation-policy.mjs";
+import { readDevOpsChronicle } from "../host/chronicle-reader.mjs";
 import { formatDiagnostics, record, snapshot as diagSnapshot } from "../host/diagnostics.mjs";
-import { goalFinishError, goalToolDescription } from "../host/goal-finish-gate.mjs";
 import { createGoalNudgeGuard } from "../host/goal-nudge-guard.mjs";
 import { createKanbanEventBridge } from "../host/kanban-events.mjs";
 import { getProcessRegistry } from "../host/process-registry.mjs";
 import { createRunHold } from "../host/run-hold.mjs";
 import { createStatusWidget, formatKanbanStatusLine } from "../host/status-widget.mjs";
+import { documentError } from "../domain/tool-document-policy.mjs";
 import { createKanbanStorage } from "../host/storage.mjs";
 import { createTaskRunner, hasRunSubprocess } from "../host/task-runner.mjs";
 import { installToolGate } from "../host/tool-gate.mjs";
@@ -38,6 +39,9 @@ import { installUserAbortCapture } from "../host/user-abort.mjs";
 import { bindUsageSession, messageUsage, sharedUsage } from "../host/usage.mjs";
 import { wireHostDiagnosis } from "./diagnosis.mjs";
 
+
+const engineStorage = new WeakMap();
+const externalWorker = Object.freeze({ role: "external" });
 
 export function wireExtension(pi, env = process.env, options = {}) {
 	const registry = options.registry ?? getProcessRegistry();
@@ -55,7 +59,25 @@ export function wireExtension(pi, env = process.env, options = {}) {
 
 	const getRootContext = () => rootCtx;
 
-	const roleOf = (ctx) => pureRoleOf(ctx, registry);
+	const bindingKeys = new WeakMap();
+	const agentIdOf = (ctx) => ctx?.agent?.id ?? ctx?.agentId;
+	const previousBinding = (ctx) => {
+		const key = sessionKey(ctx);
+		return key && typeof key === "object" ? bindingKeys.get(key) : sessionFor(ctx)?.binding;
+	};
+	const isWorker = (ctx) => previousBinding(ctx) || /^K-\d+-(?:qa|devops)(?:-\d+)?$/.test(agentIdOf(ctx) ?? "");
+	const roleOf = (ctx) => {
+		const binding = registry.bindingOf(agentIdOf(ctx));
+		const previous = previousBinding(ctx);
+		if (binding && (!binding.accepts || binding.accepts(ctx)) && (!previous || previous === binding || binding.resumes?.(sessionKey(ctx)))) return binding;
+		return isWorker(ctx) ? externalWorker : pureRoleOf(ctx, registry);
+	};
+	const guardStage = (ctx) => {
+		const identity = roleOf(ctx);
+		if (identity.isActive ? identity.isActive() : identity.role !== "external" || !isWorker(ctx)) return true;
+		ctx?.abort?.();
+		return false;
+	};
 
 	const runHold = createRunHold({ getRootContext });
 	const eventBridge = createKanbanEventBridge(pi, () => engine?.station ?? null);
@@ -78,14 +100,13 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		const effectiveCwd = path.resolve(cwd || process.cwd());
 		if (engine && engineCwd === effectiveCwd) return engine;
 		engineCwd = effectiveCwd;
-		storage = createKanbanStorage(effectiveCwd, registry.ownerId, (error) => record("peer-board", error));
-		const localStorage = storage;
 		engine = registry.engineFor(effectiveCwd, () => {
+			const localStorage = createKanbanStorage(effectiveCwd, registry.ownerId, (error) => record("kanban-storage", error));
 			const maxConcurrent = Number.parseInt(env?.HERD_MAX_CONCURRENT ?? "", 10);
 			const limits = Number.isInteger(maxConcurrent) && maxConcurrent > 0
 				? { maxConcurrent }
 				: null;
-			return createEngine({
+			const created = createEngine({
 				limits,
 				ownerId: registry.ownerId,
 				onDelta: (deliveries) => registry.broadcastDeltas(registry.peekEngine(effectiveCwd), deliveries),
@@ -109,7 +130,11 @@ export function wireExtension(pi, env = process.env, options = {}) {
 					},
 					storage: {
 						loadBoard: () => localStorage.loadBoard(),
-						saveBoard: (serialized) => localStorage.saveBoard(serialized),
+						saveBoard: localStorage.saveBoard,
+						prepareSkill: localStorage.prepareSkill,
+						readDeliverable: localStorage.readDeliverable,
+						readSharedFiles: localStorage.readSharedFiles,
+						readDevOpsChronicle,
 						appendCardLog: (cardId, entry) => localStorage.appendCardLog(cardId, entry),
 					},
 					runHold: {
@@ -126,7 +151,10 @@ export function wireExtension(pi, env = process.env, options = {}) {
 					},
 				},
 			});
+			engineStorage.set(created, localStorage);
+			return created;
 		});
+		storage = engineStorage.get(engine);
 		return engine;
 	}
 
@@ -137,14 +165,17 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	for (const tool of bootEngine.tools) {
 		pi.registerTool({
 			...tool,
-			description: goalToolDescription(tool),
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
-				const blocked = await goalFinishError(tool.name, roleOf(ctx));
-				if (blocked) return blocked;
 				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+				const identity = roleOf(ctx);
 				const liveTool = liveEngine.tools.find((t) => t.name === tool.name) ?? tool;
-				const result = await liveTool.execute(toolCallId, params, signal, onUpdate, ctx);
-				if (isTerminalResult(result)) roleOf(ctx).onTerminal?.();
+				const execute = () => guardStage(ctx)
+					? liveTool.execute(toolCallId, params, signal, onUpdate, ctx)
+					: documentError("This Kanban stage is no longer active.");
+				const result = await (tool.name === "kanban_verdict" ? writeQueue.serializeWrite(tool.name, params, ctx?.cwd ?? initialCwd, execute, signal) : execute());
+				const skills = result.details?.emitted?.map(({ id }) => id) ?? result.details?.triageIds;
+				if (skills?.length) await liveEngine.prepareSkills(skills);
+				if (isTerminalResult(result)) identity.onTerminal?.(tool.name);
 				return result;
 			},
 		});
@@ -159,29 +190,43 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		pi,
 		roleOf,
 		writeQueue,
+		guardStage,
 		loadOmp: options.loadOmp,
 		protocolFor(ctx) {
-			return { engine: ensureEngine(ctx?.cwd ?? initialCwd), storage, subscriberId: sessionFor(ctx)?.subscriberId };
+			const engine = ensureEngine(ctx?.cwd ?? initialCwd);
+			const live = sessionFor(ctx);
+			return { engine, storage, subscribe: (entity) => registry.subscribeSession(live, entity) };
 		},
-		onAgent(ctx, agent) {
-			if (roleOf(ctx).role === "external") return;
-			registerSession(ctx, ensureEngine(ctx?.cwd ?? initialCwd)).agent = agent;
+		onAgent(ctx, agent, session) {
+			roleOf(ctx).onAgent?.(agent, session);
+			const live = registerSession(ctx, ensureEngine(ctx?.cwd ?? initialCwd));
+			if (live) {
+				live.agent = agent;
+				if (session?.agent?.state && typeof agent?.steer === "function") live.nativeAgent = agent;
+			}
 		},
-		onDevOpsContract(ctx, tools, session) {
+		onStageContract(ctx, tools, session) {
 			return roleOf(ctx).onContract?.(tools, session);
 		},
 	});
 
 	function registerSession(ctx, engine) {
 		const key = sessionKey(ctx);
+		const identity = roleOf(ctx);
+		const { role, cardId } = identity;
+		if (role === "external") return null;
+		const binding = role === "steward" ? null : identity;
 		const previous = sessions.get(key);
-		if (previous?.engine === engine) return previous;
-		if (previous) registry.unregisterSession(previous.engine, previous.subscriberId);
-		const { role, cardId } = roleOf(ctx);
-		const subscriberId = role === "steward" ? `steward:${randomUUID()}` : roleOf(ctx).subscriberId ?? ctx?.agent?.id ?? ctx?.agentId;
-		const session = { engine, subscriberId, role, cardId, pi, agent: ctx?.session?.agent ?? ctx?.agent, pending: [] };
+		if (previous?.engine === engine && previous.binding === binding) return previous;
+		if (previous) registry.unregisterSession(previous.engine, previous.subscriberId, previous);
+		const agentId = agentIdOf(ctx);
+		const subscriberId = binding ? binding.subscriberId ?? agentId : `steward:${randomUUID()}`;
+		const session = { engine, subscriberId, role, cardId, binding, agentId, pi, agent: ctx?.session?.agent ?? ctx?.agent, pending: [],
+			onDetach() { if (sessions.get(key) === session) sessions.delete(key); },
+		};
+		if (!registry.registerSession(engine, session)) return null;
+		if (binding && key && typeof key === "object") bindingKeys.set(key, binding);
 		sessions.set(key, session);
-		registry.registerSession(engine, session);
 		return session;
 	}
 
@@ -190,6 +235,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		if (role === "external") return;
 		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
 		const session = registerSession(ctx, liveEngine);
+		if (!session) return;
 		liveEngine.markNeedsFullResync(session.subscriberId);
 		if (role === "steward") {
 			rootCtx = ctx;
@@ -221,13 +267,17 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		if (roleOf(ctx).role === "external") return;
 		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
 		const session = registerSession(ctx, liveEngine);
-		liveEngine.markNeedsFullResync(session.subscriberId);
+		if (session) liveEngine.markNeedsFullResync(session.subscriberId);
 	};
 	pi.on("session_compact", resyncSession);
 	pi.on("session_switch", resyncSession);
 	for (const event of ["session_branch", "session_clear"]) {
 		try { pi.on(event, resyncSession); } catch { /* Optional host event. */ }
 	}
+
+	pi.on("tool_execution_end", (event, ctx) => {
+		roleOf(ctx).onToolDelivered?.(event.toolName, event.isError);
+	});
 
 	pi.on("message_end", (event, ctx) => {
 		// Usage can arrive from any context (hasUI:false subagents included); the
@@ -242,13 +292,17 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		return undefined;
 	});
 
-	pi.on("before_agent_start", (event, ctx) => {
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (!guardStage(ctx)) return undefined;
 		const identity = roleOf(ctx);
 		if (identity.role === "external") return undefined;
 		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
-		const { role, subscriberId } = registerSession(ctx, liveEngine);
+		const live = registerSession(ctx, liveEngine);
+		if (!live) return undefined;
+		const { role, subscriberId } = live;
 		const retryContext = buildRetryContext(event);
-		const message = registry.drainSession(liveEngine, subscriberId, retryContext);
+		const message = await registry.drainSession(liveEngine, storage, subscriberId, retryContext);
+		if (!guardStage(ctx) || (role !== "steward" && roleOf(ctx) !== identity)) return undefined;
 		if (role !== "steward") return !identity.resuming && message ? { message } : undefined;
 		rootCtx = ctx;
 		installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
@@ -260,6 +314,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	});
 
 	const commitDelivered = (_event, ctx) => {
+		roleOf(ctx).onAdmission?.();
 		const session = sessionFor(ctx);
 		if (session) registry.commitSession(session.engine, session.subscriberId);
 	};
@@ -292,7 +347,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		const session = sessions.get(key);
 		if (session) {
 			sessions.delete(key);
-			registry.unregisterSession(session.engine, session.subscriberId);
+			registry.unregisterSession(session.engine, session.subscriberId, session);
 		}
 		if ((session?.role ?? roleOf(ctx).role) !== "steward") return;
 		const activeGuard = goalGuard;

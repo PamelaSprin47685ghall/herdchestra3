@@ -1,6 +1,8 @@
 // Concurrency tests for per-path WriteLock.
 
 import { describe, expect, test } from "bun:test";
+import fc from "fast-check";
+import { parseKanbanUri } from "../../host-omp/src/domain/tool-document-policy.mjs";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +12,14 @@ import {
 	isWriteTool,
 	targetKeys,
 } from "../../host-omp/src/host/write-serialization.mjs";
+
+test("Kanban path components round-trip without letting encoded separators or traversal widen the root", () => {
+	fc.assert(fc.property(fc.array(fc.stringMatching(/^[a-z0-9._ -]{1,16}$/).filter((part) => part !== "." && part !== ".."), { minLength: 1, maxLength: 5 }), (parts) => {
+		const suffix = parts.map(encodeURIComponent).join("/");
+		expect(parseKanbanUri(`kanban://K-001/${suffix}`).parts).toEqual(parts);
+		for (const unsafe of ["%2e%2e", "%2f", "%5c", "%00"]) expect(() => parseKanbanUri(`kanban://K-001/${suffix}/${unsafe}/leaf`)).toThrow();
+	}));
+});
 
 describe("WriteLock (per-path canonical FIFO + symlink aliasing + parallel disjoint files)", () => {
 	test("different files write concurrently while same file (including symlink alias) serializes", async () => {

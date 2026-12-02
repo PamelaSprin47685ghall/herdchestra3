@@ -19,33 +19,9 @@ const card = {
 const prompt = buildDevOpsPrompt(card, null);
 
 describe("devops prompt: closed-loop slice before proactive yield", () => {
-	test("instructs completing a verified closed-loop slice before yielding on oversized cards", () => {
-		expect(prompt).toContain("closed-loop slice");
-		expect(prompt).toContain("do NOT abandon it with zero progress");
-		expect(prompt).toContain("clean, self-contained, verified");
-		expect(prompt).toContain("lint/targeted tests green");
-	});
-
-	test("requires exact completed vs remaining handoff on yield", () => {
-		expect(prompt).toContain("factual handoff");
-		expect(prompt).toContain("exactly what was completed & verified");
-		expect(prompt).toContain("remaining slice(s) need follow-up cards");
-	});
-
-	test("preserves zero-edit yield only for genuine hard contradictions", () => {
-		expect(prompt).toContain("Only yield with zero edits");
-		expect(prompt).toContain("yield immediately");
-		expect(prompt).toContain('kanban_finish({ status: "yield", report })');
-		expect(prompt).toContain("hard contradiction");
-		expect(prompt).toContain("touching code would cause harm");
-	});
-
-	test("does not regress existing devops contract sections", () => {
-		expect(prompt).toContain("kanban_propose");
-		expect(prompt).toContain("kanban_finish");
-		expect(prompt).toContain("Guarded Commands");
-		expect(prompt).toContain("AI Manual Checks");
-		expect(prompt).toContain("Strict contract");
+	test("links the assigned report and distinguishes each departure", () => {
+		expect(prompt).toContain("kanban://K-025/devops/SKILL.md");
+		for (const op of ["complete", "pause", "drop"]) expect(prompt).toContain(`goal({ op: "${op}" })`);
 	});
 
 	test("prompts module stays synchronous with zero host-omp imports", () => {

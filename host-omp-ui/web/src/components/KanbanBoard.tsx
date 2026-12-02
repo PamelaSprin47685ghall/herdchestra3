@@ -43,8 +43,8 @@ function TriageCardTile({
         </span>
       </div>
       <div className="line-clamp-2 text-xs font-medium leading-snug">{item.title}</div>
-      {item.body && (
-        <p className="text-muted-foreground mt-1 line-clamp-2 text-[11px] leading-snug">{item.body}</p>
+      {item.summary !== item.title && (
+        <p className="text-muted-foreground mt-1 line-clamp-2 text-[11px] leading-snug">{item.summary}</p>
       )}
       <div className="mt-2 flex flex-wrap items-center gap-1">
         {item.fromCardId && (
@@ -87,6 +87,7 @@ function WorkCardTile({
         </div>
       </div>
       <div className="line-clamp-2 text-xs font-medium leading-snug">{card.title}</div>
+      {card.summary !== card.title && <p className="text-muted-foreground mt-1 line-clamp-2 text-[11px] leading-snug">{card.summary}</p>}
       {card.scope.length > 0 && (
         <div className="mt-1.5 flex min-w-0 flex-wrap gap-1 overflow-hidden">
           {card.scope.slice(0, 2).map((path) => (

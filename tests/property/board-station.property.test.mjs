@@ -11,7 +11,7 @@ import {
 	applyVerdict,
 	beginUserTurn,
 	createInitialBoardState,
-	finishDevOps,
+	applyGoalOutcome,
 	resurrectCard,
 } from "../../src/station/domain/card-fsm.mjs";
 import { isUsageLimitError } from "../../src/station/domain/usage-limit.mjs";
@@ -139,10 +139,7 @@ describe("Steward flatMap atomicity & well-founded variants", () => {
 						const cardId = emitRes.emitted[0].id;
 						const spec = h.latestDispatch(cardId);
 						expect(spec).not.toBeNull();
-						const fin = h.station.executeFinish(cardId, spec.epoch, {
-							status: "done",
-							report: `Completed step ${step}`,
-						});
+						const fin = h.station.reconcileDevOpsGoal(cardId, spec.epoch, "complete", { text: `Completed step ${step}` });
 						expect(fin.ok).toBe(true);
 						expect(fin.triageItem).not.toBeNull();
 						h.station.reconcileStage(cardId, spec.epoch, "devops", { ok: true, text: "done" });
@@ -160,7 +157,7 @@ describe("CSP D1 Unique Terminal Emission & D7 Revision Bound", () => {
 		fc.assert(
 			fc.property(
 				fc.integer({ min: 0, max: 3 }),
-				fc.constantFrom("APPROVE", "REVISE_EXHAUST", "ESCALATE", "YIELD"),
+				fc.constantFrom("APPROVE", "REVISE_EXHAUST", "BLOCK", "YIELD"),
 				(maxRevisions, scenario) => {
 					const h = createHarness({ limits: { maxRevisions, maxConcurrent: 2 } });
 					h.station.onUserPrompt();
@@ -171,10 +168,7 @@ describe("CSP D1 Unique Terminal Emission & D7 Revision Bound", () => {
 
 					if (scenario === "YIELD") {
 						const wSpec = h.latestDispatch(cardId);
-						const fin = h.station.executeFinish(cardId, wSpec.epoch, {
-							status: "yield",
-							report: "Blocked on requirement contradiction",
-						});
+						const fin = h.station.reconcileDevOpsGoal(cardId, wSpec.epoch, "pause", { text: "Blocked on requirement contradiction" });
 						expect(fin.ok).toBe(true);
 						expect(fin.card.column).toBe("yielded");
 						expect(fin.triageItem.kind).toBe("blocker");
@@ -187,10 +181,7 @@ describe("CSP D1 Unique Terminal Emission & D7 Revision Bound", () => {
 					for (let rev = 0; rev <= revisionsToRun; rev += 1) {
 						const wSpec = h.latestDispatch(cardId);
 						expect(wSpec.stage).toBe("devops");
-						const fin = h.station.executeFinish(cardId, wSpec.epoch, {
-							status: "done",
-							report: `Attempt ${rev}`,
-						});
+						const fin = h.station.reconcileDevOpsGoal(cardId, wSpec.epoch, "complete", { text: `Attempt ${rev}` });
 						expect(fin.ok).toBe(true);
 						expect(fin.card.column).toBe("in-review");
 						// D1: ZERO triage emitted before verification completes!
@@ -206,13 +197,10 @@ describe("CSP D1 Unique Terminal Emission & D7 Revision Bound", () => {
 								? "REVISE"
 								: scenario === "APPROVE"
 									? "APPROVE"
-									: scenario === "ESCALATE"
-										? "ESCALATE"
+									: scenario === "BLOCK"
+										? "BLOCK"
 										: "REVISE";
-						const verdict = h.station.executeVerdict(cardId, vSpec.epoch, {
-							decision,
-							report: `Verdict ${decision} on rev ${rev}`,
-						});
+						const verdict = h.station.executeVerdict(cardId, vSpec.epoch, decision, { text: `Verdict ${decision} on rev ${rev}` });
 						expect(verdict.ok).toBe(true);
 						h.station.reconcileStage(cardId, vSpec.epoch, "qa", { ok: true });
 
@@ -252,16 +240,16 @@ describe("Resurrection", () => {
 	});
 
 	test("D1 counts one terminal emission per entry, with a bounded number of reentries", () => {
-		fc.assert(fc.property(fc.integer({ min: 0, max: 6 }), fc.array(fc.constantFrom("done", "yield"), { minLength: 7, maxLength: 7 }), (budget, outcomes) => {
+		fc.assert(fc.property(fc.integer({ min: 0, max: 6 }), fc.array(fc.constantFrom("complete", "pause", "drop"), { minLength: 7, maxLength: 7 }), (budget, outcomes) => {
 			const { station, dispatches } = createHarness({ limits: { maxResurrections: budget } });
 			station.onUserPrompt();
 			const id = station.executeTriageApply({ emit: [makeCardInput({ review: false })] }).emitted[0].id;
 			for (let entry = 0; entry <= budget; entry++) {
 				const { epoch } = dispatches.at(-1);
-				const result = station.executeFinish(id, epoch, { status: outcomes[entry], report: `entry ${entry}` });
+				const result = station.reconcileDevOpsGoal(id, epoch, outcomes[entry], { text: `entry ${entry}` });
 				expect(result.triageItem.fromCardId).toBe(id);
 				station.reconcileStage(id, epoch, "devops", { ok: true });
-				expect(station.executeFinish(id, epoch, { status: "done", report: "stale" }).code).toBe("CARD_STALE");
+				expect(station.reconcileDevOpsGoal(id, epoch, "complete", { text: "stale" }).code).toBe("CARD_STALE");
 				expect(station.snapshot().triage.filter((item) => item.fromCardId === id)).toHaveLength(entry + 1);
 				const before = station.serializedBoard();
 				const res = station.executeResurrect({ id, reason: "next" });
@@ -296,10 +284,7 @@ describe("CSP D2 Priority Scheduler (QA > DEVOPS) & maxConcurrent Cap", () => {
 					// Finish one active devops -> enters in-review; when its slot settles,
 					// QA MUST be selected ahead of any remaining todo cards.
 					const first = h.dispatches[0];
-					const fin = h.station.executeFinish(first.cardId, first.epoch, {
-						status: "done",
-						report: "ready for review",
-					});
+					const fin = h.station.reconcileDevOpsGoal(first.cardId, first.epoch, "complete", { text: "ready for review" });
 					expect(fin.ok).toBe(true);
 					const beforeCount = h.dispatches.length;
 					h.station.reconcileStage(first.cardId, first.epoch, "devops", { ok: true });
@@ -356,7 +341,7 @@ describe("CSP D8 Zero Lost Wakeup & Bounded Nudges", () => {
 		h.station.onUserPrompt();
 		const cardId = h.station.executeTriageApply({ emit: [makeCardInput({ review: false })] }).emitted[0].id;
 		const spec = h.latestDispatch(cardId);
-		h.station.executeFinish(cardId, spec.epoch, { status: "done", report: "Finished" });
+		h.station.reconcileDevOpsGoal(cardId, spec.epoch, "complete", { text: "Finished" });
 		h.station.reconcileStage(cardId, spec.epoch, "devops", { ok: true });
 		// Initial wake presents the terminal report triage.
 		h.station.claimWakeBatch(h.wakes[0].wakeEpoch);
@@ -422,10 +407,7 @@ describe("CSP D9 Epoch Fence, Cancel, Hard Stop, and Fan-in without DAG edges", 
 			}).code,
 		).toBe("CARD_STALE");
 		expect(
-			h.station.executeFinish(cardId, spec.epoch, {
-				status: "done",
-				report: "Zombie finish",
-			}).code,
+			h.station.reconcileDevOpsGoal(cardId, spec.epoch, "complete", { text: "Zombie finish" }).code,
 		).toBe("CARD_STALE");
 
 		// Reconcile frees slot without re-opening the cancelled card.
@@ -490,11 +472,8 @@ describe("CSP D9 Epoch Fence, Cancel, Hard Stop, and Fan-in without DAG edges", 
 		}, undefined, undefined, devopsACtx);
 		expect(propA.isError).toBeUndefined();
 
-		const finA = await tool("kanban_finish").execute("c3", {
-			status: "done",
-			report: "A complete: exported foo()",
-		}, undefined, undefined, devopsACtx);
-		expect(finA.details.stopLoop).toBe(true);
+		const finA = engine.station.reconcileDevOpsGoal(cardA.id, runA.spec.epoch, "complete", { text: "A complete: exported foo()" });
+		expect(finA.stopLoop).toBe(true);
 		runA.resolve({ ok: true, text: "done" });
 		await Bun.sleep(10);
 
@@ -514,11 +493,7 @@ describe("CSP D9 Epoch Fence, Cancel, Hard Stop, and Fan-in without DAG edges", 
 
 		// 4. B finishes -> Steward emits C manually with both A & B conclusions
 		const runB = activeTasks.get(cardB.id);
-		const devopsBCtx = { role: "devops", cardId: cardB.id, epoch: runB.spec.epoch };
-		await tool("kanban_finish").execute("c5", {
-			status: "done",
-			report: "B complete: exported bar()",
-		}, undefined, undefined, devopsBCtx);
+		engine.station.reconcileDevOpsGoal(cardB.id, runB.spec.epoch, "complete", { text: "B complete: exported bar()" });
 		runB.resolve({ ok: true, text: "done" });
 		await Bun.sleep(10);
 
@@ -532,10 +507,7 @@ describe("CSP D9 Epoch Fence, Cancel, Hard Stop, and Fan-in without DAG edges", 
 
 		const cardC = emitC.details.emitted[0];
 		const runC = activeTasks.get(cardC.id);
-		await tool("kanban_finish").execute("c7", {
-			status: "done",
-			report: "C integrated A+B successfully",
-		}, undefined, undefined, { role: "devops", cardId: cardC.id, epoch: runC.spec.epoch });
+		engine.station.reconcileDevOpsGoal(cardC.id, runC.spec.epoch, "complete", { text: "C integrated A+B successfully" });
 		runC.resolve({ ok: true, text: "done" });
 		await Bun.sleep(10);
 
@@ -569,13 +541,13 @@ describe("Crash recovery & usage-limit circuit breaker", () => {
 		const s2 = h.latestDispatch(c2.id);
 
 		// Move c1 to in-review (with feedback from a prior revise), leave c2 in-progress, add presented side triage.
-		h.station.executeFinish(c1.id, s1.epoch, { status: "done", report: "w1" });
+		h.station.reconcileDevOpsGoal(c1.id, s1.epoch, "complete", { text: "w1" });
 		h.station.reconcileStage(c1.id, s1.epoch, "devops", { ok: true });
 		const v1 = h.latestDispatch(c1.id);
-		h.station.executeVerdict(c1.id, v1.epoch, { decision: "REVISE", report: "Fix edge case X" });
+		h.station.executeVerdict(c1.id, v1.epoch, "REVISE", { text: "Fix edge case X" });
 		h.station.reconcileStage(c1.id, v1.epoch, "qa", { ok: true });
 		const s1b = h.latestDispatch(c1.id);
-		h.station.executeFinish(c1.id, s1b.epoch, { status: "done", report: "w1 fixed" });
+		h.station.reconcileDevOpsGoal(c1.id, s1b.epoch, "complete", { text: "w1 fixed" });
 		h.station.reconcileStage(c1.id, s1b.epoch, "devops", { ok: true });
 		// Now c1 is in-review (revisions=1, lastFeedback="Fix edge case X"), c2 is in-progress.
 		h.station.executePropose(c2.id, s2.epoch, { items: [{ title: "Side", body: "Needs review" }] });

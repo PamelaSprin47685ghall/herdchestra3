@@ -368,16 +368,30 @@ export type KanbanTriageItem = {
   fromCardId: string | null;
   gen: number;
   title: string;
+  content: string;
+  summary: string;
   body: string;
   scope: string[];
   presented: boolean;
   createdAt: number;
 };
 
+export type KanbanDeliverable = {
+  content: string;
+  summary: string | null;
+  name: string | null;
+  files: string[];
+};
+
 export type KanbanCard = {
   id: string;
   column: "todo" | "in-progress" | "in-review" | "done" | "yielded" | "blocked" | "cancelled" | string;
   title: string;
+  content: string;
+  summary: string;
+  estimatedMinutes: number | null;
+  appraisal: unknown;
+  contextUsage: unknown;
   mission: string;
   guards: string[];
   checks: string[];
@@ -390,6 +404,8 @@ export type KanbanCard = {
   revisions: number;
   lastFeedback: string | null;
   devopsReport: string | null;
+  devopsDeliverable: KanbanDeliverable | null;
+  qaDeliverable: KanbanDeliverable | null;
   report: string | null;
   sourceTriageIds: string[];
   createdAt: number;

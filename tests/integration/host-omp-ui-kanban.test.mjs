@@ -5,7 +5,7 @@
 //   - Web React protocol store reducer for kanban.update, snapshot.kanban, kanban.card_log
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -52,6 +52,117 @@ function createSharedEventBus() {
 }
 
 describe("host-omp-ui Kanban integration", () => {
+	test("hydrates and watches primary and owner documents for bus and disk snapshots", async () => {
+		const cwd = makeTempDir();
+		const root = path.join(cwd, ".kanban");
+		const ownerRoot = path.join(root, "owners", "peer");
+		const board = { revision: 1, cards: [{ id: "K-001", title: "Title", mission: "legacy", estimatedMinutes: 10, contextUsage: { tokens: 4 } }], triage: [{ id: "T-001", title: "Triage", body: "legacy body" }] };
+		for (const dir of [root, ownerRoot]) {
+			for (const [kind, id] of [["cards", "K-001"], ["triage", "T-001"]]) mkdirSync(path.join(dir, kind, id), { recursive: true });
+			writeFileSync(path.join(dir, "cards", "K-001", "SKILL.md"), "---\nname: work\ndescription: Live summary\n---\n<script>unsafe</script>");
+			writeFileSync(path.join(dir, "triage", "T-001", "SKILL.md"), "arbitrary text");
+		}
+		writeFileSync(path.join(root, "board.json"), JSON.stringify(board));
+		const events = createSharedEventBus();
+		const updates = [];
+		const observer = createKanbanObserver({ pi: { events }, cwd, onBoard: (snapshot) => updates.push(snapshot) });
+		const waitFor = async (predicate) => {
+			for (let i = 0; i < 100; i++) { if (predicate()) return; await Bun.sleep(20); }
+			throw new Error("Timed out waiting for board update");
+		};
+		try {
+			await waitFor(() => updates.at(-1)?.cards[0].summary === "Live summary");
+			expect(updates.at(-1).cards[0].content).toContain("<script>unsafe</script>");
+			expect(updates.at(-1).triage[0]).toMatchObject({ content: "arbitrary text", summary: "Triage" });
+			writeFileSync(path.join(root, "cards", "K-001", "SKILL.md"), "---\nbad: [\n---\nRaw");
+			await waitFor(() => updates.at(-1)?.cards[0].content.endsWith("Raw"));
+			expect(updates.at(-1).cards[0].summary).toBe("Title");
+			events.emit("kanban:board", { ...board, revision: 2, docsRoot: ownerRoot });
+			await waitFor(() => updates.at(-1)?.revision === 2);
+			expect(updates.at(-1).cards[0].summary).toBe("Live summary");
+			writeFileSync(path.join(ownerRoot, "cards", "K-001", "SKILL.md"), "---\ndescription: Owner edit\n---\nChanged");
+			await waitFor(() => updates.at(-1)?.cards[0].summary === "Owner edit");
+			expect(updates.at(-1).cards[0]).toMatchObject({ estimatedMinutes: 10, contextUsage: { tokens: 4 } });
+			mkdirSync(path.join(ownerRoot, "cards", "K-001", "devops"));
+			writeFileSync(path.join(ownerRoot, "cards", "K-001", "devops", "SKILL.md"), "---\ndescription: Owner delivery\n---\nOwner raw");
+			await waitFor(() => updates.at(-1)?.cards[0].devopsDeliverable?.summary === "Owner delivery");
+			writeFileSync(path.join(ownerRoot, "cards", "K-001", "devops", "SKILL.md"), "Owner changed");
+			await waitFor(() => updates.at(-1)?.cards[0].devopsDeliverable?.content === "Owner changed");
+			rmSync(path.join(ownerRoot, "cards", "K-001", "devops"), { recursive: true });
+			symlinkSync(path.join(root, "cards", "K-001"), path.join(ownerRoot, "cards", "K-001", "devops"));
+			await waitFor(() => updates.at(-1)?.cards[0].devopsDeliverable === null);
+			rmSync(path.join(ownerRoot, "cards", "K-001", "SKILL.md"));
+			await waitFor(() => updates.at(-1)?.cards[0].content === "legacy");
+			expect(updates.at(-1).cards[0].summary).toBe("Title");
+		} finally { observer.dispose(); }
+	});
+	test("rejects symlinked card and triage documents in primary and owner roots", async () => {
+		const cwd = makeTempDir();
+		const root = path.join(cwd, ".kanban");
+		const ownerRoot = path.join(root, "owners", "peer");
+		const outside = path.join(cwd, "outside");
+		mkdirSync(outside);
+		writeFileSync(path.join(outside, "SKILL.md"), "SECRET");
+		const board = { revision: 1, cards: [{ id: "K-001", mission: "safe card" }, { id: "K-002", mission: "safe directory card" }], triage: [{ id: "T-001", body: "safe triage" }, { id: "T-002", body: "safe directory triage" }] };
+		for (const dir of [root, ownerRoot]) {
+			for (const [kind, fileId, dirId] of [["cards", "K-001", "K-002"], ["triage", "T-001", "T-002"]]) {
+				mkdirSync(path.join(dir, kind, fileId), { recursive: true });
+				symlinkSync(path.join(outside, "SKILL.md"), path.join(dir, kind, fileId, "SKILL.md"));
+				symlinkSync(outside, path.join(dir, kind, dirId));
+			}
+		}
+		writeFileSync(path.join(root, "board.json"), JSON.stringify(board));
+		const events = createSharedEventBus();
+		const updates = [];
+		const observer = createKanbanObserver({ pi: { events }, cwd, onBoard: (snapshot) => updates.push(snapshot) });
+		const waitFor = async (predicate) => {
+			for (let i = 0; i < 100; i++) { if (predicate()) return; await Bun.sleep(20); }
+			throw new Error("Timed out waiting for board update");
+		};
+		const assertSafe = () => {
+			expect(updates.at(-1).cards.map((item) => item.content)).toEqual(["safe card", "safe directory card"]);
+			expect(updates.at(-1).triage.map((item) => item.content)).toEqual(["safe triage", "safe directory triage"]);
+		};
+		try {
+			await waitFor(() => updates.length > 0);
+			assertSafe();
+			events.emit("kanban:board", { ...board, revision: 2, docsRoot: ownerRoot });
+			await waitFor(() => updates.at(-1)?.revision === 2);
+			assertSafe();
+		} finally { observer.dispose(); }
+	});
+	test("refreshes role deliverables created after startup and falls back after removal", async () => {
+		const cwd = makeTempDir();
+		const root = path.join(cwd, ".kanban");
+		const card = path.join(root, "cards", "K-001");
+		mkdirSync(card, { recursive: true });
+		const board = { revision: 1, cards: [{ id: "K-001", devopsReport: "old delivery", lastFeedback: "old feedback", report: "final" }] };
+		writeFileSync(path.join(root, "board.json"), JSON.stringify(board));
+		const updates = [];
+		const observer = createKanbanObserver({ cwd, onBoard: (snapshot) => updates.push(snapshot) });
+		const waitFor = async (predicate) => {
+			for (let i = 0; i < 150; i++) { if (predicate(updates.at(-1)?.cards[0])) return; await Bun.sleep(20); }
+			throw new Error("Timed out waiting for role update");
+		};
+		try {
+			await waitFor((item) => item?.devopsDeliverable === null);
+			for (const role of ["devops", "qa"]) {
+				mkdirSync(path.join(card, role, "nested"), { recursive: true });
+				writeFileSync(path.join(card, role, "SKILL.md"), role === "qa" ? "---\nbad: [\n---\nraw" : "---\nname: build\ndescription: Delivery\n---\n<script>raw</script>");
+				writeFileSync(path.join(card, role, "nested", "z.txt"), "z");
+				writeFileSync(path.join(card, role, "a.txt"), "a");
+			}
+			await waitFor((item) => item?.devopsDeliverable?.files.length === 2 && item?.qaDeliverable?.files.length === 2);
+			expect(updates.at(-1).cards[0].devopsDeliverable).toMatchObject({ name: "build", summary: "Delivery", files: ["a.txt", "nested/z.txt"] });
+			expect(updates.at(-1).cards[0].qaDeliverable.summary).toBeNull();
+			writeFileSync(path.join(card, "qa", "nested", "z.txt"), "changed");
+			rmSync(path.join(card, "devops", "a.txt"));
+			await waitFor((item) => item?.devopsDeliverable?.files.length === 1);
+			rmSync(path.join(card, "qa", "SKILL.md"));
+			await waitFor((item) => item?.qaDeliverable === null);
+			expect(updates.at(-1).cards[0].lastFeedback).toBe("old feedback");
+		} finally { observer.dispose(); }
+	});
 	test("live EventBus bridges host-omp BoardStation <-> UiBridgeStation <-> Web reducer cleanly", async () => {
 		const cwd = makeTempDir();
 		const events = createSharedEventBus();
@@ -114,6 +225,8 @@ describe("host-omp-ui Kanban integration", () => {
 			});
 			const cardId = applied.emitted[0].id;
 
+			// Hydration is asynchronous because SKILL.md is read from disk.
+			await Bun.sleep(30);
 			// UiBridgeStation received live update over pi.events and included it in snapshot().
 			const snap = uiStation.snapshot();
 			expect(snap.kanban).not.toBeNull();

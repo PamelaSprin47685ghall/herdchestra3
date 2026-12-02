@@ -12,7 +12,7 @@ function isFile(target) {
 }
 
 /** Canonicalize an existing path, or its deepest existing parent. */
-function canonicalize(target) {
+function canonicalize(target, links = 40) {
 	try {
 		return fs.realpathSync.native(target);
 	} catch {
@@ -21,6 +21,16 @@ function canonicalize(target) {
 		for (;;) {
 			const parent = path.dirname(current);
 			if (parent === current) return target;
+			// realpath also fails when the link itself exists but its destination
+			// does not. Resolve that destination before rebuilding missing suffixes.
+			try {
+				const destination = fs.readlinkSync(current);
+				if (links === 0) return null;
+				const base = canonicalize(parent, links - 1);
+				return base && canonicalize(path.resolve(base, destination, ...segments), links - 1);
+			} catch (error) {
+				if (!["ENOENT", "ENOTDIR", "EINVAL"].includes(error.code)) return null;
+			}
 			segments.unshift(path.basename(current));
 			try {
 				return path.join(fs.realpathSync.native(parent), ...segments);

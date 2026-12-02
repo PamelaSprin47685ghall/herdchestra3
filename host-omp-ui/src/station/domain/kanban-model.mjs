@@ -21,7 +21,9 @@ function normalizeTriage(raw) {
       kind: typeof item.kind === "string" ? item.kind : "side",
       fromCardId: typeof item.fromCardId === "string" ? item.fromCardId : null,
       gen: typeof item.gen === "number" ? item.gen : 0,
-      title: typeof item.title === "string" ? item.title : "(untitled)",
+      title: typeof item.title === "string" && item.title ? item.title : item.id,
+      content: typeof item.content === "string" ? item.content : (typeof item.body === "string" ? item.body : ""),
+      summary: typeof item.summary === "string" && item.summary ? item.summary : (item.title || item.id),
       body: typeof item.body === "string" ? item.body : "",
       scope: asStringList(item.scope),
       presented: Boolean(item.presented),
@@ -29,6 +31,16 @@ function normalizeTriage(raw) {
     });
   }
   return out;
+}
+
+function normalizeDeliverable(value) {
+  if (!value || typeof value !== "object" || typeof value.content !== "string") return null;
+  return {
+    content: value.content,
+    summary: typeof value.summary === "string" ? value.summary : null,
+    name: typeof value.name === "string" ? value.name : null,
+    files: asStringList(value.files),
+  };
 }
 
 function normalizeCards(raw) {
@@ -39,7 +51,12 @@ function normalizeCards(raw) {
     out.push({
       id: card.id,
       column: typeof card.column === "string" ? card.column : "todo",
-      title: typeof card.title === "string" ? card.title : "(untitled)",
+      title: typeof card.title === "string" && card.title ? card.title : card.id,
+      content: typeof card.content === "string" ? card.content : (typeof card.mission === "string" ? card.mission : ""),
+      summary: typeof card.summary === "string" && card.summary ? card.summary : (card.title || card.id),
+      estimatedMinutes: typeof card.estimatedMinutes === "number" ? card.estimatedMinutes : null,
+      appraisal: card.appraisal ?? null,
+      contextUsage: card.contextUsage ?? null,
       mission: typeof card.mission === "string" ? card.mission : "",
       guards: asStringList(card.guards),
       checks: asStringList(card.checks),
@@ -52,6 +69,8 @@ function normalizeCards(raw) {
       revisions: typeof card.revisions === "number" ? card.revisions : 0,
       lastFeedback: typeof card.lastFeedback === "string" ? card.lastFeedback : null,
       devopsReport: typeof card.devopsReport === "string" ? card.devopsReport : null,
+      devopsDeliverable: normalizeDeliverable(card.devopsDeliverable),
+      qaDeliverable: normalizeDeliverable(card.qaDeliverable),
       report: typeof card.report === "string" ? card.report : null,
       sourceTriageIds: asStringList(card.sourceTriageIds),
       createdAt: typeof card.createdAt === "number" ? card.createdAt : 0,

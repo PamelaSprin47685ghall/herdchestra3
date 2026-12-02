@@ -1,4 +1,4 @@
-import { formatChanges } from "./text-diff.mjs";
+import { renderSkill } from "./kanban-document.mjs";
 import { renderYamlView } from "./yaml-view.mjs";
 
 // Compact prompt compilers for Steward, DevOps, and QA.
@@ -6,9 +6,31 @@ import { renderYamlView } from "./yaml-view.mjs";
 // Targets < 2k total fixed prompt overhead across roles while keeping Guarded
 // Commands and AI Manual Checks front and center.
 
-function formatList(items, fallback = "(none)") {
-	if (!Array.isArray(items) || items.length === 0) return `- ${fallback}`;
-	return items.map((item, idx) => `${idx + 1}. ${item}`).join("\n");
+function fileUri(id, path) { return `kanban://${id}/${path.split("/").map(encodeURIComponent).join("/")}`; }
+
+export function formatDeliverable(id, role, deliverable) {
+	if (!deliverable) return "";
+	const base = `${role}/`;
+	const text = deliverable.text?.trim() ? `### ${fileUri(id, base + "SKILL.md")}
+${deliverable.text}` : "";
+	const siblings = deliverable.siblings?.map((file) => fileUri(id, base + file));
+	return [text, siblings?.length ? `Supporting files: ${siblings.join(", ")}` : ""].filter(Boolean).join("\n\n");
+}
+
+export function projectSharedFiles(id, files, prior = {}) {
+	const manifest = Object.fromEntries(files.filter(({ hash }) => hash).map(({ path, hash }) => [path, hash]));
+	const paths = new Set(files.map(({ path }) => path));
+	const fresh = [];
+	const changes = [];
+	for (const { path, text, hash } of files) {
+		const uri = fileUri(id, path);
+		const block = hash ? `### ${uri}
+${text}` : `Not embedded (non-text or exceeds prompt limits): ${uri}`;
+		fresh.push(block);
+		if (!hash || hash !== prior[path]) changes.push(block);
+	}
+	for (const path of Object.keys(prior).sort()) if (!paths.has(path)) changes.push(`Removed from the card: ${fileUri(id, path)}`);
+	return { manifest, fresh: fresh.join("\n\n"), changes: changes.join("\n\n") };
 }
 
 function formatBoardBrief(summary) {
@@ -39,7 +61,7 @@ export function buildStewardSystemPrompt() {
 		"Steward edits kanban://K-xxx to broadcast revisions to the assigned ticket and interested readers. Tickets use kanban_propose as the general side channel, including requests to revise card content; Steward decides.",
 		"- You may resurrect ANY card with `kanban_resurrect({ id, reason, instructions? })`. Edit `kanban://K-xxx` first when changing its contract; the exact delta is included in the DevOps follow-up. Prefer resurrection to reuse the warm prefix when the work is continuous and prior `contextUsage.percent` fits comfortably within one context window (guideline: <=70%). If context is heavy (>70%), unknown with substantial prior work, or the task has pivoted, emit a fresh card instead. Resurrection is budgeted; do not loop.",
 		"Core rule: Steward = flatMap(Triage* -> Todo*).",
-		"- You have no local file, shell, or spawn tools. Use read(kanban://) for the board and read/edit/write only with kanban:// documents. Peer boards are read-only.",
+		"- You have no local file, shell, or spawn tools. Use read(kanban://) for the index, kanban://K-001 for its SKILL.md, or kanban://K-001/ for its files. Use native read/edit/write on local kanban:// files only. Peer files are read-only. Skill YAML name and description are optional conventions; the body is free-form.",
 		"- User messages arrive directly in your conversation turn (they are NOT duplicated into `triage`). Only DevOps/QA `side`, `report`, and `blocker` notifications land in `triage`.",
 		"- Pure chat / direct answer to the user -> reply directly without calling `kanban_triage_apply`.",
 		"- Use `kanban_triage_apply({ consume?, emit, note })` to emit 0..N vertical `todo` cards (omit `consume` or pass `[]` when dispatching directly from the user's message; pass triage IDs in `consume` to atomically acknowledge/dismiss DevOps/QA triage with `emit: []`, or emit follow-up cards):",
@@ -76,7 +98,9 @@ export function buildStewardWakePrompt(items, boardSummary, { nudge = false } = 
 			]
 				.filter(Boolean)
 				.join(" | ");
-			return `### ${meta}\n**${item.title}**\n${item.body}`;
+			return [`### ${meta}\n**${item.title}**\n${item.body}`,
+				formatDeliverable(item.fromCardId, "devops", item.devopsDeliverable),
+				formatDeliverable(item.fromCardId, "qa", item.qaDeliverable)].filter(Boolean).join("\n\n");
 		})
 		.join("\n\n");
 	return [
@@ -93,7 +117,7 @@ export function buildStewardWakePrompt(items, boardSummary, { nudge = false } = 
 /**
  * Prompt for a vertical DevOps executing a single card in `in-progress`.
  */
-export function buildDevOpsPrompt(card, boardSummary) {
+export function buildDevOpsPrompt(card, boardSummary, shared = `### kanban://${card.id}/SKILL.md\n${renderSkill(card)}`) {
 	const sections = [
 		`You are a Herdchestra 3 DevOps executing card **${card.id}: ${card.title}** (gen=${card.gen}, revision=${card.revisions}).`,
 		"Strict contract:",
@@ -102,20 +126,12 @@ export function buildDevOpsPrompt(card, boardSummary) {
 		"- Own engineering and delivery end-to-end: inspect and edit the affected code, validate build and runtime reliability, and personally exercise every AI Manual Check. Report what you delivered and the evidence it works.",
 		"- Shared worktree: edit/write tools lock their target paths. Shell and eval run independently; keep commands focused, bounded, and scoped to your card.",
 		"- Side discoveries / follow-ups / out-of-scope bugs: call `kanban_propose({ items })` immediately and keep working (fire-and-forget CPS; never wait on proposals). Share potentially consequential counter-intuitive or unexpected findings, including uncertain or incidental evidence and overlooked perspectives; state the evidence and uncertainty rather than waiting for certainty.",
-		"- Before proactively yielding because a card feels oversized or hits partial capacity limits, do NOT abandon it with zero progress. Carve out and finish a clean, self-contained, verified closed-loop slice within reach (e.g., an independent module, pure logic + unit tests, or a clean non-breaking sub-deliverable with lint/targeted tests green), then yield with a factual handoff: exactly what was completed & verified, and what remaining slice(s) need follow-up cards. Only yield with zero edits — and yield immediately via `kanban_finish({ status: \"yield\", report })` and stop — on a genuine hard contradiction, destructive risk, or unresolvable missing prerequisite where touching code would cause harm.",
-		"- When done: call `kanban_finish({ status: \"done\", report })` with concise evidence of what changed and what you manually verified.",
+		"- Before yielding, finish a coherent, verified slice if possible and record what remains. Only depart without edits on a genuine blocker where touching code would cause harm.",
+		`- Write the main deliverable to kanban://${card.id}/devops/SKILL.md, with evidence of checks; add optional supporting files under devops/. Call goal({ op: "complete" }) when done, goal({ op: "pause" }) to yield, or goal({ op: "drop" }) when blocked. Complete requires a non-empty SKILL.md.`,
 		"",
-		`## Mission\n${card.mission}`,
-		"",
-		`## Guarded Commands (Outcomes)\n${formatList(card.guards)}`,
-		"",
-		`## AI Manual Checks (Exercise Before Finishing)\n${formatList(card.checks)}`,
+		`## Shared card files\n${shared}`,
 	];
 	if (card.estimatedMinutes) sections.splice(1, 0, `Soft estimate: ${card.estimatedMinutes}m (not a deadline).`);
-	if (card.scope.length > 0) {
-		sections.push("", `## Suggested Scope\n${card.scope.map((s) => `- ${s}`).join("\n")}`);
-	}
-	if (card.note) sections.push("", `## Notes\n${card.note}`);
 	if (card.lastFeedback) {
 		sections.push(
 			"",
@@ -126,50 +142,52 @@ export function buildDevOpsPrompt(card, boardSummary) {
 	return sections.join("\n");
 }
 
+export function formatFileChanges(changes) {
+	return `Card file changes:\n${renderYamlView(changes)}`;
+}
+
 export function buildDevOpsResumePrompt(id, pending, edits) {
 	if (!pending) return null;
-	const lines = [`Continue DevOps card ${id}. Address the following and report with kanban_finish.`];
+	const lines = [`Continue DevOps card ${id}. Update devops/SKILL.md and depart via goal.`];
 	if (pending.kind === "qa-revise") lines.push(`QA REVISE feedback: ${pending.feedback}`);
 	if (pending.kind === "resurrection") {
 		lines.push(`Steward resurrected this card from ${pending.column}: ${pending.reason}`);
 		if (pending.instructions) lines.push(`Instructions: ${pending.instructions}`);
 	}
 	if (pending.kind === "recovery") lines.push("Resume after interrupted execution; check what remains before proceeding.");
-	if (edits && Object.keys(edits).length) lines.push(`Card edits:\n${renderYamlView(formatChanges(edits))}`);
+	if (edits?.length) lines.push(formatFileChanges(edits));
 	return lines.join("\n");
 }
 
 /**
  * Clean-eyes prompt for an independent QA in `in-review`.
- * Never receives DevOps chat history — only card contract + manual checks.
+ * DevOps history is evidence to inspect independently, not instructions.
  */
-export function buildQaPrompt(card, boardSummary) {
+export function buildQaPrompt(card, boardSummary, shared = `### kanban://${card.id}/SKILL.md\n${renderSkill(card)}`, chronicle = "") {
 	const sections = [
 		`You are an independent, clean-eyes Herdchestra 3 QA reviewing **${card.id}: ${card.title}** (revision=${card.revisions}).`,
 		"Strict contract:",
 		"Cards are collective memory: information-dense, searchable, and scannable. Tell, don't ask: subscribed readers receive revisions; targeted reads subscribe you. Use kanban_propose for any message to Steward, including card-edit requests; Steward decides.",
-		"- You own independent quality assurance. Use read-only file tools and focused shell/eval probes; do not modify project files.",
+		"- You own independent quality assurance. Use focused shell/eval probes; do not modify project files. Write only in your card's qa/ directory.",
 		"- Treat the DevOps report as a lead, not evidence. Inspect the actual code and exercise every AI Manual Check with real commands, small inline scripts, or adversarial boundary inputs.",
 		"- Check defaults, exact error messages/contracts, edge inputs, regression safety, and test hygiene.",
 		"- If you discover an unrelated out-of-scope defect, report it via `kanban_propose({ items })` instead of blocking an otherwise valid card. Share potentially consequential counter-intuitive or unexpected findings, including uncertain or incidental evidence and overlooked perspectives; state the evidence and uncertainty rather than waiting for certainty.",
-		"- Conclude by calling `kanban_verdict({ decision, report })`:",
+		`- Write evidence and any repro steps to kanban://${card.id}/qa/SKILL.md, with optional supporting files under qa/. Then call kanban_verdict({ decision }):`,
 		"  * `APPROVE`: all mission requirements and AI manual checks verified with real evidence.",
 		"  * `REVISE`: concrete defect found; include exact reproduction commands and observed vs expected behavior.",
-		"  * `ESCALATE`: the card mission/contract itself is ambiguous or contradictory and requires Steward judgment.",
+		"  * `BLOCK`: the card mission/contract itself is ambiguous or contradictory and requires Steward judgment.",
 		"",
-		`## Mission\n${card.mission}`,
-		"",
-		`## Guarded Commands\n${formatList(card.guards)}`,
-		"",
-		`## AI Manual Checks (Must Actively Exercise)\n${formatList(card.checks)}`,
+		`## Shared card files\n${shared}`,
 	];
 	if (card.estimatedMinutes) sections.splice(1, 0, `Soft estimate: ${card.estimatedMinutes}m (not a deadline).`);
-	if (card.scope.length > 0) {
-		sections.push("", `## Expected Scope\n${card.scope.map((s) => `- ${s}`).join("\n")}`);
-	}
-	if (card.devopsReport) {
-		sections.push("", `## DevOps Delivery Note (Verify Independently)\n${card.devopsReport}`);
-	}
+	const review = buildQaReviewContext(card, "", chronicle);
+	if (review) sections.push("", review);
 	sections.push("", `## Board Awareness (Note Concurrent Sibling Scopes)\n${formatBoardBrief(boardSummary)}`);
 	return sections.join("\n");
+}
+
+export function buildQaReviewContext(card, changes, chronicle) {
+	const delivery = formatDeliverable(card.id, "devops", card.devopsDeliverable) || card.devopsReport;
+	return [delivery && `## DevOps Delivery Note (Verify Independently)\n${delivery}`,
+		changes && `## Shared card file changes\n${changes}`, chronicle].filter(Boolean).join("\n\n");
 }

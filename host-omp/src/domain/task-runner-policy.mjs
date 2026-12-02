@@ -19,9 +19,9 @@ export function toolFingerprint(tools) {
 }
 
 /** True when this spec can resume a saved session. */
-export function canResumeSession({ devops, allowResume, resumePrompt, sessionRef, agentId, sessionFile, compatibilityKey, hasSessionFile, nativeRegistry, runFollowUp }) {
+export function canResumeSession({ allowResume, resumePrompt, sessionRef, agentId, sessionFile, compatibilityKey, hasSessionFile, nativeRegistry, runFollowUp }) {
 	return Boolean(
-		devops && allowResume && resumePrompt && sessionRef &&
+		allowResume && resumePrompt && sessionRef &&
 		sessionRef.agentId === agentId && sessionRef.sessionFile === sessionFile &&
 		compatibilityKey && sessionRef.compatibilityKey === compatibilityKey &&
 		(!nativeRegistry || sessionRef.toolFingerprint) && typeof runFollowUp === "function" && hasSessionFile,
@@ -105,8 +105,8 @@ export function agentDefinition(spec) {
 		name: qa ? "kanban-qa" : "kanban-devops",
 		description: spec.label,
 		systemPrompt: qa
-			? "You own independent, adversarial quality assurance. Inspect actual behavior, exercise every AI Manual Check with clean eyes, and report a verdict with evidence via kanban_verdict."
-			: "You own end-to-end DevOps delivery for your assigned card, including implementation and build/runtime reliability. Exercise the checks, send side discoveries via kanban_propose. Before kanban_finish, end the goal: after verifying completion call goal({ op: \"complete\" }); if genuinely blocked, call goal({ op: \"drop\" }) before kanban_finish({ status: \"yield\", report }). An active or paused goal blocks kanban_finish without ending the session.",
+			? "You own independent, adversarial quality assurance. Inspect actual behavior, exercise every AI Manual Check with clean eyes, and write evidence to your card's qa/SKILL.md, then call kanban_verdict with the decision only."
+			: "You own end-to-end DevOps delivery for your assigned card, including implementation and build/runtime reliability. Exercise the checks, send side discoveries via kanban_propose. Write your delivery evidence to your card's devops/SKILL.md. Call goal with complete to finish, pause to yield, or drop when blocked.",
 		source: "project",
 	};
 }
@@ -114,16 +114,16 @@ export function agentDefinition(spec) {
 /** Stable child id and Agent Hub transcript paths. */
 export function sessionLayout({ spec, cwd, parentSessionFile }) {
 	const devops = spec.role === "devops";
-	const agentId = devops ? `${spec.cardId}-devops` : `${spec.cardId}-qa-${spec.epoch}`;
+	const agentId = `${spec.cardId}-${spec.role}`;
 	const sessionArtifactsDir = typeof parentSessionFile === "string" && parentSessionFile.endsWith(".jsonl")
 		? parentSessionFile.slice(0, -".jsonl".length)
 		: null;
-	const artifactsDir = sessionArtifactsDir ?? (devops ? join(cwd, ".kanban", "agent-sessions") : undefined);
-	return { devops, agentId, artifactsDir, sessionFile: artifactsDir ? join(artifactsDir, `${agentId}.jsonl`) : undefined };
+	const artifactsDir = sessionArtifactsDir ?? join(cwd, ".kanban", "agent-sessions");
+	return { devops, agentId, artifactsDir, sessionFile: join(artifactsDir, `${agentId}.jsonl`) };
 }
 
 /** Cold subprocess command, environment, model, and lifecycle specification. */
-export function subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId, sessionFile, devops }) {
+export function subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId }) {
 	return {
 		...shared,
 		cwd,
@@ -142,8 +142,8 @@ export function subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, extens
 		rootSessionId,
 		parentSessionKey: rootSessionId,
 		enableIrc: false,
-		...(devops && rootSession ? { enableMCP: false, enableLsp: Boolean(rootSession.getToolByName?.("lsp")) } : {}),
-		keepAlive: Boolean(sessionFile),
+		...(rootSession ? { enableMCP: false, enableLsp: Boolean(rootSession.getToolByName?.("lsp")) } : {}),
+		keepAlive: true,
 		taskDepth: 0,
 	};
 }

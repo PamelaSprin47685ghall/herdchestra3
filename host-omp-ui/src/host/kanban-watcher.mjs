@@ -9,8 +9,8 @@
 //   - the *bus* (one subscription, one snapshot request),
 //   - the *directory watcher* (debounce + teardown, owned by the observer).
 
-import { existsSync, watch } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { existsSync, lstatSync, readdirSync, watch } from "node:fs";
+import { lstat, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 
 export const KANBAN_BOARD_CHANNEL = "kanban:board";
@@ -81,110 +81,185 @@ function subscribeBus(pi, deliver) {
     : () => pi.events.off?.(KANBAN_BOARD_CHANNEL, handler);
 }
 
-// The directory watcher: board.json only, debounced, and closed by `dispose`.
-function watchBoardFile(dir, refresh, record) {
-  if (!dir || !existsSync(dir)) return null;
+// Hydrate documents independently of board revisions; SKILL.md is authoritative.
+function summaryFromContent(content, fallback) {
+  try {
+    const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(content);
+    if (header?.index === 0) {
+      const data = Bun.YAML.parse(header[1]);
+      if (typeof data?.description === "string" && data.description.trim()) return data.description.trim();
+    }
+  } catch { /* Optional frontmatter is never required. */ }
+  return fallback;
+}
+
+// Role documents are opaque. Do not follow symlinks within their card tree.
+async function readDeliverable(root, id, role) {
+  const cardDir = path.join(root, "cards", id);
+  const dir = path.join(cardDir, role);
+  try {
+    for (const part of [root, path.join(root, "cards"), cardDir, dir]) {
+      const info = await lstat(part);
+      if (!info.isDirectory() || info.isSymbolicLink()) return null;
+    }
+    const skill = path.join(dir, "SKILL.md");
+    const info = await lstat(skill);
+    if (!info.isFile() || info.isSymbolicLink()) return null;
+    const content = await readFile(skill, "utf8");
+    const files = [];
+    async function visit(folder, prefix = "") {
+      for (const entry of await readdir(folder, { withFileTypes: true })) {
+        const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) await visit(path.join(folder, entry.name), relative);
+        else if (entry.isFile() && relative !== "SKILL.md") files.push(relative);
+      }
+    }
+    await visit(dir);
+    let name = null;
+    let summary = null;
+    try {
+      const header = /^\uFEFF?---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(content);
+      if (header?.index === 0) {
+        const data = Bun.YAML.parse(header[1]);
+        if (typeof data?.name === "string" && data.name.trim()) name = data.name.trim();
+        if (typeof data?.description === "string" && data.description.trim()) summary = data.description.trim();
+      }
+    } catch { /* Optional metadata. */ }
+    return { content, name, summary, files: files.sort() };
+  } catch { return null; }
+}
+
+async function hydrateBoard(board, cwd) {
+  if (!board || typeof board !== "object") return board;
+  const root = path.resolve(cwd || ".", board.docsRoot || ".kanban");
+  const hydrate = async (item, kind) => {
+    if (!item || typeof item !== "object" || typeof item.id !== "string") return item;
+    const fallback = item.title || item.id;
+    let content;
+    if (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(item.id)) {
+      try {
+        const kindDir = path.join(root, kind);
+        const entityDir = path.join(kindDir, item.id);
+        for (const dir of [root, kindDir, entityDir]) {
+          const info = await lstat(dir);
+          if (!info.isDirectory() || info.isSymbolicLink()) throw new Error("Symlink or non-directory in document path");
+        }
+        const skill = path.join(entityDir, "SKILL.md");
+        const info = await lstat(skill);
+        if (info.isFile() && !info.isSymbolicLink()) content = await readFile(skill, "utf8");
+      } catch { /* Missing or unsafe document: retain legacy board content. */ }
+    }
+    if (content === undefined) {
+      content = typeof item.content === "string" ? item.content : kind === "triage"
+        ? (item.body || "")
+        : [item.mission, ...(item.guards || []), ...(item.checks || [])].filter(Boolean).join("\n\n");
+    }
+    const result = { ...item, content, summary: summaryFromContent(content, fallback) };
+    if (kind === "cards") {
+      const validId = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(item.id);
+      [result.devopsDeliverable, result.qaDeliverable] = validId
+        ? await Promise.all([readDeliverable(root, item.id, "devops"), readDeliverable(root, item.id, "qa")])
+        : [null, null];
+    }
+    return result;
+  };
+  return { ...board,
+    cards: await Promise.all((board.cards || []).map((item) => hydrate(item, "cards"))),
+    triage: await Promise.all((board.triage || []).map((item) => hydrate(item, "triage"))),
+  };
+}
+
+// Watch existing ancestors as well as entity directories, so creation and atomic
+// replacement of directories/files both cause the watcher set to be rebuilt.
+function watchBoardFiles(cwd, getBoard, refresh, record) {
   let timer = null;
-  let watcher = null;
-  const fire = () => {
-    timer = setTimeout(refresh, DEBOUNCE_MS);
+  const watchers = new Map();
+  const base = kanbanPaths(cwd)?.dir;
+  const schedule = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { sync(); refresh(); }, DEBOUNCE_MS);
     timer.unref?.();
   };
-  try {
-    watcher = watch(dir, (_event, filename) => {
-      if (filename && filename !== "board.json") return;
-      clearTimeout(timer);
-      fire();
-    });
-  } catch (error) {
-    record?.("kanban-watch", error);
-    return null;
-  }
-  return {
-    dispose() {
-      clearTimeout(timer);
-      timer = null;
+  const sync = () => {
+    if (!base) return;
+    const board = getBoard();
+    const root = path.resolve(cwd, board?.docsRoot || ".kanban");
+    const dirs = new Set([path.resolve(cwd), base, root, path.dirname(root)]);
+    const addTree = (dir) => {
       try {
-        watcher?.close?.();
-      } catch {
-        // Ignore teardown errors.
+        const info = lstatSync(dir);
+        if (!info.isDirectory() || info.isSymbolicLink()) return;
+        dirs.add(dir);
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (entry.isDirectory()) addTree(path.join(dir, entry.name));
+        }
+      } catch { /* Missing or concurrently replaced directory. */ }
+    };
+    for (const kind of ["cards", "triage"]) {
+      dirs.add(path.join(root, kind));
+      for (const item of board?.[kind] || []) {
+        if (typeof item?.id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(item.id)) {
+          const entity = path.join(root, kind, item.id);
+          try {
+            const info = lstatSync(entity);
+            if (info.isDirectory() && !info.isSymbolicLink()) {
+              dirs.add(entity);
+              if (kind === "cards") for (const role of ["devops", "qa"]) addTree(path.join(entity, role));
+            }
+          } catch { /* Ancestor watcher will notice creation. */ }
+        }
       }
-      watcher = null;
-    },
+    }
+    for (const [dir, watcher] of watchers) {
+      if (!dirs.has(dir) || !existsSync(dir)) { watcher.close(); watchers.delete(dir); }
+    }
+    for (const dir of dirs) {
+      if (watchers.has(dir) || !existsSync(dir)) continue;
+      try { watchers.set(dir, watch(dir, schedule)); } catch (error) { record?.("kanban-watch", error); }
+    }
   };
+  sync();
+  return { sync, dispose() { clearTimeout(timer); for (const watcher of watchers.values()) watcher.close(); watchers.clear(); } };
 }
 
 export function createKanbanObserver({ pi, cwd, onBoard, record }) {
   let disposed = false;
-  let unsubscribeBus = () => {};
-  let fileWatcher = null;
-
-  // Stale-read protection, two rules that cover each other:
-  //   1. *order of starts* — every board read takes a monotonically increasing
-  //      ticket when it begins and may only deliver while no newer read has
-  //      begun, so a slow read cannot land after a fresher one.
-  //   2. *order of content* — `revision` is monotonic within one board, so a
-  //      disk read whose revision is older than a board already delivered is
-  //      dropped. That is what catches a read that started later but observed
-  //      an older file: the file watcher fires after a write while a newer bus
-  //      push is already in hand.
-  // The bus is authoritative and resets with the board (a fresh `.kanban`
-  // restarts at revision 0), so it always delivers and re-bases the gate.
   let latest = 0;
   let lastRevision = null;
+  let currentBoard = null;
+  let fileWatcher;
 
-  const deliver = (board) => {
+  const deliver = async (board, fromBus = false) => {
     if (disposed || !board) return;
-    try {
-      onBoard?.(board);
-    } catch (error) {
-      record?.("kanban-observer", error);
-    }
-  };
-
-  const deliverFromBus = (board) => {
-    if (disposed || !board) return;
-    latest += 1;
     const revision = Number(board.revision);
-    lastRevision = Number.isFinite(revision) ? revision : null;
-    deliver(board);
-  };
-
-  const deliverFromDisk = (board) => {
-    if (!board) return;
-    const revision = Number(board.revision);
-    if (Number.isFinite(revision) && lastRevision !== null && revision < lastRevision) return;
+    if (!fromBus && Number.isFinite(revision) && lastRevision !== null && revision < lastRevision) return;
     if (Number.isFinite(revision)) lastRevision = revision;
-    deliver(board);
+    else if (fromBus) lastRevision = null;
+    currentBoard = board;
+    fileWatcher?.sync();
+    const ticket = ++latest;
+    try {
+      const hydrated = await hydrateBoard(board, cwd);
+      if (!disposed && ticket === latest) onBoard?.(hydrated);
+    } catch (error) { record?.("kanban-observer", error); }
   };
-
   const refresh = () => {
     const ticket = ++latest;
-    void readKanbanBoardFile(cwd)
-      .then((board) => {
-        if (ticket !== latest) return;
-        deliverFromDisk(board);
-      })
-      .catch((error) => record?.("kanban-observer-disk", error));
+    void readKanbanBoardFile(cwd).then((board) => {
+      if (disposed || ticket !== latest) return;
+      const revision = Number(board?.revision);
+      if (currentBoard && (!board || (lastRevision !== null && Number.isFinite(revision) && revision <= lastRevision))) {
+        void deliver(currentBoard, true);
+      } else void deliver(board);
+    }).catch((error) => record?.("kanban-observer-disk", error));
   };
-
-  unsubscribeBus = subscribeBus(pi, deliverFromBus);
+  const unsubscribeBus = subscribeBus(pi, (board) => { void deliver(board, true); });
   refresh();
-  fileWatcher = watchBoardFile(kanbanPaths(cwd)?.dir, refresh, record);
-
-  return Object.freeze({
-    refresh,
-    dispose() {
-      if (disposed) return;
-      disposed = true;
-      try {
-        unsubscribeBus?.();
-      } catch {
-        // Ignore teardown errors.
-      }
-      unsubscribeBus = () => {};
-      fileWatcher?.dispose();
-      fileWatcher = null;
-    },
-  });
+  fileWatcher = watchBoardFiles(cwd, () => currentBoard, refresh, record);
+  return Object.freeze({ refresh, dispose() {
+    if (disposed) return;
+    disposed = true;
+    try { unsubscribeBus(); } catch { /* Optional bus. */ }
+    fileWatcher.dispose();
+  } });
 }

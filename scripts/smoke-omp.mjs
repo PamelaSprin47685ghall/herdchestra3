@@ -127,7 +127,7 @@ await check("extension wiring activates", async () => {
 });
 
 await check("kanban tools register", () => {
-	for (const name of ["kanban_triage_apply", "kanban_cancel", "kanban_propose", "kanban_finish", "kanban_verdict"]) {
+	for (const name of ["kanban_triage_apply", "kanban_cancel", "kanban_propose", "kanban_verdict"]) {
 		assert(pi.tools.has(name), `${name} not registered`);
 	}
 });

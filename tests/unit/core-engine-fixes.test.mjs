@@ -84,6 +84,7 @@ describe("card execution without a wall-clock limit", () => {
 		await tick(30);
 		expect(run.signal.aborted).toBe(false);
 		expect(st.snapshot().cards[0].column).toBe("in-progress");
+		expect(st.reconcileDevOpsGoal(run.cardId, run.epoch, "complete", { text: "Verified delayed work" }).ok).toBe(true);
 		resolve({ ok: true, text: "done" });
 		await tick(10);
 		expect(st.snapshot().cards[0].column).toBe("done");

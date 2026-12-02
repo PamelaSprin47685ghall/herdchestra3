@@ -23,7 +23,7 @@ Every subsystem in `herdchestra3` follows the Ticket Station Method:
 ## 2. Herdchestra 3 Core Paradigm
 
 - **Steward = `flatMap: Triage* -> Todo*`**:
-  - Steward (Root) has no local file, shell, or spawn tools. `read`, `edit`, and `write` accept only `kanban://` virtual board documents; peer boards are read-only. User messages arrive directly in Steward's turn (never duplicated into `triage`); Steward dispatches cards directly via `kanban_triage_apply({ emit })` and cancels via `kanban_cancel`. DevOps and QA agents read Kanban documents and request revisions via `kanban_propose`.
+  - Steward (Root) has no local file, shell, or spawn tools. Steward’s `read`, `edit`, and `write` use native file semantics but only accept `kanban://` paths; the root index and peer files are read-only. All roles can read every Kanban document. DevOps can edit repo files and write only its assigned card's `devops/` under `kanban://`; QA may write only its assigned card's `qa/`. Each role delivers `SKILL.md` and optional supporting files there; Steward may write both directories. `kanban://` lists the board, `kanban://K-001` opens its `SKILL.md`, and `kanban://K-001/` opens its directory. Skill YAML `name` and `description` are optional conventions; lifecycle state is independent of file contents. User messages arrive directly in Steward's turn (never duplicated into `triage`); Steward dispatches cards directly via `kanban_triage_apply({ emit })` and cancels via `kanban_cancel`. Agents use `kanban_propose` to bring discoveries or revision requests to Steward.
   - No `join`, no polling, no automatic `done` push. Every finished card communicates back strictly by emitting a `side-triage` (`report` or `blocker`). Steward consumes it with `emit: []` to acknowledge/dismiss, or emits `1..N` new `todo` cards.
   - No static DAG edges (`after`/`$ref`). Fan-in happens naturally when Steward sees the arriving `side-triage` reports and manually emits the next card.
 - **Guarded Commands & AI Manual Checks**:
@@ -31,7 +31,7 @@ Every subsystem in `herdchestra3` follows the Ticket Station Method:
 - **CSP Deadlock & Livelock Freedom**:
   - Task dependency graph is empty by construction (zero cycles, zero dangling dependencies).
   - `WriteLock` serializes writes per canonical path for `edit`, `write`, `ast_edit`, `apply_patch`, and `manage_skill`. Disjoint writes can run concurrently; `bash` and `eval` are not locked.
-  - Slot pool: terminal tools (`kanban_finish`, `kanban_verdict`) stop the subagent loop cleanly; `QA (2) > DEVOPS (1)` drains `in-review` first.
+  - Slot pool: DevOps departs via `goal` (`complete` → review or done, `pause` → yielded, `drop` → blocked); QA departs via enum-only `kanban_verdict` (`APPROVE`, `REVISE`, `BLOCK`). Completion and verdict require a non-empty role `SKILL.md`. The departure snapshots supply QA and Steward with the report and links to supporting files; `QA (2) > DEVOPS (1)` drains `in-review` first.
   - Well-founded variant $\mu = (\text{maxCards} - N, \text{maxGen} - g, \text{maxRevisions} - r, \text{maxNudges} - k) \in \mathbb{N}^4$ strictly decreases on internal transitions → guaranteed convergence.
   - 3-state Steward wake machine (`IDLE` / `WAKING` / `ACTIVE`) + `presented` flag + atomic `onStewardEnd` check → zero lost wakeups, zero idle spin.
   - Per-card monotonic `epoch` fence rejects all stale late calls after cancel/pause/timeout.

@@ -83,6 +83,17 @@ function findCardIndex(cards, cardId) {
 	return cards.findIndex((card) => card.id === cardId);
 }
 
+export function withQaCheckpoint(card, manifest, cursor, ref) {
+	const next = { ...card };
+	if (manifest) next.qaContextManifest = { ...manifest };
+	else delete next.qaContextManifest;
+	if (cursor) next.qaChronicleCursor = { ...cursor };
+	else delete next.qaChronicleCursor;
+	if (ref) next.qaSessionRef = { ...ref };
+	else if (ref === null) delete next.qaSessionRef;
+	return next;
+}
+
 function replaceCardAt(cards, index, nextCard) {
 	const copy = cards.slice();
 	copy[index] = nextCard;
@@ -320,20 +331,14 @@ export function applyTriageFlatMap(state, { consume = [], emit = [], note = null
 }
 
 /**
- * DevOps terminal transition (`kanban_finish`).
- *
- * - status="done" & review=true  -> in-review (emits 0 triage)
- * - status="done" & review=false -> done (emits 1 report triage)
- * - status="yield"               -> yielded (emits 1 blocker triage)
+ * DevOps native goal departure, fenced to the running epoch.
  */
-export function finishDevOps(state, { cardId, epoch, status, report, now }) {
-	if (status !== "done" && status !== "yield") {
-		return failure("INVALID_STATUS", `kanban_finish status must be "done" or "yield", got "${status}".`);
-	}
-	const cleanReport = trimOrNull(report);
-	if (!cleanReport) {
-		return failure("INVALID_REPORT", "kanban_finish requires a non-empty report.");
-	}
+export function applyGoalOutcome(state, { cardId, epoch, outcome, deliverable, now }) {
+	if (!["complete", "pause", "drop"].includes(outcome)) return failure("INVALID_OUTCOME", "Expected a terminal goal operation.");
+	const complete = outcome === "complete";
+	const hasReport = Boolean(trimOrNull(deliverable?.text));
+	if (complete && !hasReport) return failure("INVALID_REPORT", `Write a non-empty kanban://${cardId}/devops/SKILL.md first.`);
+	const report = hasReport ? deliverable.text : outcome === "pause" ? "DevOps paused its goal." : "DevOps dropped its goal.";
 	const idx = findCardIndex(state.cards, cardId);
 	if (idx === -1) return failure("CARD_NOT_FOUND", `Card "${cardId}" does not exist.`);
 	const card = state.cards[idx];
@@ -344,11 +349,12 @@ export function finishDevOps(state, { cardId, epoch, status, report, now }) {
 		return failure("INVALID_STATE", `Card "${cardId}" is in "${card.column}", expected "in-progress".`);
 	}
 
-	if (status === "done" && card.review) {
+	if (complete && card.review) {
 		const nextCard = {
 			...card,
 			column: "in-review",
-			devopsReport: [cleanReport, timeAppraisal(card, now)].filter(Boolean).join("\n\n"),
+			devopsReport: report,
+			devopsDeliverable: deliverable,
 			epoch: card.epoch + 1,
 			updatedAt: now,
 		};
@@ -365,15 +371,15 @@ export function finishDevOps(state, { cardId, epoch, status, report, now }) {
 		});
 	}
 
-	const isYield = status === "yield";
-	const nextColumn = isYield ? "yielded" : "done";
-	const triageKind = isYield ? "blocker" : "report";
-	const titlePrefix = isYield ? "[Yielded]" : "[Done]";
+	const nextColumn = complete ? "done" : outcome === "pause" ? "yielded" : "blocked";
+	const triageKind = complete ? "report" : "blocker";
+	const titlePrefix = complete ? "[Done]" : outcome === "pause" ? "[Yielded]" : "[Blocked]";
 	const nextCard = {
 		...card,
 		column: nextColumn,
-		devopsReport: isYield ? card.devopsReport : cleanReport,
-		report: cleanReport,
+		devopsReport: report,
+		devopsDeliverable: deliverable,
+		report,
 		epoch: card.epoch + 1,
 		updatedAt: now,
 		finishedAt: now,
@@ -384,7 +390,9 @@ export function finishDevOps(state, { cardId, epoch, status, report, now }) {
 		fromCardId: card.id,
 		gen: card.gen,
 		title: `${titlePrefix} ${card.title}`,
-		body: [cleanReport, timeAppraisal(card, now)].filter(Boolean).join("\n\n"),
+		body: [hasReport ? null : report, timeAppraisal(card, now)].filter(Boolean).join("\n\n") || titlePrefix,
+		devopsDeliverable: nextCard.devopsDeliverable,
+		qaDeliverable: nextCard.qaDeliverable,
 		scope: [...card.scope],
 		presented: false,
 		createdAt: now,
@@ -413,16 +421,12 @@ export function finishDevOps(state, { cardId, epoch, status, report, now }) {
  *
  * - APPROVE  -> done + 1 report triage
  * - REVISE   -> todo (revisions+1, 0 triage) when revisions < maxRevisions; else blocked + 1 blocker triage
- * - ESCALATE -> blocked + 1 blocker triage
+ * - BLOCK    -> blocked + 1 blocker triage
  */
-export function applyVerdict(state, { cardId, epoch, decision, report, now }) {
-	if (decision !== "APPROVE" && decision !== "REVISE" && decision !== "ESCALATE") {
-		return failure("INVALID_DECISION", `kanban_verdict decision must be APPROVE, REVISE, or ESCALATE.`);
-	}
-	const cleanReport = trimOrNull(report);
-	if (!cleanReport) {
-		return failure("INVALID_REPORT", "kanban_verdict requires a non-empty report.");
-	}
+export function applyVerdict(state, { cardId, epoch, decision, deliverable, now }) {
+	if (!["APPROVE", "REVISE", "BLOCK"].includes(decision)) return failure("INVALID_DECISION", "kanban_verdict decision must be APPROVE, REVISE, or BLOCK.");
+	const report = deliverable?.text;
+	if (!trimOrNull(report)) return failure("INVALID_REPORT", `Write a non-empty kanban://${cardId}/qa/SKILL.md first.`);
 	const idx = findCardIndex(state.cards, cardId);
 	if (idx === -1) return failure("CARD_NOT_FOUND", `Card "${cardId}" does not exist.`);
 	const card = state.cards[idx];
@@ -438,8 +442,9 @@ export function applyVerdict(state, { cardId, epoch, decision, report, now }) {
 			...card,
 			column: "todo",
 			revisions: card.revisions + 1,
-			lastFeedback: cleanReport,
-			pendingResume: { kind: "qa-revise", feedback: cleanReport },
+			lastFeedback: report,
+			qaDeliverable: deliverable,
+			pendingResume: { kind: "qa-revise", feedback: report },
 			epoch: card.epoch + 1,
 			updatedAt: now,
 		};
@@ -461,14 +466,15 @@ export function applyVerdict(state, { cardId, epoch, decision, report, now }) {
 	const triageKind = approved ? "report" : "blocker";
 	const titlePrefix = approved
 		? "[Approved]"
-		: decision === "ESCALATE"
-			? "[Escalated]"
+		: decision === "BLOCK"
+			? "[Blocked by QA]"
 			: `[Blocked: ${card.revisions}/${state.limits.maxRevisions} revisions]`;
 	const nextCard = {
 		...card,
 		column: nextColumn,
-		lastFeedback: approved ? card.lastFeedback : cleanReport,
-		report: cleanReport,
+		lastFeedback: approved ? card.lastFeedback : report,
+		qaDeliverable: deliverable,
+		report,
 		epoch: card.epoch + 1,
 		updatedAt: now,
 		finishedAt: now,
@@ -479,7 +485,9 @@ export function applyVerdict(state, { cardId, epoch, decision, report, now }) {
 		fromCardId: card.id,
 		gen: card.gen,
 		title: `${titlePrefix} ${card.title}`,
-		body: [cleanReport, timeAppraisal(card, now)].filter(Boolean).join("\n\n"),
+		body: timeAppraisal(card, now) || titlePrefix,
+		devopsDeliverable: nextCard.devopsDeliverable,
+		qaDeliverable: nextCard.qaDeliverable,
 		scope: [...card.scope],
 		presented: false,
 		createdAt: now,
@@ -521,24 +529,14 @@ export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, no
 
 	const text = trimOrNull(outcome?.text);
 	const errorText = trimOrNull(outcome?.error);
-	const cleanExit = Boolean(outcome?.ok) && !outcome?.aborted && !errorText;
-
-	// DevOps exited normally without calling kanban_finish:
-	// - review:true  -> send to in-review so QA runs manual checks.
-	// - review:false -> done + report triage.
-	if (stage === "devops" && cleanExit) {
-		const report = text ?? "(DevOps exited normally without an explicit kanban_finish report.)";
-		return finishDevOps(state, { cardId, epoch, status: "done", report, now });
-	}
-
-	// Execution failed, unexpectedly aborted, or QA exited without verdict -> blocked + blocker triage.
+	// No normal task return substitutes for a terminal goal operation or verdict.
 	const reason =
 		errorText ??
 		(outcome?.aborted
 			? `Stage "${stage}" was aborted unexpectedly.`
 			: stage === "qa"
 				? `QA exited without calling kanban_verdict.${text ? `\n\nLast output:\n${text}` : ""}`
-				: `DevOps failed without calling kanban_finish.${text ? `\n\nLast output:\n${text}` : ""}`);
+				: `DevOps exited without a terminal goal operation.${text ? `\n\nLast output:\n${text}` : ""}`);
 	const terminalReport = [reason, timeAppraisal(card, now)].filter(Boolean).join("\n\n");
 
 	const nextCard = {
@@ -556,6 +554,8 @@ export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, no
 		gen: card.gen,
 		title: `[Blocked: ${stage} exit] ${card.title}`,
 		body: terminalReport,
+		devopsDeliverable: stage === "devops" ? outcome?.deliverable : card.devopsDeliverable,
+		qaDeliverable: stage === "qa" ? outcome?.deliverable : card.qaDeliverable,
 		scope: [...card.scope],
 		presented: false,
 		createdAt: now,

@@ -2,13 +2,7 @@
 
 import { emittedDetails, formatResult, requireRole, resolveIdentity, terminalDetails, toolText } from "../station/domain/tool-policy.mjs";
 
-const baseRevision = {
-	type: "integer",
-	minimum: 0,
-	description: "After a live contract edit, supply the @board number from reading your card and reassessing its instructions.",
-};
-
-export function createToolCatalog({ station, host }) {
+export function createToolCatalog({ station, host, submitVerdict }) {
 	const triageApply = {
 		name: "kanban_triage_apply",
 		label: "Kanban Triage Apply",
@@ -167,39 +161,7 @@ export function createToolCatalog({ station, host }) {
 			const denied = requireRole(identity, ["devops", "qa"], "kanban_propose");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executePropose(identity.cardId, identity.epoch, params);
-			return formatResult(res, toolText.propose);
-		},
-	};
-
-	const finish = {
-		name: "kanban_finish",
-		label: "Kanban Finish",
-		loadMode: "essential",
-		description:
-			"DevOps terminal tool: finish your card (`done` -> in-review or done; `yield` -> blocked on Steward) and stop this task.",
-		parameters: {
-			type: "object",
-			additionalProperties: false,
-			required: ["status", "report"],
-			properties: {
-				baseRevision,
-				status: {
-					type: "string",
-					enum: ["done", "yield"],
-					description: "'done' when mission + manual checks are complete; 'yield' when blocked by a prerequisite or contradiction.",
-				},
-				report: {
-					type: "string",
-					description: "Summary of changes and manual-check evidence (for done) or blocker findings (for yield).",
-				},
-			},
-		},
-		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const identity = resolveIdentity(host.session.roleOf(ctx));
-			const denied = requireRole(identity, ["devops"], "kanban_finish");
-			if (denied) return formatResult(denied, () => "");
-			const res = station.executeFinish(identity.cardId, identity.epoch, params);
-			return formatResult(res, toolText.finish, terminalDetails);
+			return formatResult(res, toolText.propose, ({ triageIds }) => ({ triageIds }));
 		},
 	};
 
@@ -208,21 +170,16 @@ export function createToolCatalog({ station, host }) {
 		label: "Kanban Verdict",
 		loadMode: "essential",
 		description:
-			"QA terminal tool: conclude independent review with APPROVE, REVISE (with exact repro), or ESCALATE, and stop this task.",
+			"QA departure: write qa/SKILL.md with evidence first, then choose APPROVE, REVISE, or BLOCK.",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
-			required: ["decision", "report"],
+			required: ["decision"],
 			properties: {
-				baseRevision,
 				decision: {
 					type: "string",
-					enum: ["APPROVE", "REVISE", "ESCALATE"],
+					enum: ["APPROVE", "REVISE", "BLOCK"],
 					description: "Verification decision after exercising AI manual checks.",
-				},
-				report: {
-					type: "string",
-					description: "Observed verification evidence, or exact failing repro commands and expected vs actual output.",
 				},
 			},
 		},
@@ -230,10 +187,10 @@ export function createToolCatalog({ station, host }) {
 			const identity = resolveIdentity(host.session.roleOf(ctx));
 			const denied = requireRole(identity, ["qa"], "kanban_verdict");
 			if (denied) return formatResult(denied, () => "");
-			const res = station.executeVerdict(identity.cardId, identity.epoch, params);
-			return formatResult(res, toolText.verdict, terminalDetails);
+			return submitVerdict(identity.cardId, identity.epoch, params?.decision)
+				.then((res) => formatResult(res, toolText.verdict, terminalDetails));
 		},
 	};
 
-	return Object.freeze([triageApply, cancel, resurrect, propose, finish, verdict]);
+	return Object.freeze([triageApply, cancel, resurrect, propose, verdict]);
 }

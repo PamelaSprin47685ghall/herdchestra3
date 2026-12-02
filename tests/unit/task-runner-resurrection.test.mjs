@@ -52,7 +52,7 @@ test("persists child transcripts inside parent session tree for Agent Hub visibi
 	// QA also places its transcript in the parent session tree with a safe agent id and detached/keepAlive flags.
 	const qaResult = await runner.run({ id: "K-004:qa#2", cardId: "K-004", role: "qa", stage: "qa", epoch: 2, label: "[K-004] QA: verify", prompt: "verify checks", model: "p/m:low" });
 	expect(qaResult.ok).toBe(true);
-	expect(calls.at(-1)).toMatchObject({ id: "K-004-qa-2", file: join(cwd, "parent", "K-004-qa-2.jsonl"), keepAlive: true, detached: true });
+	expect(calls.at(-1)).toMatchObject({ id: "K-004-qa", file: join(cwd, "parent", "K-004-qa.jsonl"), keepAlive: true, detached: true });
 });
 
 test("live idle DevOps session validates contract directly on follow-up and releases on drift", async () => {
@@ -92,12 +92,8 @@ test("live idle DevOps session validates contract directly on follow-up and rele
 			}),
 		},
 		async runSubagentFollowUpTurn(input) {
-			expect(liveSession.goalRuntime.objective).toBe("full\n\nfollow up");
-			const binding = bindings.get(input.id);
-			expect(await binding.beforeFinish()).toContain("goal has not ended");
+			expect(liveSession.goalRuntime.objective).toBe("follow up");
 			expect(input.signal.aborted).toBe(false);
-			liveSession.goalRuntime.complete();
-			expect(await binding.beforeFinish()).toBeUndefined();
 			calls.push({ resume: input.message, id: input.id });
 			bindings.get(input.id).onTerminal();
 			return { exitCode: 0, output: "continued" };

@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { BanIcon, CheckCircle2Icon, RefreshCwIcon, ShieldAlertIcon, TerminalIcon } from "lucide-react";
+import { BanIcon, RefreshCwIcon, ShieldAlertIcon, TerminalIcon } from "lucide-react";
 import { Badge } from "@herd/deer-flow-ui/ui/badge";
 import { Button } from "@herd/deer-flow-ui/ui/button";
 import { ScrollArea } from "@herd/deer-flow-ui/ui/scroll-area";
@@ -73,10 +73,10 @@ export function KanbanCardDrawer({
               <div className="space-y-4 text-sm">
                 <section>
                   <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">
-                    Proposal Body
+                    SKILL.md
                   </h3>
                   <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">
-                    {selected.triage.body || "(empty)"}
+                    {selected.triage.content || "(empty)"}
                   </pre>
                 </section>
                 {selected.triage.scope.length > 0 && (
@@ -137,41 +137,13 @@ export function KanbanCardDrawer({
             <ScrollArea className="min-h-0 flex-1 px-5 py-4">
               <div className="space-y-4 text-sm">
                 <section>
-                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">
-                    Mission
-                  </h3>
-                  <p className="bg-muted/35 whitespace-pre-wrap rounded-lg border p-3 text-xs leading-relaxed">
-                    {selected.card.mission}
-                  </p>
+                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">SKILL.md</h3>
+                  <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">{selected.card.content || "(empty)"}</pre>
                 </section>
-
-                <section>
-                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">
-                    Guarded Commands ({selected.card.guards.length})
-                  </h3>
-                  <ol className="space-y-1.5">
-                    {selected.card.guards.map((guard, idx) => (
-                      <li key={idx} className="bg-card rounded-md border px-3 py-2 text-xs leading-relaxed">
-                        <span className="text-muted-foreground mr-2 font-mono">{idx + 1}.</span>
-                        {guard}
-                      </li>
-                    ))}
-                  </ol>
-                </section>
-
-                <section>
-                  <h3 className="text-muted-foreground mb-1.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide">
-                    <CheckCircle2Icon className="size-3.5 text-emerald-500" />
-                    AI Manual Checks ({selected.card.checks.length})
-                  </h3>
-                  <ol className="space-y-1.5">
-                    {selected.card.checks.map((check, idx) => (
-                      <li key={idx} className="bg-card rounded-md border px-3 py-2 text-xs leading-relaxed">
-                        <span className="text-muted-foreground mr-2 font-mono">{idx + 1}.</span>
-                        {check}
-                      </li>
-                    ))}
-                  </ol>
+                <section className="text-muted-foreground text-xs">
+                  {selected.card.estimatedMinutes !== null && <p>Estimate: {selected.card.estimatedMinutes} minutes</p>}
+                  {selected.card.appraisal != null && <p>Appraisal: {typeof selected.card.appraisal === "string" ? selected.card.appraisal : JSON.stringify(selected.card.appraisal)}</p>}
+                  {selected.card.contextUsage != null && <p>Context usage: {JSON.stringify(selected.card.contextUsage)}</p>}
                 </section>
 
                 {selected.card.scope.length > 0 && (
@@ -187,7 +159,16 @@ export function KanbanCardDrawer({
                   </section>
                 )}
 
-                {selected.card.lastFeedback && (
+                {([ ["DevOps", selected.card.devopsDeliverable], ["QA", selected.card.qaDeliverable] ] as const).map(([role, deliverable]) => deliverable && (
+                  <section key={role}>
+                    <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">{role}/SKILL.md</h3>
+                    {deliverable.summary && <p className="mb-1.5 text-xs">{deliverable.summary}</p>}
+                    <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">{deliverable.content || "(empty)"}</pre>
+                    {deliverable.files.length > 0 && <ul className="mt-1.5 list-inside list-disc font-mono text-xs">{deliverable.files.map((file) => <li key={file}>{file}</li>)}</ul>}
+                  </section>
+                ))}
+
+                {!selected.card.qaDeliverable && selected.card.lastFeedback && (
                   <section>
                     <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-amber-500">
                       <ShieldAlertIcon className="size-3.5" />
@@ -199,16 +180,16 @@ export function KanbanCardDrawer({
                   </section>
                 )}
 
-                {(selected.card.report || selected.card.devopsReport) && (
-                  <section>
+                {[selected.card.devopsDeliverable ? null : selected.card.devopsReport, selected.card.report].map((report, index) => report && (
+                  <section key={index}>
                     <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">
-                      {selected.card.report ? "Final Report" : "DevOps Delivery Note"}
+                      {index === 0 ? "DevOps Delivery Note" : "Final Report"}
                     </h3>
                     <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">
-                      {selected.card.report ?? selected.card.devopsReport}
+                      {report}
                     </pre>
                   </section>
-                )}
+                ))}
 
                 <section>
                   <div className="mb-1.5 flex items-center justify-between">

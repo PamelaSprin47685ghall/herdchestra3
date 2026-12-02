@@ -18,7 +18,6 @@ export const toolText = Object.freeze({
 	cancel: (out) => `${out.card.id}→cancelled`,
 	resurrect: (out) => `${out.card.id}→todo${out.unchanged ? "" : `(resurrect#${out.card.resurrectCount})`}${out.dispatched.length ? `; run:${out.dispatched.join(",")}` : ""}`,
 	propose: (out) => `side:${out.triageIds.join(",")}`,
-	finish: (out) => `${out.card.id}→${out.card.column}${out.triageItem ? `; side:${out.triageItem.id}` : ""}`,
 	verdict: (out) => `${out.card.id}→${out.card.column}(r${out.card.revisions})${out.triageItem ? `; side:${out.triageItem.id}` : ""}`,
 });
 export const emittedDetails = (out) => ({ emitted: out.emitted.map(({ id }) => ({ id })) });

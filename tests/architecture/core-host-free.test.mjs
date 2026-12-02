@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 
-import { HOST_CONTRACT, TICKET_CONTRACT, shapeHost } from "../../src/engine.mjs";
+import { HOST_CONTRACT, TICKET_CONTRACT, createEngine, shapeHost } from "../../src/engine.mjs";
 
 const ROOT = join(import.meta.dir, "..", "..");
 const CORE = join(ROOT, "src");
@@ -99,6 +99,14 @@ test("HOST_CONTRACT and shapeHost keys match exactly and every key is used", () 
 	for (const verb of TICKET_CONTRACT) {
 		expect({ verb, used: new RegExp(`\\b${verb}\\b`).test(allCode) }).toEqual({ verb, used: true });
 	}
+});
+
+test("the public terminal tool contract exposes only the independent QA verdict", () => {
+	const { tools } = createEngine();
+	const verdict = tools.find(({ name }) => name === "kanban_verdict");
+	expect(verdict.parameters).toMatchObject({ additionalProperties: false, required: ["decision"], properties: { decision: { enum: ["APPROVE", "REVISE", "BLOCK"] } } });
+	expect(Object.keys(verdict.parameters.properties)).toEqual(["decision"]);
+	expect(tools.map(({ name }) => name).sort()).toEqual(["kanban_cancel", "kanban_propose", "kanban_resurrect", "kanban_triage_apply", "kanban_verdict"]);
 });
 
 test("host-omp depends on herdchestra3 via link:.. symlink", () => {

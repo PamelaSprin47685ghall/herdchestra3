@@ -41,6 +41,35 @@ test("large rewrites are deterministic and bounded", () => {
 	expect(result).toContain("patch truncated");
 });
 
+test("native delta steering never queues on an idle, stale, or unbound worker", () => {
+	resetProcessRegistry();
+	try {
+		const registry = getProcessRegistry();
+		const engine = createEngine();
+		let active = true;
+		const binding = { isActive: () => active };
+		const messages = [];
+		const nativeAgent = { state: { isStreaming: false }, steer: (msg) => messages.push(msg.content) };
+		const session = { engine, subscriberId: "sub", agentId: "agent", cardId: "K-001", role: "qa", binding, nativeAgent, pending: [],
+			pi: { sendUserMessage() { throw new Error("must not wake an idle native agent"); } } };
+		const delivery = [{ subscriberId: "sub", deltas: [{ entity: "K-001", op: "updated", boardRevision: 20, changes: { column: "done" } }] }];
+		expect(registry.registerSession(engine, session)).toBe(false);
+		registry.bindAgent("agent", binding);
+		expect(registry.registerSession(engine, session)).toBe(true);
+		expect(registry.canSteer(engine, "sub")).toBe(false);
+		registry.broadcastDeltas(engine, delivery);
+		expect(messages).toEqual([]);
+		nativeAgent.state.isStreaming = true;
+		registry.broadcastDeltas(engine, delivery);
+		expect(messages).toEqual([expect.stringContaining("column: done")]);
+		active = false;
+		registry.broadcastDeltas(engine, delivery);
+		registry.unbindAgent("agent", binding);
+		registry.broadcastDeltas(engine, delivery);
+		expect(messages).toHaveLength(1);
+	} finally { resetProcessRegistry(); }
+});
+
 test("card edit reaches subscribed host notification and resurrection resume", () => {
 	resetProcessRegistry();
 	const launches = [], delivered = [];
@@ -50,9 +79,11 @@ test("card edit reaches subscribed host notification and resurrection resume", (
 	station.onPauseToggle("soft"); station.onUserPrompt();
 	const original = Array.from({ length: 55 }, (_, i) => `mission line ${i}`).join("\n");
 	const id = station.executeTriageApply({ emit: [{ title: "Test", mission: original, guards: ["guard"], checks: ["check"] }] }).emitted[0].id;
-	registry.registerSession(engine, { subscriberId: "reader", role: "devops", cardId: id, pending: [], pi: { sendUserMessage: (text) => delivered.push(text) } });
+	const binding = { role: "devops", cardId: id };
+	registry.bindAgent("reader", binding);
+	registry.registerSession(engine, { subscriberId: "reader", agentId: "reader", binding, engine, role: "devops", cardId: id, pending: [], pi: { sendUserMessage: (text) => delivered.push(text) } });
 	const updated = original.replace("mission line 10", "changed line 10").replace("mission line 45", "changed line 45");
-	expect(engine.editKanban(`kanban://${id}#mission`, { role: "steward", oldText: original, newText: updated }).ok).toBe(true);
+	engine.recordKanbanFileChange({ entity: id, file: `kanban://${id}/SKILL.md`, before: original, after: updated });
 	expect(delivered.join("\n")).toContain("@@ -");
 	expect(delivered.join("\n")).toContain("-mission line 10");
 	registry.unregisterSession(engine, "reader"); resetProcessRegistry();
@@ -60,9 +91,11 @@ test("card edit reaches subscribed host notification and resurrection resume", (
 	const board = new BoardStation({ tickets });
 	board.onUserPrompt();
 	const card = board.executeTriageApply({ emit: [{ title: "Test", mission: original, guards: ["guard"], checks: ["check"], review: false }] }).emitted[0].id;
-	board.editKanban(`kanban://${card}#mission`, { role: "steward", oldText: original, newText: updated });
+	board.recordKanbanFileChange({ entity: card, file: `kanban://${card}/SKILL.md`, before: original, after: updated });
 	board.executeResurrect({ id: card, reason: "continue" });
 	board.reconcileStage(card, launches[0].epoch, "devops", { aborted: true });
-	expect(launches[1].resumePrompt).toContain("@@ -");
-	expect(launches[1].resumePrompt).toContain("-mission line 45");
+	const spec = launches[1];
+	const { resumePrompt } = spec.buildPrompt(undefined, updated, board.captureStageFileChanges(card, spec.epoch));
+	expect(resumePrompt).toContain("@@ -");
+	expect(resumePrompt).toContain("-mission line 45");
 });

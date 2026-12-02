@@ -3,8 +3,8 @@
 // Executes each Kanban DevOps or QA stage through OMP's native
 // `runSubprocess` primitive, binding `agentId -> { role, cardId, epoch, onTerminal }`
 // in ProcessRegistry so the child's loaded extension shares the live BoardStation
-// and WriteLock. Calling `kanban_finish` or `kanban_verdict` triggers
-// `onTerminal()`, aborting the child's per-run AbortController cleanly to free
+// and WriteLock. A terminal goal operation or QA verdict commits the board, then
+// delivery of that tool result aborts the child's per-run controller to free
 // concurrency slots immediately (CSP D2).
 
 import { randomUUID } from "node:crypto";
@@ -28,7 +28,7 @@ async function resolveRunSubprocess(pi) {
 }
 
 async function fileExists(file) {
-	try { return (await stat(file)).isFile(); }
+	try { const info = await stat(file); return info.isFile() && info.size > 0; }
 	catch (error) { if (error.code === "ENOENT") return false; throw error; }
 }
 
@@ -95,12 +95,36 @@ export function createTaskRunner({
 		const rootSessionId = rootCtx?.sessionManager?.getSessionId?.();
 		let sessionResumed = false;
 		const runController = new AbortController();
+		let terminalTool;
 		let terminalCommitted = false;
+		const ompRegistry = runtime?.AgentRegistry?.global();
+		const lifecycle = runtime?.AgentLifecycleManager?.global();
+		let nativeStarted = false;
+		let liveSession;
+		let liveAgent;
+		let abortPromise;
+		let nativeRefAtAbort;
+		let stopped = false;
 
+		const abortLive = () => {
+			nativeRefAtAbort ??= nativeStarted ? ompRegistry?.get(agentId) : undefined;
+			const session = nativeRefAtAbort?.session ?? liveSession;
+			const agent = session?.agent ?? liveAgent;
+			clearSessionQueues(session, agent);
+			if (abortPromise || (!session?.abort && !agent?.abort)) return;
+			try {
+				abortPromise = Promise.resolve(session?.abort ? session.abort() : agent.abort()).catch(reportAbort);
+			} catch (error) { reportAbort(error); }
+		};
+		const reportAbort = (error) => record("task-runner", error, { cardId: spec.cardId, phase: "abort" });
+		const abortRun = (reason) => {
+			stopped = true;
+			abortLive();
+			runController.abort(reason);
+		};
 		const onExternalAbort = () => {
-			if (!runController.signal.aborted) {
-				runController.abort(spec.signal?.reason ?? "KANBAN_ABORT");
-			}
+			registry.unbindAgent(agentId, binding);
+			abortRun(spec.signal.reason ?? "KANBAN_ABORT");
 		};
 		if (spec.signal) {
 			if (spec.signal.aborted) {
@@ -115,51 +139,68 @@ export function createTaskRunner({
 			spec.signal.addEventListener("abort", onExternalAbort, { once: true });
 		}
 
-		const onTerminal = () => {
+		const onTerminal = (name) => {
+			terminalTool = name;
 			terminalCommitted = true;
-			// Allow the tool result to return to the agent loop, then stop cleanly.
-			queueMicrotask(() => {
-				if (!runController.signal.aborted) {
-					runController.abort("KANBAN_TERMINAL");
-				}
-			});
+			registry.detachAgentSession?.(binding);
+			clearSessionQueues(liveSession, liveAgent);
+		};
+		const onToolDelivered = (name, isError) => {
+			if (terminalTool && name === terminalTool && !isError) {
+				terminalTool = undefined;
+				// OMP emits tool_execution_end before appending the result message.
+				setImmediate(() => runController.abort("KANBAN_TERMINAL"));
+			}
 		};
 
 		let resuming = false;
 		let observedContract;
 		let lastUsage;
 		let checkpointRef;
+		let admitted = false;
+		let followUpReady = false;
 		let contractVerified = false;
 		let goal;
-		let goalSession;
 		let goalError;
 		let key;
 		let resumeController;
 		const ref = spec.sessionRef;
-		registry.bindAgent(agentId, {
+		const binding = {
 			role: spec.role,
 			cardId: spec.cardId,
 			epoch: spec.epoch,
 			subscriberId: spec.id,
-			onTerminal,
-			async beforeFinish() {
-				if (!goalSession || typeof goalSession.getGoalModeState !== "function") return "The DevOps goal is not available yet; continue working and retry when goal mode is ready.";
-				const state = goalSession.getGoalModeState();
-				const status = state?.goal?.status;
-				if (!status || status === "complete" || status === "dropped") return undefined;
-				if (status === "paused") { await goal.resumeGoal(); await enableGoalTool(goalSession); }
-				return "The DevOps goal has not ended. Finish and verify the work, then call goal({ op: \"complete\" }) before kanban_finish. If genuinely blocked, call goal({ op: \"drop\" }) before kanban_finish({ status: \"yield\", report }). A paused goal is resumed so its goal tool remains available.";
+			onSuperseded: () => abortRun("KANBAN_SUPERSEDED"),
+			isActive: () => !runController.signal.aborted && !terminalCommitted && (spec.isActive?.() ?? true),
+			accepts(ctx) {
+				const session = nativeStarted ? ompRegistry?.get(agentId)?.session : null;
+				return !session?.sessionManager || !ctx?.sessionManager || session.sessionManager === ctx.sessionManager;
 			},
-			get preserveTools() { return spec.role === "devops" && Boolean(runtime?.AgentRegistry); },
+			resumes(key) { return resuming && ompRegistry?.get(agentId)?.session?.sessionManager === key; },
+			onAgent(agent, session) {
+				liveAgent = agent;
+				liveSession = session;
+				if (stopped) abortLive();
+			},
+			onTerminal,
+			onToolDelivered,
+			preserveTools: Boolean(runtime?.AgentRegistry),
 			get resuming() { return resuming; },
+			onAdmission() {
+				if (!binding.isActive() || admitted || (resuming && (!followUpReady || resumeController.signal.aborted))) return;
+				admitted = true;
+				if (devops) spec.onContextManifest?.(spec.contextManifest);
+				else spec.onContextManifest?.(spec.contextManifest, spec.chronicleCursor, resuming ? ref : checkpointRef ?? null);
+			},
 			async onContract(tools, session) {
+				if (!binding.isActive()) return;
 				if (devops && !goal && !goalError) {
 					try {
-						goal = await armGoal(session, resuming ? `${spec.prompt}\n\n${spec.resumePrompt}` : spec.prompt);
-						goalSession = session;
+						goal = await armGoal(session, resuming ? spec.resumePrompt : spec.prompt);
 					}
 					catch (error) { goalError = error; runController.abort("KANBAN_GOAL_UNAVAILABLE"); }
 				}
+				if (!binding.isActive()) return;
 				const enabled = session?.getEnabledToolNames?.();
 				const inventory = enabled && session?.getAllToolInfos?.();
 				observedContract = toolFingerprint(inventory ? inventory.filter(({ name }) => enabled.includes(name)) : tools);
@@ -172,11 +213,12 @@ export function createTaskRunner({
 					if (!contractVerified) resumeController.abort("KANBAN_INCOMPATIBLE_CONTRACT");
 				} else if (key && identity && !checkpointRef) {
 					checkpointRef = sessionCheckpoint({ agentId, sessionFile, compatibilityKey: key, model: identity, effort, toolFingerprint: observedContract });
-					spec.onSessionRef?.(checkpointRef);
+					if (devops) spec.onSessionRef?.(checkpointRef);
 				}
 			},
 			onUsage(usage) { lastUsage = usage; },
-		});
+		};
+		registry.bindAgent(agentId, binding);
 
 		spec.onLog?.({
 			type: "stage_start",
@@ -193,11 +235,9 @@ export function createTaskRunner({
 			const parentModel = rootCtx?.model ? modelIdentity(rootCtx.model) : undefined;
 			const agent = agentDefinition(spec);
 			const selector = spec.model ?? parentModel;
-			const inventory = devops && pi?.getAllTools?.();
+			const inventory = pi?.getAllTools?.();
 			const extensions = extensionPath ? [extensionPath] : undefined;
 			key = compatibilityKey({ runtime, agent, inventory, extensions, selector, effort: spec.effort });
-			const ompRegistry = runtime?.AgentRegistry?.global();
-			const nativeRegistry = devops ? ompRegistry : null;
 			const rootSession = parentAgentId ? ompRegistry?.get(parentAgentId)?.session : null;
 			const subagentEventBus = rootSession?.subagentEventBus ?? pi?.events;
 			const shared = {
@@ -225,9 +265,11 @@ export function createTaskRunner({
 					}
 				},
 				onToolResult(toolResult) {
+					const name = toolResult?.tool ?? toolResult?.toolName;
+					onToolDelivered(name, toolResult?.isError);
 					spec.onLog?.({
 						type: "tool",
-						toolName: toolResult?.toolName ?? "unknown",
+						toolName: name ?? "unknown",
 						isError: Boolean(toolResult?.isError),
 						text: typeof toolResult?.text === "string" ? toolResult.text.slice(0, 1200) : "",
 					});
@@ -235,18 +277,16 @@ export function createTaskRunner({
 			};
 			const releasePriorAgent = async (prior) => {
 				if (!prior || !ompRegistry) return;
-				if (prior.session) {
-					if (typeof runtime?.AgentLifecycleManager?.global === "function") {
-						await runtime.AgentLifecycleManager.global().release(agentId, prior);
-					} else if (typeof runtime?.finalizeSubagentLifecycle === "function") {
-						await runtime.finalizeSubagentLifecycle({ id: agentId, session: prior.session, aborted: false, keepAlive: false, isolated: false, agentIdleTtlMs: 0, reviveSession: null });
-					}
+				if (lifecycle) {
+					await lifecycle.release(agentId, prior);
+				} else if (prior.session) {
+					await prior.session.dispose();
+					ompRegistry.unregister(agentId, prior);
 				}
 				const current = ompRegistry.get(agentId);
 				if (current === prior && !current.session) ompRegistry.unregister(agentId, current);
 			};
 			const resumeCandidate = canResumeSession({
-				devops,
 				allowResume: spec.allowResume,
 				resumePrompt: spec.resumePrompt,
 				sessionRef: ref,
@@ -254,7 +294,7 @@ export function createTaskRunner({
 				sessionFile,
 				compatibilityKey: key,
 				hasSessionFile: true,
-				nativeRegistry,
+				nativeRegistry: ompRegistry,
 				runFollowUp: runtime?.runSubagentFollowUpTurn,
 			});
 			const canResume = resumeCandidate && await fileExists(sessionFile);
@@ -264,63 +304,69 @@ export function createTaskRunner({
 				resumeController = new AbortController();
 				let registered;
 				try {
-					registered = nativeRegistry?.get(agentId);
-					// A kept-alive DevOps worker stays `idle` or `parked` in AgentRegistry
+					nativeStarted = true;
+					registered = ompRegistry?.get(agentId);
+					// A kept-alive task agent stays `idle` or `parked` in AgentRegistry
 					// so it remains visible in Agent Hub. Re-register only after a cold restart.
-					if (!registered && nativeRegistry) {
-						registered = nativeRegistry.register({ id: agentId, displayName: agent.name, kind: "sub", parentId: parentAgentId, sessionFile, session: null, status: "parked", history: { rootSessionId } });
+					if (!registered && ompRegistry) {
+						registered = ompRegistry.register({ id: agentId, displayName: agent.name, kind: "sub", parentId: parentAgentId, sessionFile, session: null, status: "parked", history: { rootSessionId } });
 					}
-					if (registered && registered.sessionFile !== sessionFile) throw new Error("DevOps agent ID is owned by a different session.");
+					if (registered && registered.sessionFile !== sessionFile) throw new Error("Task agent ID is owned by a different session.");
 					if (registered?.session) {
 						// Live `idle` sessions skip cold revival (`replayRevivedAgentStart`), so validate the contract up front.
 						contractVerified = liveContractMatches(ref, registered.session);
-						if (!contractVerified) throw new Error("DevOps live session contract drifted.");
-						goal = await armGoal(registered.session, `${spec.prompt}\n\n${spec.resumePrompt}`);
-						goalSession = registered.session;
+						if (!contractVerified) throw new Error("Live task session contract drifted.");
+						if (devops) goal = await armGoal(registered.session, spec.resumePrompt);
 					}
+					runController.signal.throwIfAborted();
 					singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, signal: AbortSignal.any([runController.signal, resumeController.signal]), get message() {
 						// OMP reads the message after reviving the session and replaying its start hooks.
 						runController.signal.throwIfAborted();
-						if (nativeRegistry && !contractVerified) throw new Error("DevOps revival did not validate the saved contract.");
+						if (ompRegistry && !contractVerified) throw new Error("Task revival did not validate the saved contract.");
 						resumeController.signal.throwIfAborted();
+						followUpReady = true;
 						return spec.resumePrompt;
 					} });
 					sessionResumed = !resumeController.signal.aborted && (terminalCommitted || (singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted));
 				} catch (error) {
 					record("task-runner", error, { cardId: spec.cardId, phase: "revive" });
-					if (registered?.status === "parked" && !registered.session) nativeRegistry?.unregister(agentId, registered);
+					if (!runController.signal.aborted && registered?.status === "parked" && !registered.session) ompRegistry?.unregister(agentId, registered);
 				}
 				resuming = false;
 			}
 			if (!sessionResumed && !terminalCommitted && !runController.signal.aborted) {
-				if (goal) { await goal.dropGoal(); goal = undefined; goalSession = undefined; }
+				admitted = false;
+				spec.onContextManifest?.(null, null, null);
+				if (goal) { await goal.dropGoal(); goal = undefined; }
 				observedContract = undefined;
 				lastUsage = undefined;
-				if (artifactsDir) {
-					if (devops) spec.onSessionRef?.(null);
-					await mkdir(artifactsDir, { recursive: true });
-					const old = ompRegistry?.get(agentId);
-					if (old && old.sessionFile === sessionFile) await releasePriorAgent(old);
-					// runSubprocess opens an existing file in place, which isn't a fresh session.
-					await archiveSession(sessionFile);
-				}
-				singleResult = await runner(subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId, sessionFile, devops }));
+				if (devops) spec.onSessionRef?.(null);
+				await mkdir(artifactsDir, { recursive: true });
+				const old = ompRegistry?.get(agentId);
+				if (old && old.sessionFile === sessionFile) await releasePriorAgent(old);
+				nativeStarted = false;
+				liveSession = liveAgent = undefined;
+				runController.signal.throwIfAborted();
+				// runSubprocess opens an existing file in place, which isn't a fresh session.
+				await archiveSession(sessionFile);
+				runController.signal.throwIfAborted();
+				nativeStarted = true;
+				singleResult = await runner(subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId }));
 			}
 
 			if (goalError) throw goalError;
 			if (devops && !goal && !terminalCommitted && !runController.signal.aborted) throw new Error("DevOps task started without an OMP goal runtime");
 			for (let n = 0; devops && goal && n < getMaxGoalNudges() && !terminalCommitted && !runController.signal.aborted && singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted; n++) {
-				const status = goalSession?.getGoalModeState?.()?.goal?.status;
-				if (status === "paused") { await goal.resumeGoal(); await enableGoalTool(goalSession); }
-				const message = status === "complete" || status === "dropped" || !status
-					? "Your goal has ended, but the card is still in progress. Call kanban_finish now with the appropriate status and evidence; if blocked, report the blocker with status yield."
-					: goal.buildContinuationPrompt() ?? "Your goal remains unfinished. Continue the work, or drop the goal if genuinely blocked, before calling kanban_finish.";
+				const message = goal.buildContinuationPrompt() ?? "Continue the assigned card and depart using goal(complete), goal(pause), or goal(drop).";
 				if (typeof runtime?.runSubagentFollowUpTurn !== "function") throw new Error("OMP task goal continuation unavailable");
-				singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, message });
+				singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, get message() {
+					runController.signal.throwIfAborted();
+					return message;
+				} });
 			}
 
 			if (devops && !terminalCommitted && !runController.signal.aborted && singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted) {
-				throw new Error("DevOps stopped without kanban_finish after exhausting goal continuation nudges.");
+				throw new Error("DevOps stopped without a terminal goal operation after exhausting continuation nudges.");
 			}
 
 			const { output: outputText, rawError } = nativeResultDetails(singleResult, terminalCommitted);
@@ -330,7 +376,8 @@ export function createTaskRunner({
 				stage: spec.stage,
 				epoch: spec.epoch,
 				terminalCommitted,
-				exitCode: singleResult?.exitCode ?? (terminalCommitted ? 0 : 1),
+				sessionResumed,
+				exitCode: terminalCommitted ? 0 : singleResult?.exitCode ?? 1,
 				error: terminalCommitted ? null : rawError,
 				text: outputText.slice(0, 2000),
 			});
@@ -351,7 +398,7 @@ export function createTaskRunner({
 			const reportedModel = singleResult?.resolvedModel ?? singleResult?.model;
 			const model = typeof reportedModel === "string" && reportedModel ? reportedModel : undefined;
 			const contextWindow = optionalNumber(singleResult?.contextWindow);
-			const sessionRef = resultSessionRef({
+			const sessionRef = stopped ? null : resultSessionRef({
 				resumed: sessionResumed,
 				ref,
 				key,
@@ -360,7 +407,7 @@ export function createTaskRunner({
 				exitCode: singleResult?.exitCode,
 				rawError,
 				aborted: singleResult?.aborted,
-				hasSessionFile: sessionFile ? await fileExists(sessionFile) : false,
+				hasSessionFile: await fileExists(sessionFile),
 				agentId,
 				sessionFile,
 				reportedModel: model,
@@ -369,15 +416,15 @@ export function createTaskRunner({
 				effort: spec.effort,
 				observedContract,
 			});
-			const outcome = runOutcome({ singleResult, terminalCommitted, signalAborted: spec.signal?.aborted, rawError });
+			const outcome = runOutcome({ singleResult, terminalCommitted, signalAborted: stopped, rawError });
 
 			return {
 				...outcome,
 				text: outputText,
 				error: outcome.error,
-				sessionError: rawError,
+				sessionError: terminalCommitted ? null : rawError,
 				terminalCommitted,
-				...(devops ? { sessionResumed, sessionRef } : {}),
+				sessionResumed, sessionRef,
 				...(preferredUsage(lastUsage, usage) ? { usage: preferredUsage(lastUsage, usage) } : {}),
 				...(model ? { model } : {}),
 				...(contextWindow ? { contextWindow } : {}),
@@ -390,24 +437,38 @@ export function createTaskRunner({
 				stage: spec.stage,
 				epoch: spec.epoch,
 				terminalCommitted,
+				sessionResumed,
 				error: terminalCommitted ? null : message,
 			});
 			return {
 				ok: terminalCommitted,
-				aborted: !terminalCommitted && Boolean(spec.signal?.aborted),
+				aborted: !terminalCommitted && stopped,
 				text: "",
 				error: terminalCommitted ? null : message,
 				sessionError: terminalCommitted ? null : message,
 				terminalCommitted,
-				...(devops ? { sessionResumed } : {}),
+				sessionResumed,
 			};
 		} finally {
+			registry.unbindAgent(agentId, binding);
 			if (goal) {
 				try { await goal.dropGoal(); }
 				catch (error) { record("task-runner", error, { cardId: spec.cardId, phase: "goal-disarm" }); }
 			}
-			registry.unbindAgent(agentId);
-			if (spec.signal && typeof spec.signal.removeEventListener === "function") {
+			if (stopped && nativeStarted) {
+				const prior = nativeRefAtAbort ?? (!registry.bindingOf?.(agentId) ? ompRegistry?.get(agentId) : undefined);
+				await abortPromise;
+				if (prior && prior.sessionFile === sessionFile) {
+					try {
+						if (lifecycle) await lifecycle.release(agentId, prior);
+						else {
+							await prior.session?.dispose?.();
+							ompRegistry.unregister(agentId, prior);
+						}
+					} catch (error) { reportAbort(error); }
+				}
+			}
+			if (spec.signal) {
 				spec.signal.removeEventListener("abort", onExternalAbort);
 			}
 		}

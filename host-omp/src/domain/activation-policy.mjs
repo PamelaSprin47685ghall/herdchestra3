@@ -114,7 +114,7 @@ export function roleOf(ctx, registry) {
 
 /** Session identity key used by activation and registry. */
 export function sessionKey(ctx) {
-	return ctx?.sessionManager ?? ctx?.agent?.id ?? ctx?.agentId;
+	return ctx?.sessionManager ?? ctx?.session ?? ctx?.agent ?? ctx?.agentId;
 }
 
 /** Retry context must belong to a real user prompt, never a revival. */

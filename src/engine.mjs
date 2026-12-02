@@ -2,13 +2,14 @@
 //
 // Pure mechanical wiring: validates/shapes the injected host bag against
 // HOST_CONTRACT, instantiates BoardStation and thin tickets, and exposes
-// native Kanban actions and virtual documents.
+// native Kanban actions and file change notifications.
 
 import { BoardStation } from "./station/board-station.mjs";
 import { buildStewardSystemPrompt } from "./station/domain/prompts.mjs";
 import { createRestoreTicket } from "./tickets/restore-ticket.mjs";
 import { createHostEffects } from "./tickets/host-effects.mjs";
 import { renderYamlView } from "./station/domain/yaml-view.mjs";
+import { createSkillTicket, createVerdictTicket } from "./tickets/skill-ticket.mjs";
 import { createCardTicket } from "./tickets/card-ticket.mjs";
 import { createPersistTicket } from "./tickets/persist-ticket.mjs";
 import { createWakeStewardTicket } from "./tickets/wake-steward-ticket.mjs";
@@ -18,7 +19,7 @@ export const HOST_CONTRACT = Object.freeze({
 	session: Object.freeze(["roleOf", "isInteractive"]),
 	task: Object.freeze(["run"]),
 	steward: Object.freeze(["wake"]),
-	storage: Object.freeze(["loadBoard", "saveBoard", "appendCardLog"]),
+	storage: Object.freeze(["loadBoard", "saveBoard", "appendCardLog", "prepareSkill", "readDeliverable", "readSharedFiles", "readDevOpsChronicle"]),
 	runHold: Object.freeze(["sync"]),
 	ui: Object.freeze(["publishBoard"]),
 	report: Object.freeze(["record"]),
@@ -47,6 +48,10 @@ const DEFAULT_HOST = Object.freeze({
 		loadBoard: () => Promise.resolve(null),
 		saveBoard: () => Promise.resolve(),
 		appendCardLog: () => Promise.resolve(),
+		prepareSkill: () => undefined,
+		readDeliverable: () => undefined,
+		readSharedFiles: () => undefined,
+		readDevOpsChronicle: () => undefined,
 	}),
 	runHold: Object.freeze({
 		sync: () => {},
@@ -108,15 +113,15 @@ export function createEngine({
 		isInteractive: () => Boolean(host.session.isInteractive()),
 	});
 
-	const tools = createToolCatalog({ station, host });
+	const prepareSkills = createSkillTicket({ host, station });
+	const tools = createToolCatalog({ station, host, submitVerdict: createVerdictTicket({ host, station }) });
 
 	const restoreFromDisk = createRestoreTicket({ host, station });
 
 	return Object.freeze({
 		station,
-		readKanban: (...args) => station.readKanban(...args),
-		editKanban: (...args) => station.editKanban(...args),
-		writeKanban: (...args) => station.writeKanban(...args),
+		prepareSkills,
+		recordKanbanFileChange: (...args) => station.recordKanbanFileChange(...args),
 		subscribe: (...args) => station.subscribe(...args),
 		unsubscribe: (...args) => station.unsubscribe(...args),
 		markNeedsFullResync: (...args) => station.markNeedsFullResync(...args),

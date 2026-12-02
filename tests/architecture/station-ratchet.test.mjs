@@ -42,6 +42,12 @@ test("src/station/** contains zero async or await keywords", () => {
 	expect(offenders).toEqual([]);
 });
 
+test("station modules never import filesystem capabilities", () => {
+	for (const file of sourceFiles(STATION_DIR)) {
+		expect(readFileSync(file, "utf8")).not.toMatch(/["'](?:node:)?fs(?:\/[^"']*)?["']/);
+	}
+});
+
 test("src/station/domain/** points strictly one way (no station, ticket, tool, or engine imports)", () => {
 	const files = sourceFiles(DOMAIN_DIR);
 	expect(files.length).toBeGreaterThan(0);

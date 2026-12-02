@@ -3,7 +3,7 @@
 // On restart, nothing auto-runs before the user speaks:
 //   - If the board was not explicitly paused, any leftover active cards
 //     (`todo`, `in-progress`, `in-review`) are recovered to `yielded` (preserving
-//     revisions, feedback, devopsReport, and devopsSessionRef, bumping epoch) so
+//     revisions, feedback, reports, and session checkpoints, bumping epoch) so
 //     Steward can resurrect them only if the user asks to continue.
 //   - If the board was explicitly paused (`enginePaused` / `globalPause`),
 //     `in-progress` / `in-review` orphans fall back to `todo` while staying paused.
@@ -59,6 +59,19 @@ function posSeq(value, fallback = 1) {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : fallback;
 }
 
+function manifestFields(card) {
+	return Object.fromEntries(["devopsContextManifest", "qaContextManifest"].filter((key) => isPlainObject(card[key])).map((key) => [key,
+		Object.fromEntries(Object.entries(card[key]).filter(([, hash]) => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))),
+	]));
+}
+
+function deliveryFields(item) {
+	return Object.fromEntries(["devopsDeliverable", "qaDeliverable"].filter((key) => isPlainObject(item[key])).map((key) => [key, {
+		text: typeof item[key].text === "string" ? item[key].text : null,
+		siblings: normalizeStringList(item[key].siblings),
+	}]));
+}
+
 export function deserializeBoard(raw, { limitsOverride = null, now } = {}) {
 	let parsed = raw;
 	if (typeof raw === "string") {
@@ -102,6 +115,7 @@ export function deserializeBoard(raw, { limitsOverride = null, now } = {}) {
 			gen: typeof item.gen === "number" && Number.isInteger(item.gen) ? item.gen : 0,
 			title: trimOrNull(item.title) ?? "(untitled)",
 			body: trimOrNull(item.body) ?? "",
+			...deliveryFields(item),
 			scope: normalizeStringList(item.scope),
 			// Never auto-wake Steward on restart before the user speaks; items stay
 			// visible in kanban:// and the session baseline for the user's next turn.
@@ -148,15 +162,19 @@ export function deserializeBoard(raw, { limitsOverride = null, now } = {}) {
 			epoch: nonNegInt(card.epoch, 0) + (isOrphan ? 1 : 0),
 			revisions: nonNegInt(card.revisions, 0),
 			...(isPlainObject(card.devopsSessionRef) ? { devopsSessionRef: { ...card.devopsSessionRef } } : {}),
+			...(isPlainObject(card.qaSessionRef) ? { qaSessionRef: { ...card.qaSessionRef } } : {}),
+			...(isPlainObject(card.qaChronicleCursor) ? { qaChronicleCursor: { ...card.qaChronicleCursor } } : {}),
 			...(card.resurrectCount ? { resurrectCount: nonNegInt(card.resurrectCount) } : {}),
 			...(isPlainObject(card.lastResurrection) ? { lastResurrection: { ...card.lastResurrection } } : {}),
 			...(isPlainObject(card.pendingResume) ? { pendingResume: { ...card.pendingResume } }
 				: card.column === "in-progress" && isPlainObject(card.lastResurrection) && card.lastResurrection.epoch + 2 === card.epoch ? { pendingResume: { ...card.lastResurrection } }
 					: isOrphan && card.devopsSessionRef ? { pendingResume: { kind: "recovery" } } : {}),
-			...(isPlainObject(card.pendingDevopsEdits) ? { pendingDevopsEdits: structuredClone(card.pendingDevopsEdits) } : {}),
+			...(Array.isArray(card.pendingFileChanges) ? { pendingFileChanges: card.pendingFileChanges.filter((change) => isPlainObject(change) && typeof change.path === "string" && typeof change.diff === "string").slice(-8) } : {}),
 			...(isPlainObject(card.contextUsage) ? { contextUsage: { ...card.contextUsage } } : {}),
-			lastFeedback: trimOrNull(card.lastFeedback),
-			devopsReport: trimOrNull(card.devopsReport),
+			...manifestFields(card),
+			...deliveryFields(card),
+			lastFeedback: typeof card.lastFeedback === "string" && card.lastFeedback.trim() ? card.lastFeedback : null,
+			devopsReport: typeof card.devopsReport === "string" && card.devopsReport.trim() ? card.devopsReport : null,
 			report: recoveredReport,
 			sourceTriageIds: normalizeStringList(card.sourceTriageIds),
 			note: trimOrNull(card.note),

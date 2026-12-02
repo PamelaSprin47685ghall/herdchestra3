@@ -9,12 +9,13 @@
 import {
 	applyTriageFlatMap,
 	applyVerdict,
+	withQaCheckpoint,
 	beginUserTurn,
 	cancelCard,
 	createInitialBoardState,
 	enqueueSideProposals,
 	enterGlobalPause,
-	finishDevOps,
+	applyGoalOutcome,
 	reconcileAbnormalExit,
 	resurrectCard,
 	setPauseMode,
@@ -22,9 +23,8 @@ import {
 import { applyUsageSample, summarizeContextUsage } from "./domain/context-usage.mjs";
 import { deserializeBoard, serializeBoard } from "./domain/board-codec.mjs";
 import { KanbanDelta } from "./domain/kanban-delta.mjs";
-import { renderYamlView } from "./domain/yaml-view.mjs";
-import { applyKanbanEdit, parseKanbanUri, renderKanbanDocument } from "./domain/kanban-document.mjs";
-import { planEffects, planKanbanWrite, planStageSpec, projectSummary } from "./domain/board-planners.mjs";
+import { formatFileChange } from "./domain/text-diff.mjs";
+import { planEffects, planStageSpec, projectSummary } from "./domain/board-planners.mjs";
 import {
 	cloneCard,
 	cloneTriageItem,
@@ -185,7 +185,7 @@ export class BoardStation {
 
 	#commitDispatchPlan(plan) {
 		this.#state = plan.nextState;
-		for (const { launch, controller } of plan.slots) {
+		for (const { launch, controller, spec } of plan.slots) {
 			const key = slotKeyOf(launch.card.id, launch.epoch);
 			this.#runningSlots.set(key, {
 				slotKey: key,
@@ -193,11 +193,11 @@ export class BoardStation {
 				stage: launch.stage,
 				epoch: launch.epoch,
 				controller,
-				lastContractEdit: null,
+				subscriberId: spec.id,
 				terminalCommitted: false,
 				cancelled: false,
 			});
-			this.#delta.subscribe(`${launch.card.id}:${launch.stage}#${launch.epoch}`, launch.card.id);
+			this.#delta.subscribe(spec.id, launch.card.id);
 		}
 	}
 
@@ -210,6 +210,7 @@ export class BoardStation {
 		stageSpecs = [],
 		wake = null,
 		aborts = [],
+		fileEvent,
 	} = {}) {
 		const plan = planEffects(this.#state, this.#deltaState, {
 			interactive: this.#isInteractive(), runningCount: this.#runningSlots.size,
@@ -218,10 +219,8 @@ export class BoardStation {
 		for (const event of plan.deltas) {
 			this.#delta.append(plan.revision, event.id, event.op, event.changes);
 		}
+		if (fileEvent) this.#delta.append(plan.revision, fileEvent.id, "updated", { file: fileEvent.change });
 		this.#deltaState = this.#state;
-		const deliveries = this.#onDelta ? this.#delta.deliveries(this.#canDeliverDelta) : [];
-		if (deliveries.length) this.#onDelta(deliveries);
-
 		for (const item of plan.aborts) {
 			try {
 				item.controller.abort(item.reason);
@@ -229,6 +228,8 @@ export class BoardStation {
 				// Abort listener errors must not disrupt other cancellations.
 			}
 		}
+		const deliveries = this.#onDelta ? this.#delta.deliveries(this.#canDeliverDelta) : [];
+		if (deliveries.length) this.#onDelta(deliveries);
 		this.#tickets.syncRunHold(plan.hold);
 		if (plan.persist) this.#requestPersist(plan.revision);
 		if (plan.publish) this.#tickets.publishBoard(plan.snapshot);
@@ -260,6 +261,11 @@ export class BoardStation {
 	// Read-only Views & Serialization
 	// =========================================================================
 
+	isStageActive(cardId, epoch, stage) {
+		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
+		return slot?.stage === stage && !slot.cancelled && !slot.terminalCommitted;
+	}
+
 	revision() {
 		return this.#state.revision;
 	}
@@ -272,53 +278,35 @@ export class BoardStation {
 		if (Array.isArray(result)) return result;
 		const entities = this.#delta.entities(subscriberId);
 		const items = [...this.#state.cards, ...this.#state.triage];
-		const encoder = new TextEncoder();
-		const digest = (item) => {
-			let title = "";
-			for (const char of String(item.title).replace(/\s+/g, " ")) {
-				if (encoder.encode(title + char).length > 64) break;
-				title += char;
-			}
-			return `${item.id} ${item.column ?? item.kind} — ${title}`;
-		};
-		const baseline = { revision: this.#state.revision, counts: this.#summaryProjection().counts, index: [], subscribed: [], omitted: items.length };
-		const fits = () => encoder.encode(renderYamlView(baseline)).length <= 2048;
-		for (const item of items.filter((entry) => entities.includes(entry.id)).slice(0, 6)) {
-			baseline.subscribed.push(digest(item));
-			if (!fits()) baseline.subscribed.pop();
+		const project = ({ id, title, column, kind }) => ({ id, title, status: column ?? kind });
+		return { ...result, baseline: {
+			revision: this.#state.revision, counts: this.#summaryProjection().counts, total: items.length,
+			index: items.slice(0, 12).map(project),
+			subscribed: items.filter((item) => entities.includes(item.id)).slice(0, 6).map(project),
+		} };
+	}
+
+	recordKanbanFileChange({ entity, file, before, after }) {
+		const change = formatFileChange(file, before, after);
+		if (!change) return;
+		const card = this.#state.cards.find((entry) => entry.id === entity);
+		const id = entity ?? "index";
+		const next = { ...this.#state, revision: this.#state.revision + 1 };
+		if (card) {
+			const pendingFileChanges = [...(card.pendingFileChanges ?? []).slice(-7), change];
+			next.cards = next.cards.map((entry) => entry === card ? { ...card, pendingFileChanges } : entry);
 		}
-		for (const item of items.slice(0, 12)) {
-			baseline.index.push(`kanban://${item.id} ${digest(item)}`);
-			baseline.omitted = items.length - baseline.index.length;
-			if (!fits()) { baseline.index.pop(); baseline.omitted = items.length - baseline.index.length; break; }
-		}
-		return { ...result, baseline: renderYamlView(baseline) };
+		this.#state = next;
+		this.#tailDispatch({ persist: true, fileEvent: { id, change } });
 	}
-	readKanban(uri, options = {}) {
-		if (options.peerBoard) return renderKanbanDocument(options.peerBoard, uri, options);
-		const result = renderKanbanDocument(this.#state, uri, options);
-		if (result.ok && options.subscriberId) this.#delta.subscribe(options.subscriberId, result.entity);
-		return result;
-	}
-	writeKanban(uri, content, options = {}) {
-		const plan = planKanbanWrite(this.#state, uri, content, options, this.#ownerId, this.#now());
-		if (!plan.ok) return plan;
-		const slot = this.#runningSlots.get(slotKeyOf(plan.id, plan.epoch));
-		this.#state = plan.nextState;
-		if (slot && plan.contractChanged) slot.lastContractEdit = plan.nextState.revision;
-		this.#delta.subscribe(options.subscriberId ?? "steward", plan.id);
-		this.#tailDispatch({ persist: true, publish: true });
-		return ok({ id: plan.id, revision: plan.nextState.revision });
-	}
-	editKanban(uri, edit = {}) {
-		const parsed = parseKanbanUri(uri);
-		if (!parsed.ok) return parsed;
-		const whole = `kanban://${parsed.entity}`;
-		const current = this.readKanban(whole);
-		if (!current.ok) return current;
-		const changed = applyKanbanEdit(current.content, { ...edit, section: parsed.section ?? edit.section });
-		if (!changed.ok) return changed;
-		return this.writeKanban(whole, changed.content, edit);
+
+	captureStageFileChanges(cardId, epoch) {
+		const card = this.#state.cards.find((entry) => entry.id === cardId && entry.epoch === epoch);
+		if (!card?.pendingFileChanges) return null;
+		const { pendingFileChanges, ...next } = card;
+		this.#state = { ...this.#state, revision: this.#state.revision + 1, cards: this.#state.cards.map((entry) => entry === card ? next : entry) };
+		this.#tailDispatch({ persist: true });
+		return pendingFileChanges;
 	}
 
 	serializedBoard() {
@@ -551,23 +539,42 @@ export class BoardStation {
 		return this.#triggerGlobalPause(reason, { emitBlocker: false, now: this.#now() });
 	}
 
+	#cancelSlots(state, reason, cardId = null) {
+		const aborts = [];
+		let cards = state.cards;
+		for (const slot of this.#runningSlots.values()) {
+			if (slot.cancelled || (cardId !== null && slot.cardId !== cardId)) continue;
+			slot.cancelled = true;
+			this.#delta.unsubscribe(slot.subscriberId);
+			aborts.push({ controller: slot.controller, reason });
+			// An interrupted run may have mutated the transcript even before admission.
+			const index = cards.findIndex((card) => card.id === slot.cardId);
+			const card = cards[index];
+			if (!card) continue;
+			const next = slot.stage === "qa" ? withQaCheckpoint(card, null, null, null) : { ...card };
+			if (slot.stage === "devops") {
+				delete next.devopsSessionRef;
+				delete next.devopsContextManifest;
+			}
+			if (cards === state.cards) cards = cards.slice();
+			cards[index] = next;
+		}
+		return { nextState: cards === state.cards ? state : { ...state, cards }, aborts };
+	}
+
 	#triggerGlobalPause(reason, { emitBlocker, now, state = this.#state, releasedKey = null, usage = null }) {
 		const res = enterGlobalPause(state, { reason, emitBlocker, now });
-		const aborts = [];
 		if (releasedKey) {
 			const released = this.#runningSlots.get(releasedKey);
-			this.#delta.unsubscribe(`${released.cardId}:${released.stage}#${released.epoch}`);
+			this.#delta.unsubscribe(released.subscriberId);
 			this.#runningSlots.delete(releasedKey);
 		}
 		if (usage) {
 			this.#cardUsage.set(usage.cardId, usage.result.card);
 			this.#modelDensity.set(usage.densityKey, usage.result.density);
 		}
-		this.#state = res.nextState;
-		for (const slot of this.#runningSlots.values()) {
-			slot.cancelled = true;
-			aborts.push({ controller: slot.controller, reason });
-		}
+		const { nextState, aborts } = this.#cancelSlots(res.nextState, reason);
+		this.#state = nextState;
 		this.#tailDispatch({
 			persist: true,
 			publish: true,
@@ -622,16 +629,9 @@ export class BoardStation {
 			now,
 		});
 		if (!res.ok) return res;
-		const dispatch = this.#planReadyDispatches(res.nextState, now);
+		const { nextState, aborts } = this.#cancelSlots(res.nextState, res.card.report, res.card.id);
+		const dispatch = this.#planReadyDispatches(nextState, now);
 		const { stageSpecs } = dispatch;
-		for (const slot of this.#runningSlots.values()) if (slot.cardId === res.card.id) this.#delta.unsubscribe(`${slot.cardId}:${slot.stage}#${slot.epoch}`);
-		const aborts = [];
-		for (const slot of this.#runningSlots.values()) {
-			if (slot.cardId === res.card.id) {
-				slot.cancelled = true;
-				aborts.push({ controller: slot.controller, reason: res.card.report });
-			}
-		}
 		this.#commitDispatchPlan(dispatch);
 		this.#tailDispatch({
 			persist: true,
@@ -639,7 +639,7 @@ export class BoardStation {
 			stageSpecs,
 			aborts,
 		});
-		return ok({ card: res.card, wasInFlight: res.wasInFlight });
+		return ok({ card: cloneCard(nextState.cards.find((card) => card.id === res.card.id)), wasInFlight: res.wasInFlight });
 	}
 
 	executeResurrect(params) {
@@ -652,17 +652,12 @@ export class BoardStation {
 		const res = resurrectCard(this.#state, { ...params, id, hasSlot: Boolean(slot), now });
 		if (!res.ok) return res;
 		const changed = this.#state !== res.nextState;
-		const dispatch = this.#planReadyDispatches(res.nextState, now);
+		const { nextState, aborts } = this.#cancelSlots(res.nextState, "KANBAN_RESURRECT", id);
+		const dispatch = this.#planReadyDispatches(nextState, now);
 		const { stageSpecs } = dispatch;
-		const aborts = [];
-		if (slot && !slot.cancelled) {
-			slot.cancelled = true;
-			this.#delta.unsubscribe(`${slot.cardId}:${slot.stage}#${slot.epoch}`);
-			aborts.push({ controller: slot.controller, reason: "KANBAN_RESURRECT" });
-		}
 		this.#commitDispatchPlan(dispatch);
 		this.#tailDispatch({ persist: changed || stageSpecs.length > 0, publish: true, stageSpecs, aborts });
-		return ok({ card: res.card, unchanged: res.unchanged, dispatched: stageSpecs.map((s) => s.cardId) });
+		return ok({ card: cloneCard(nextState.cards.find((card) => card.id === id)), unchanged: res.unchanged, dispatched: stageSpecs.map((s) => s.cardId) });
 	}
 
 	executePropose(cardId, epoch, params) {
@@ -687,42 +682,36 @@ export class BoardStation {
 		});
 	}
 
-	executeFinish(cardId, epoch, params) {
+	reconcileDevOpsGoal(cardId, epoch, outcome, deliverable) {
 		const now = this.#now();
-		const res = finishDevOps(this.#state, {
+		const res = applyGoalOutcome(this.#state, {
 			cardId,
 			epoch,
-			status: params?.status,
-			report: params?.report,
+			outcome,
+			deliverable,
 			now,
 		});
-		return this.#commitTerminal(cardId, epoch, params?.baseRevision, res);
+		return this.#commitTerminal(cardId, epoch, res);
 	}
 
-	executeVerdict(cardId, epoch, params) {
+	executeVerdict(cardId, epoch, decision, deliverable) {
 		const now = this.#now();
 		const res = applyVerdict(this.#state, {
 			cardId,
 			epoch,
-			decision: params?.decision,
-			report: params?.report,
+			decision,
+			deliverable,
 			now,
 		});
-		return this.#commitTerminal(cardId, epoch, params?.baseRevision, res);
+		return this.#commitTerminal(cardId, epoch, res);
 	}
 
-	#commitTerminal(cardId, epoch, baseRevision, res) {
+	#commitTerminal(cardId, epoch, res) {
 		if (!res.ok) return res;
 		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
-		// Steering a delta only queues it. Fence terminal decisions until the
-		// worker cites a board read covering the latest edit to its own contract.
-		if (slot?.lastContractEdit != null &&
-			(!Number.isSafeInteger(baseRevision) || baseRevision < slot.lastContractEdit || baseRevision > this.#state.revision)) {
-			return failure("CONTRACT_CHANGED", `Read kanban://${cardId} and reassess the revised contract. When ready, retry with its @board number as baseRevision.`);
-		}
 		const wakePlan = planWakeForUnpresented(res.nextState);
 		if (slot) slot.terminalCommitted = true;
-		if (slot) this.#delta.unsubscribe(`${cardId}:${slot.stage}#${epoch}`);
+		if (slot) this.#delta.unsubscribe(slot.subscriberId);
 		this.#state = wakePlan.nextState;
 		this.#tailDispatch({
 			persist: true,
@@ -764,6 +753,27 @@ export class BoardStation {
 		return ok({ stewardState: this.#state.steward.state });
 	}
 
+	reconcileContextManifest(cardId, epoch, role, manifest, cursor, ref) {
+		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
+		if (!slot || slot.cancelled || slot.stage !== role) return;
+		const card = this.#state.cards.find((entry) => entry.id === cardId && entry.epoch === epoch);
+		if (!card) return;
+		let next;
+		if (role === "qa") {
+			next = withQaCheckpoint(card, manifest, cursor, ref);
+			if (JSON.stringify(card.qaContextManifest) === JSON.stringify(next.qaContextManifest) &&
+				JSON.stringify(card.qaChronicleCursor) === JSON.stringify(next.qaChronicleCursor) &&
+				JSON.stringify(card.qaSessionRef) === JSON.stringify(next.qaSessionRef)) return;
+		} else {
+			if (JSON.stringify(card.devopsContextManifest) === JSON.stringify(manifest ?? undefined)) return;
+			next = { ...card };
+			if (manifest) next.devopsContextManifest = { ...manifest };
+			else delete next.devopsContextManifest;
+		}
+		this.#state = { ...this.#state, revision: this.#state.revision + 1, cards: this.#state.cards.map((entry) => entry === card ? next : entry) };
+		this.#tailDispatch({ persist: true });
+	}
+
 	reconcileDevOpsSessionRef(cardId, epoch, ref) {
 		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
 		if (!slot || slot.cancelled || slot.stage !== "devops") return;
@@ -787,7 +797,7 @@ export class BoardStation {
 
 		const sessionErr = extractSessionError(rawResult);
 		// Usage-limit circuit breaker fires even if the stage exited with a swallowed error.
-		if (!slot.cancelled && sessionErr && isUsageLimitError(sessionErr)) {
+		if (!slot.cancelled && !slot.terminalCommitted && sessionErr && isUsageLimitError(sessionErr)) {
 			return this.#triggerGlobalPause(`Provider usage limit detected: ${sessionErr}`, {
 				emitBlocker: true,
 				now, state: nextState, releasedKey: key, usage: resultPlan.usage,
@@ -804,6 +814,7 @@ export class BoardStation {
 					aborted: Boolean(rawResult?.aborted),
 					text: rawResult?.text ?? null,
 					error: sessionErr,
+					deliverable: rawResult?.deliverable,
 				},
 				now,
 			});
@@ -816,7 +827,7 @@ export class BoardStation {
 		const dispatch = this.#planReadyDispatches(nextState, now, remainingSlots);
 		const wakePlan = planWakeForUnpresented(dispatch.nextState);
 		const { stageSpecs } = dispatch;
-		this.#delta.unsubscribe(`${cardId}:${stage}#${epoch}`);
+		this.#delta.unsubscribe(slot.subscriberId);
 		this.#runningSlots.delete(key);
 		if (resultPlan.usage) {
 			this.#cardUsage.set(resultPlan.usage.cardId, resultPlan.usage.result.card);

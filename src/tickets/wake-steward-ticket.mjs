@@ -2,6 +2,8 @@
 // unpresented batch synchronously from BoardStation, and wakes Steward via
 // `host.steward.wake`. Catch-all boundary prevents unhandled rejections.
 
+import { renderSkill } from "../station/domain/kanban-document.mjs";
+
 function sleep(ms) {
 	return new Promise((resolve) => {
 		const timer = setTimeout(resolve, ms);
@@ -20,6 +22,10 @@ export function createWakeStewardTicket({ host, getStation, coalesceMs = 50 }) {
 			const claimed = station.claimWakeBatch(wakeEpoch, { nudge });
 			if (!claimed?.ok || !claimed.claimed || !claimed.prompt) return;
 			claimedIds = claimed.itemIds ?? [];
+			await Promise.all(claimed.items.map(async (item) => {
+				try { await host.storage.prepareSkill(item.id, renderSkill(item), false); }
+				catch (error) { host.report.record("materialize-skill", error, { id: item.id }); }
+			}));
 			const outcome = await host.steward.wake(claimed.prompt, {
 				wakeEpoch,
 				itemIds: claimedIds,

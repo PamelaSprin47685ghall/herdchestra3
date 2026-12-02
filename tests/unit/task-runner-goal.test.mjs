@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { goalFinishError } from "../../host-omp/src/host/goal-finish-gate.mjs";
+import { getProcessRegistry, resetProcessRegistry } from "../../host-omp/src/host/process-registry.mjs";
+import { compatibilityKey, agentDefinition } from "../../host-omp/src/domain/task-runner-policy.mjs";
 import { createTaskRunner } from "../../host-omp/src/host/task-runner.mjs";
 
 function goalRuntime() {
@@ -14,8 +15,6 @@ function goalRuntime() {
 		async createGoal(input) { if (objective) throw new Error("duplicate goal"); objective = input.objective; status = "active"; },
 		async dropGoal() { objective = undefined; status = undefined; },
 		async resumeGoal() { status = "active"; },
-		pause() { status = "paused"; },
-		complete() { status = "complete"; },
 		buildContinuationPrompt() { return status === "active" && `continue: ${objective}`; },
 	};
 }
@@ -57,50 +56,50 @@ test("isolates DevOps goals, continues premature stops, disarms on terminal and 
 	} finally { await rm(cwd, { force: true, recursive: true }); }
 });
 
-test("gate rejects active and paused goals; completed and dropped goals permit terminal calls and missing finish gets a bounded nudge", async () => {
-	const cwd = await mkdtemp(join(tmpdir(), "herd-goal-gate-"));
+test("cancelling while a parked QA session revives prevents prompt admission and releases its native handle", async () => {
+	const cwd = await mkdtemp(join(tmpdir(), "herd-parked-"));
+	const registry = getProcessRegistry();
 	try {
-		const bindings = new Map();
-		const goals = new Map();
-		const nudges = [];
-		const runtime = { async runSubagentFollowUpTurn(input) {
-			nudges.push(input.message);
-			const binding = bindings.get(input.id);
-			expect(await goalFinishError("kanban_finish", binding)).toBeUndefined();
-			binding.onTerminal();
-			return { exitCode: 0 };
-		} };
-		const runner = createTaskRunner({ pi: {}, runtime, getRootContext: () => ({ cwd }),
-			registry: { bindAgent: (id, value) => bindings.set(id, value), unbindAgent: (id) => bindings.delete(id) },
-			runSubprocessOverride: async (input) => {
-				const binding = bindings.get(input.id);
-				const goal = goalRuntime();
-				goals.set(input.id, goal);
-				let activeTools = ["read"];
-				const session = { goalRuntime: goal, getGoalModeState: () => goal.status ? { goal: { status: goal.status } } : undefined,
-					getEnabledToolNames: () => activeTools, async setActiveToolsByName(names) { activeTools = names; } };
-				await binding.onContract([], session);
-				expect(activeTools).toContain("goal");
-				expect((await goalFinishError("kanban_finish", binding)).details.code).toBe("GOAL_NOT_ENDED");
-				expect(await goalFinishError("kanban_propose", binding)).toBeUndefined();
-				expect(input.signal.aborted).toBe(false);
-				goal.pause();
-				activeTools = ["read"];
-				expect((await goalFinishError("kanban_finish", binding)).isError).toBe(true);
-				expect(activeTools).toContain("goal");
-				expect(goal.status).toBe("active");
-				if (input.task === "blocked") await goal.dropGoal();
-				else goal.complete();
+		const controller = new AbortController();
+		const ready = Promise.withResolvers();
+		const revived = Promise.withResolvers();
+		const inventory = [];
+		const sessionFile = join(cwd, ".kanban", "agent-sessions", "K-001-qa.jsonl");
+		await mkdir(join(cwd, ".kanban", "agent-sessions"), { recursive: true });
+		await writeFile(sessionFile, '{"type":"session"}\n');
+		const spec = { id: "K-001:qa#7", cardId: "K-001", epoch: 7, role: "qa", prompt: "full review", resumePrompt: "incremental review", allowResume: true, signal: controller.signal };
+		let native;
+		let released;
+		let prompt;
+		const runtime = {
+			VERSION: "19.4.1",
+			AgentRegistry: { global: () => ({ get: () => native, register: (ref) => native = ref, unregister: () => { native = undefined; } }) },
+			AgentLifecycleManager: { global: () => ({ async release(id, ref) { released = [id, ref]; native = undefined; } }) },
+			async runSubagentFollowUpTurn(input) {
+				ready.resolve({ id: input.id, signal: input.signal });
+				await revived.promise;
+				prompt = input.message;
 				return { exitCode: 0 };
 			},
+		};
+		const checkpoint = { agentId: "K-001-qa", sessionFile, toolFingerprint: "tools", compatibilityKey: compatibilityKey({ runtime, agent: agentDefinition(spec), inventory }) };
+		const runner = createTaskRunner({ pi: { getAllTools: () => inventory }, registry, runtime, extensionPath: null, getRootContext: () => ({ cwd }),
+			runSubprocessOverride: () => { throw Error("must not spawn after cancel"); },
 		});
-		await Promise.all([runner.run({ id: "A", cardId: "A", role: "devops", prompt: "done" }), runner.run({ id: "B", cardId: "B", role: "devops", prompt: "blocked" })]);
-		expect(nudges).toHaveLength(2);
-		for (const nudge of nudges) expect(nudge).toContain("goal has ended");
-		for (const goal of goals.values()) expect(goal.status).toBeUndefined();
-		expect(await goalFinishError("kanban_verdict", { role: "qa", beforeFinish: () => { throw new Error("leak"); } })).toBeUndefined();
-		expect(await goalFinishError("kanban_finish", { role: "steward", beforeFinish: () => { throw new Error("leak"); } })).toBeUndefined();
-	} finally { await rm(cwd, { force: true, recursive: true }); }
+		const run = runner.run({ ...spec, sessionRef: checkpoint });
+		const { id, signal } = await ready.promise;
+		const parked = native;
+		controller.abort();
+		expect(signal.aborted).toBe(true);
+		expect(registry.bindingOf(id)).toBeNull();
+		revived.resolve();
+		expect(await run).toMatchObject({ aborted: true, sessionRef: null });
+		expect(prompt).toBeUndefined();
+		expect(released).toEqual([id, parked]);
+	} finally {
+		resetProcessRegistry();
+		await rm(cwd, { force: true, recursive: true });
+	}
 });
 
 test("exhausted goal nudges fail closed instead of silently completing the card", async () => {
@@ -120,7 +119,7 @@ test("exhausted goal nudges fail closed instead of silently completing the card"
 		const result = await runner.run({ id: "A", cardId: "A", role: "devops", prompt: "unfinished" });
 		expect(calls).toBe(2);
 		expect(result.ok).toBe(false);
-		expect(result.error).toContain("without kanban_finish");
+		expect(result.error).toContain("without a terminal goal operation");
 		expect(goal.status).toBeUndefined();
 	} finally { await rm(cwd, { force: true, recursive: true }); }
 });

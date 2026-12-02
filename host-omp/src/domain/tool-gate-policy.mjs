@@ -33,13 +33,11 @@ export const ROLE_BLACKLIST = {
 		"reflect",
 		"learn",
 		"kanban_propose",
-		"kanban_finish",
 		"kanban_verdict",
 	]),
 	devops: new Set(["task", "kanban_triage_apply", "kanban_cancel", "kanban_resurrect", "kanban_verdict"]),
 	qa: new Set([
-		"edit",
-		"write",
+		"goal",
 		"ast_edit",
 		"apply_patch",
 		"manage_skill",
@@ -47,7 +45,6 @@ export const ROLE_BLACKLIST = {
 		"kanban_triage_apply",
 		"kanban_cancel",
 		"kanban_resurrect",
-		"kanban_finish",
 	]),
 };
 
@@ -64,7 +61,7 @@ export function isToolBlacklisted(role, toolName) {
 /**
  * Compute the next selection of active tools for this role, applying:
  * - blacklist filtering
- * - optional preserved-tool filtering (DevOps resurrection preserves enabled tools)
+ * - optional preserved-tool filtering (native task sessions preserve enabled tools)
  */
 export function computeToolSelection(infos, role, preserved = null) {
 	const next = [];

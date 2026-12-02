@@ -5,6 +5,7 @@
 
 import { randomUUID } from "node:crypto";
 import { stagedMessage, stageDeltas } from "../domain/session-delta-policy.mjs";
+import { renderBaseline } from "./kanban-protocol.mjs";
 import { record } from "./diagnostics.mjs";
 import { createWriteQueue } from "./write-serialization.mjs";
 
@@ -31,10 +32,26 @@ function getState() {
 		claim(STATE_KEY, {
 			enginesByCwd: new Map(),
 			agentBindings: new Map(),
+			bindingSessions: new WeakMap(),
 			liveSessions: new Map(),
 			writeQueue: createWriteQueue(),
 		})
 	);
+}
+
+function isLive(engine, session) {
+	const state = getState();
+	if (state.liveSessions.get(engine)?.get(session.subscriberId) !== session) return false;
+	const { binding, agentId } = session;
+	return session.role === "steward" || (state.agentBindings.get(agentId) === binding && Boolean(binding) &&
+		!binding.closed && (!binding.isActive || binding.isActive()));
+}
+
+function canSend(session) {
+	// OMP sendUserMessage can start an idle turn (even with deliverAs: "steer").
+	// Native Agent.steer only queues work, and only while a model loop owns it.
+	if (session.nativeAgent) return Boolean(session.nativeAgent.state.isStreaming);
+	return typeof session.pi?.sendUserMessage === "function" || typeof session.agent?.steer === "function";
 }
 
 export function getProcessRegistry() {
@@ -46,44 +63,59 @@ export function getProcessRegistry() {
 				ownerId: OWNER_ID,
 
 				registerSession(engine, session) {
-					const engines = getState().liveSessions;
+					const state = getState();
+					const { binding, agentId } = session;
+					if (session.role !== "steward") {
+						if (!binding || state.agentBindings.get(agentId) !== binding || binding.closed || (binding.isActive && !binding.isActive())) return false;
+						state.bindingSessions.set(binding, session);
+					}
+					const engines = state.liveSessions;
 					let sessions = engines.get(engine);
 					if (!sessions) engines.set(engine, sessions = new Map());
 					sessions.set(session.subscriberId, session);
 					engine.subscribe(session.subscriberId, session.role === "steward" ? "*" : session.cardId);
+					return true;
 				},
-				unregisterSession(engine, subscriberId) {
-					const engines = getState().liveSessions;
-					const sessions = engines.get(engine);
-					if (!sessions?.delete(subscriberId)) return;
-					if (!sessions.size) engines.delete(engine);
+				unregisterSession(engine, subscriberId, expected) {
+					const state = getState();
+					const sessions = state.liveSessions.get(engine);
+					const session = sessions?.get(subscriberId);
+					if (!session || (expected && session !== expected)) return;
+					sessions.delete(subscriberId);
+					if (!sessions.size) state.liveSessions.delete(engine);
+					if (state.bindingSessions.get(session.binding) === session) state.bindingSessions.delete(session.binding);
 					engine.unsubscribe(subscriberId);
+					session.onDetach?.();
+				},
+				subscribeSession(session, entity) {
+					if (session && isLive(session.engine, session)) session.engine.subscribe(session.subscriberId, entity);
 				},
 				canSteer(engine, subscriberId) {
 					const session = getState().liveSessions.get(engine)?.get(subscriberId);
-					return session && session.role !== "steward" && !session.pending.length
-						&& (typeof session.pi?.sendUserMessage === "function" || typeof session.agent?.steer === "function");
+					return session && isLive(engine, session) && session.role !== "steward" && !session.pending.length
+						&& canSend(session);
 				},
 				broadcastDeltas(engine, deliveries) {
 					const sessions = getState().liveSessions.get(engine);
 					if (!sessions) return;
 					for (const { subscriberId, deltas } of deliveries) {
 						const session = sessions.get(subscriberId);
-						if (!session) continue;
+						if (!session || !isLive(engine, session) || session.role === "steward") continue;
 						const defer = () => {
-							if (sessions.get(subscriberId) !== session) return;
+							if (!isLive(engine, session)) return;
 							session.pending.push(...deltas);
 							if (session.pending.length > 512) session.pending.splice(0, session.pending.length - 512);
 						};
 						try {
-							if (typeof session.pi?.sendUserMessage === "function") {
+							if (!canSend(session)) defer();
+							else if (!session.nativeAgent && typeof session.pi?.sendUserMessage === "function") {
 								Promise.resolve(session.pi.sendUserMessage(deltaText(engine, deltas), { deliverAs: "steer", attribution: "agent" })).catch((error) => {
 									defer();
 									record("kanban-delta", error, { subscriberId });
 								});
-							} else if (typeof session.agent?.steer === "function") {
-								session.agent.steer({ role: "custom", customType: "kanban-delta", content: deltaText(engine, deltas), display: false, attribution: "agent", timestamp: Date.now() });
-							} else defer();
+							} else {
+								(session.nativeAgent ?? session.agent).steer({ role: "custom", customType: "kanban-delta", content: deltaText(engine, deltas), display: false, attribution: "agent", timestamp: Date.now() });
+							}
 						} catch (error) {
 							defer();
 							record("kanban-delta", error, { subscriberId });
@@ -91,12 +123,14 @@ export function getProcessRegistry() {
 					}
 				},
 
-				drainSession(engine, subscriberId, retryContext = null) {
+				async drainSession(engine, storage, subscriberId, retryContext = null) {
 					const session = getState().liveSessions.get(engine)?.get(subscriberId);
-					if (!session) return undefined;
+					if (!session || !isLive(engine, session)) return undefined;
 					const renderDelta = (deltas) => deltaText(engine, deltas);
 					const unseen = engine.drainDeltas(subscriberId);
 					const pending = session.pending.splice(0);
+					if (!Array.isArray(unseen)) unseen.baseline = await renderBaseline(engine, storage, unseen.baseline);
+					if (!isLive(engine, session)) return undefined;
 					const staged = stageDeltas({ staged: session.staged, unseen, pending, retryContext });
 					// A non-retry resync is delivered once but deliberately not staged.
 					session.staged = retryContext ? staged : null;
@@ -104,7 +138,7 @@ export function getProcessRegistry() {
 				},
 				commitSession(engine, subscriberId) {
 					const session = getState().liveSessions.get(engine)?.get(subscriberId);
-					if (session) session.staged = null;
+					if (session && isLive(engine, session)) session.staged = null;
 				},
 				/** First-writer-wins engine slot per canonical project cwd. */
 				engineFor(cwd, create) {
@@ -135,12 +169,28 @@ export function getProcessRegistry() {
 				/** Bind one spawned subagent id to its Kanban card role & epoch. */
 				bindAgent(agentId, binding) {
 					if (typeof agentId !== "string" || !agentId) return;
-					getState().agentBindings.set(agentId, binding);
+					const bindings = getState().agentBindings;
+					const previous = bindings.get(agentId);
+					if (previous === binding) return;
+					if (previous) {
+						this.unbindAgent(agentId, previous);
+						previous.onSuperseded?.();
+					}
+					bindings.set(agentId, binding);
 				},
 
-				unbindAgent(agentId) {
-					if (typeof agentId !== "string" || !agentId) return;
-					getState().agentBindings.delete(agentId);
+				detachAgentSession(binding) {
+					const session = getState().bindingSessions.get(binding);
+					if (session) this.unregisterSession(session.engine, session.subscriberId, session);
+				},
+
+				unbindAgent(agentId, expected) {
+					const state = getState();
+					const binding = state.agentBindings.get(agentId);
+					if (!binding || (expected && binding !== expected)) return;
+					binding.closed = true;
+					state.agentBindings.delete(agentId);
+					this.detachAgentSession(binding);
 				},
 
 				bindingOf(agentId) {

@@ -77,7 +77,6 @@ export function commitDispatches(state, dispatches, now) {
 		};
 		if (pick.stage === "devops") {
 			delete nextCard.pendingResume;
-			delete nextCard.pendingDevopsEdits;
 		}
 		launches.push({
 			card: cloneCard(nextCard),
@@ -85,7 +84,6 @@ export function commitDispatches(state, dispatches, now) {
 			priority: pick.priority,
 			epoch: nextEpoch,
 			pendingResume: card.pendingResume,
-			pendingDevopsEdits: card.pendingDevopsEdits,
 		});
 		return nextCard;
 	});

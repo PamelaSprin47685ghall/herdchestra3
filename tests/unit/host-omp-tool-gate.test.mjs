@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { installToolGate } from "../../host-omp/src/host/tool-gate.mjs";
 
-const inventory = ["todo", "bash", "eval", "task", "edit", "kanban_finish", "kanban_verdict"];
+const inventory = ["todo", "bash", "eval", "task", "edit", "goal", "kanban_verdict"];
 
 function start(role, { live = true } = {}) {
 	const handlers = new Map();
@@ -36,9 +36,9 @@ function start(role, { live = true } = {}) {
 }
 
 for (const [role, allowed, forbidden] of [
-	["devops", ["todo", "bash", "eval", "edit", "kanban_finish"], ["task", "kanban_verdict"]],
-	["qa", ["todo", "bash", "eval", "kanban_verdict"], ["task", "edit", "kanban_finish"]],
-	["steward", ["todo", "edit"], ["bash", "eval", "task", "kanban_finish", "kanban_verdict"]],
+	["devops", ["todo", "bash", "eval", "edit", "goal"], ["task", "kanban_verdict"]],
+	["qa", ["todo", "bash", "eval", "edit", "kanban_verdict"], ["task", "goal"]],
+	["steward", ["todo", "edit", "goal"], ["bash", "eval", "task", "kanban_verdict"]],
 ]) {
 	test(`${role} retains todo with its role blacklist and the correct activation path`, async () => {
 		const { handlers, ctx, pi, extensionSelections, sessionSelections } = start(role);
@@ -55,7 +55,7 @@ for (const [role, allowed, forbidden] of [
 test("task tool selection falls back to the extension API without a live session", async () => {
 	const { handlers, ctx, pi, extensionSelections, sessionSelections } = start("qa", { live: false });
 	await handlers.get("session_start")({}, ctx);
-	expect(pi.getActiveTools()).toEqual(["todo", "bash", "eval", "kanban_verdict"]);
+	expect(pi.getActiveTools()).toEqual(["todo", "bash", "eval", "edit", "kanban_verdict"]);
 	expect(extensionSelections).toEqual([pi.getActiveTools()]);
 	expect(sessionSelections).toEqual([]);
 });

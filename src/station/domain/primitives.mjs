@@ -64,9 +64,14 @@ export function summarizeTitle(text, maxLen = 72) {
 	return `${firstLine.slice(0, maxLen - 1)}…`;
 }
 
+function cloneDeliverables(item) {
+	return Object.fromEntries(["devopsDeliverable", "qaDeliverable"].filter((key) => item[key]).map((key) => [key, { ...item[key], siblings: [...(item[key].siblings ?? [])] }]));
+}
+
 export function cloneTriageItem(item) {
 	return {
 		...item,
+		...cloneDeliverables(item),
 		scope: Array.isArray(item.scope) ? [...item.scope] : [],
 	};
 }
@@ -74,14 +79,19 @@ export function cloneTriageItem(item) {
 export function cloneCard(card) {
 	return {
 		...card,
+		...cloneDeliverables(card),
+		...(card.devopsContextManifest ? { devopsContextManifest: { ...card.devopsContextManifest } } : {}),
+		...(card.qaContextManifest ? { qaContextManifest: { ...card.qaContextManifest } } : {}),
 		guards: Array.isArray(card.guards) ? [...card.guards] : [],
 		checks: Array.isArray(card.checks) ? [...card.checks] : [],
 		scope: Array.isArray(card.scope) ? [...card.scope] : [],
 		sourceTriageIds: Array.isArray(card.sourceTriageIds) ? [...card.sourceTriageIds] : [],
 		...(card.devopsSessionRef ? { devopsSessionRef: { ...card.devopsSessionRef } } : {}),
+		...(card.qaSessionRef ? { qaSessionRef: { ...card.qaSessionRef } } : {}),
+		...(card.qaChronicleCursor ? { qaChronicleCursor: { ...card.qaChronicleCursor } } : {}),
 		...(card.lastResurrection ? { lastResurrection: { ...card.lastResurrection } } : {}),
 		...(card.pendingResume ? { pendingResume: { ...card.pendingResume } } : {}),
-		...(card.pendingDevopsEdits ? { pendingDevopsEdits: structuredClone(card.pendingDevopsEdits) } : {}),
+		...(card.pendingFileChanges ? { pendingFileChanges: card.pendingFileChanges.map((change) => ({ ...change })) } : {}),
 		...(card.contextUsage ? { contextUsage: { ...card.contextUsage } } : {}),
 	};
 }

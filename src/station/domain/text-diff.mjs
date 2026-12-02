@@ -17,10 +17,10 @@ function range(start, count) {
 	return count === 1 ? `${start}` : `${count ? start : start - 1},${count}`;
 }
 
-export function formatTextChange(before, after) {
+export function formatTextChange(before, after, forceDiff = false) {
 	if (before === after) return null;
 	if (typeof before !== "string" || typeof after !== "string") return after ?? null;
-	if (!before.includes("\n") && !after.includes("\n") && Math.max(before.length, after.length) <= 160) return after;
+	if (!forceDiff && !before.includes("\n") && !after.includes("\n") && Math.max(before.length, after.length) <= 160) return after;
 	const a = lines(before), b = lines(after);
 	let prefix = 0;
 	while (prefix < a.length && prefix < b.length && same(a[prefix], b[prefix])) prefix++;
@@ -79,6 +79,13 @@ export function formatTextChange(before, after) {
 	return out.join("\n");
 }
 
-export function formatChanges(changes) {
-	return Object.fromEntries(Object.entries(changes).map(([key, change]) => [key, change && typeof change === "object" && !Array.isArray(change) && "before" in change && "after" in change ? formatTextChange(typeof change.before === "string" || typeof change.after === "string" ? change.before ?? "" : change.before, typeof change.before === "string" || typeof change.after === "string" ? change.after ?? "" : change.after) : change]));
+export function formatFileChange(path, before, after) {
+	if (before === after) return null;
+	let diff;
+	if ((before?.length ?? 0) + (after?.length ?? 0) <= 64 * 1024 && typeof before?.bytes !== "number" && typeof after?.bytes !== "number") {
+		diff = formatTextChange(before ?? "", after ?? "", true);
+	}
+	const length = (value) => value?.bytes ?? value?.length ?? 0;
+	diff ??= `${before == null ? "Created" : after == null ? "Removed" : "Modified"} (${length(before)} → ${length(after)}); read the file for content.`;
+	return { path, diff: diff.length > 1800 ? diff.slice(0, 1800) + "\n… [patch truncated]" : diff };
 }
