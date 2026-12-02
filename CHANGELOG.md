@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.1.2
+
+- Render long-text Kanban card changes as unified diff patches in board deltas and resume prompts.
+
 ## 3.1.1
 
 - Refined Ticket Station boundaries across the core, OMP host, and web UI while preserving existing interfaces.
