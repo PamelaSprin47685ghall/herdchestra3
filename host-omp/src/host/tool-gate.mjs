@@ -138,7 +138,7 @@ export function installToolGate({ pi, roleOf, writeQueue, protocolFor, onAgent, 
 			if (checkContract && role === "devops") {
 				const activeTools = new Set(session?.getEnabledToolNames?.() ?? pi.getActiveTools?.());
 				const tools = pi.getAllTools().filter(({ name }) => activeTools.has(name));
-				onDevOpsContract?.(ctx, tools, session);
+				await onDevOpsContract?.(ctx, tools, session);
 			}
 			return instrumented;
 		} catch (error) {
@@ -148,7 +148,7 @@ export function installToolGate({ pi, roleOf, writeQueue, protocolFor, onAgent, 
 		}
 	}
 
-	pi.on("session_start", async (_event, ctx) => { await syncRoleTools(ctx); });
+	pi.on("session_start", async (_event, ctx) => { await syncRoleTools(ctx, true); });
 	pi.on("before_agent_start", async (_event, ctx) => { await syncRoleTools(ctx, true); });
 	pi.on("tool_call", async (event, ctx) => {
 		const { role } = roleOf(ctx);

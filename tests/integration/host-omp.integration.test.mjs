@@ -151,7 +151,7 @@ function makeRootCtx(cwd, { hasUI = false } = {}) {
 		},
 		session: {
 			getToolByName: () => undefined,
-			goalRuntime: { buildContinuationPrompt() {} },
+			goalRuntime: { async dropGoal() {}, async createGoal() {}, buildContinuationPrompt() {} },
 			asyncJobManager: {
 				register(type, label, run) {
 					const id = `job-${nextJob++}`;

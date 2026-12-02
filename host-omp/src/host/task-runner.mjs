@@ -49,6 +49,7 @@ export function createTaskRunner({
 	pi,
 	registry,
 	getRootContext,
+	getMaxGoalNudges = () => 2,
 	runSubprocessOverride = null,
 	runtime = pi?.pi,
 	extensionPath = MAIN_EXTENSION_PATH,
@@ -56,6 +57,14 @@ export function createTaskRunner({
 	onUsage = null,
 }) {
 	let launchSeq = 0;
+
+	async function armGoal(session, objective) {
+		const goal = session?.goalRuntime;
+		if (!goal?.createGoal || !goal?.dropGoal || !goal?.buildContinuationPrompt) throw new Error("OMP task goal runtime unavailable");
+		await goal.dropGoal();
+		await goal.createGoal({ objective });
+		return goal;
+	}
 
 	async function run(spec) {
 		const runner = runSubprocessOverride ?? (await resolveRunSubprocess(pi));
@@ -112,6 +121,8 @@ export function createTaskRunner({
 		let lastUsage;
 		let checkpointRef;
 		let contractVerified = false;
+		let goal;
+		let goalError;
 		let key;
 		let resumeController;
 		const ref = spec.sessionRef;
@@ -123,7 +134,11 @@ export function createTaskRunner({
 			onTerminal,
 			get preserveTools() { return spec.role === "devops" && Boolean(runtime?.AgentRegistry); },
 			get resuming() { return resuming; },
-			onContract(tools, session) {
+			async onContract(tools, session) {
+				if (devops && !goal && !goalError) {
+					try { goal = await armGoal(session, resuming ? `${spec.prompt}\n\n${spec.resumePrompt}` : spec.prompt); }
+					catch (error) { goalError = error; runController.abort("KANBAN_GOAL_UNAVAILABLE"); }
+				}
 				observedContract = toolFingerprint(tools);
 				// OMP 19.4.1 reports unset effort on spawn and restores it as "off".
 				const effort = session?.configuredThinkingLevel?.() ?? "off";
@@ -237,6 +252,7 @@ export function createTaskRunner({
 						// Live `idle` sessions skip cold revival (`replayRevivedAgentStart`), so validate the contract up front.
 						contractVerified = liveContractMatches(ref, registered.session);
 						if (!contractVerified) throw new Error("DevOps live session contract drifted.");
+						goal = await armGoal(registered.session, `${spec.prompt}\n\n${spec.resumePrompt}`);
 					}
 					singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, signal: AbortSignal.any([runController.signal, resumeController.signal]), get message() {
 						// OMP reads the message after reviving the session and replaying its start hooks.
@@ -253,6 +269,7 @@ export function createTaskRunner({
 				resuming = false;
 			}
 			if (!sessionResumed && !terminalCommitted && !runController.signal.aborted) {
+				if (goal) { await goal.dropGoal(); goal = undefined; }
 				observedContract = undefined;
 				lastUsage = undefined;
 				if (artifactsDir) {
@@ -264,6 +281,19 @@ export function createTaskRunner({
 					await archiveSession(sessionFile);
 				}
 				singleResult = await runner(subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId, sessionFile, devops }));
+			}
+
+			if (goalError) throw goalError;
+			if (devops && !goal && !terminalCommitted && !runController.signal.aborted) throw new Error("DevOps task started without an OMP goal runtime");
+			for (let n = 0; devops && goal && n < getMaxGoalNudges() && !terminalCommitted && !runController.signal.aborted && singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted; n++) {
+				let message = goal.buildContinuationPrompt();
+				if (!message) {
+					goal = await armGoal({ goalRuntime: goal }, sessionResumed ? `${spec.prompt}\n\n${spec.resumePrompt}` : spec.prompt);
+					message = goal.buildContinuationPrompt();
+				}
+				if (!message) throw new Error("OMP task goal continuation prompt unavailable");
+				if (typeof runtime?.runSubagentFollowUpTurn !== "function") throw new Error("OMP task goal continuation unavailable");
+				singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, message });
 			}
 
 			const { output: outputText, rawError } = nativeResultDetails(singleResult, terminalCommitted);
@@ -345,6 +375,10 @@ export function createTaskRunner({
 				...(devops ? { sessionResumed } : {}),
 			};
 		} finally {
+			if (goal) {
+				try { await goal.dropGoal(); }
+				catch (error) { record("task-runner", error, { cardId: spec.cardId, phase: "goal-disarm" }); }
+			}
 			registry.unbindAgent(agentId);
 			if (spec.signal && typeof spec.signal.removeEventListener === "function") {
 				spec.signal.removeEventListener("abort", onExternalAbort);

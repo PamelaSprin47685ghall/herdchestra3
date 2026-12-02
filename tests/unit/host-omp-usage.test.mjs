@@ -109,13 +109,15 @@ describe("queue clear", () => {
 
 describe("task runner forwarding", () => {
 	function runner(result, onUsage) {
-		const registry = { bindAgent() {}, unbindAgent() {} };
+		let binding;
+		const registry = { bindAgent(_id, next) { binding = next; }, unbindAgent() {} };
 		return createTaskRunner({
 			pi: {},
 			registry,
 			getRootContext: () => null,
 			runSubprocessOverride: async (opts) => {
 				opts.onProgress({ tokens: 1234 });
+				binding.onTerminal();
 				return { exitCode: 0, output: "ok", ...result };
 			},
 			onUsage,
@@ -148,13 +150,15 @@ describe("task runner forwarding", () => {
 
 	test("maps resolvedModel (real OMP) or model, and never forwards timeoutMs", async () => {
 		const seen = [];
+		let binding;
 		const make = (result) =>
 			createTaskRunner({
 				pi: {},
-				registry: { bindAgent() {}, unbindAgent() {} },
+				registry: { bindAgent(_id, next) { binding = next; }, unbindAgent() {} },
 				getRootContext: () => null,
 				runSubprocessOverride: async (opts) => {
 					seen.push(opts);
+					binding.onTerminal();
 					return { exitCode: 0, output: "ok", ...result };
 				},
 			});

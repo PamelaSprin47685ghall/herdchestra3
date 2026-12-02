@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTaskRunner } from "../../host-omp/src/host/task-runner.mjs";
 
+const fakeGoal = () => ({ objective: undefined, async dropGoal() { this.objective = undefined; }, async createGoal({ objective }) { this.objective = objective; }, buildContinuationPrompt() {} });
 const dirs = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map((cwd) => rm(cwd, { force: true, recursive: true }))); });
 
@@ -20,12 +21,14 @@ async function harness({ configuredThinkingLevel = () => "low", resolvedThinking
 		VERSION: "19.4.1",
 		async runSubagentFollowUpTurn(input) {
 			calls.push({ resume: input.message, id: input.id });
+			bindings.get(input.id).onTerminal();
 			return { exitCode: 0, output: "continued", resolvedModel: "p/m:low", resolvedThinkingLevel: "low" };
 		},
 	};
-	const live = { model: { provider: "p", id: "m" }, configuredThinkingLevel };
+	const live = { goalRuntime: fakeGoal(), model: { provider: "p", id: "m" }, configuredThinkingLevel };
 	const runSubprocessOverride = async (input) => {
-		bindings.get(input.id).onContract(tools, live);
+		await bindings.get(input.id).onContract(tools, live);
+		bindings.get(input.id).onTerminal();
 		const file = join(input.artifactsDir, `${input.id}.jsonl`);
 		await writeFile(file, input.task, { flag: "wx" });
 		calls.push({ fresh: input.task, id: input.id, file, parent: input.sessionFile, parentAgentId: input.parentAgentId, root: input.rootSessionId, keepAlive: input.keepAlive, detached: input.detached });
@@ -68,6 +71,7 @@ test("live idle DevOps session validates contract directly on follow-up and rele
 	};
 	let liveTools = [...tools];
 	const liveSession = {
+		goalRuntime: fakeGoal(),
 		model: { provider: "p", id: "m" },
 		configuredThinkingLevel: () => "low",
 		getEnabledToolNames: () => liveTools.map((t) => t.name),
@@ -87,12 +91,15 @@ test("live idle DevOps session validates contract directly on follow-up and rele
 			}),
 		},
 		async runSubagentFollowUpTurn(input) {
+			expect(liveSession.goalRuntime.objective).toBe("full\n\nfollow up");
 			calls.push({ resume: input.message, id: input.id });
+			bindings.get(input.id).onTerminal();
 			return { exitCode: 0, output: "continued" };
 		},
 	};
 	const runSubprocessOverride = async (input) => {
-		bindings.get(input.id).onContract(tools, liveSession);
+		await bindings.get(input.id).onContract(tools, liveSession);
+		bindings.get(input.id).onTerminal();
 		const file = join(input.artifactsDir, `${input.id}.jsonl`);
 		await writeFile(file, input.task, { flag: "wx" });
 		regEntries.set(input.id, { id: input.id, sessionFile: file, status: "idle", session: liveSession });
@@ -125,8 +132,9 @@ test.each(["off", null, "low"])("cold revival reported as off with a checkpoint 
 	expect(first.sessionRef.effort).toBe("off");
 	next.sessionRef = { ...first.sessionRef, effort: savedEffort };
 	runtime.runSubagentFollowUpTurn = async (input) => {
-		bindings.get(input.id).onContract(tools, { ...live, configuredThinkingLevel: () => "off" });
+		await bindings.get(input.id).onContract(tools, { ...live, configuredThinkingLevel: () => "off" });
 		calls.push({ resume: input.message });
+		bindings.get(input.id).onTerminal();
 		return { exitCode: 0, output: "continued" };
 	};
 	const result = await runner.run(next);
@@ -153,7 +161,7 @@ test.each(["missing file", "model change", "effort change", "schema change", "re
 test("cold-revived schema drift blocks reading the compact message and uses the full contract", async () => {
 	const { calls, bindings, tools, live, runtime, runner, first, next } = await harness();
 	runtime.runSubagentFollowUpTurn = async (input) => {
-		bindings.get(input.id).onContract([...tools, { name: "unexpected", parameters: {} }], live);
+		await bindings.get(input.id).onContract([...tools, { name: "unexpected", parameters: {} }], live);
 		calls.push({ resume: input.message });
 	};
 	next.prompt = "updated full contract";

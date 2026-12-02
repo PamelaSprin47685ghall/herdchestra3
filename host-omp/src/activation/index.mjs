@@ -62,6 +62,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		pi,
 		registry,
 		getRootContext,
+		getMaxGoalNudges: () => engine.station.snapshot().limits.maxNudges,
 		runSubprocessOverride: options.runSubprocess ?? null,
 		extensionPath: options.extensionPath,
 		onUsage(event) {
@@ -163,7 +164,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 			registerSession(ctx, ensureEngine(ctx?.cwd ?? initialCwd)).agent = agent;
 		},
 		onDevOpsContract(ctx, tools, session) {
-			roleOf(ctx).onContract?.(tools, session);
+			return roleOf(ctx).onContract?.(tools, session);
 		},
 	});
 
