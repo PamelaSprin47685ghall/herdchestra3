@@ -2,6 +2,12 @@
 
 import { emittedDetails, formatResult, requireRole, resolveIdentity, terminalDetails, toolText } from "../station/domain/tool-policy.mjs";
 
+const baseRevision = {
+	type: "integer",
+	minimum: 0,
+	description: "After a live contract edit, supply the @board number from reading your card and reassessing its instructions.",
+};
+
 export function createToolCatalog({ station, host }) {
 	const triageApply = {
 		name: "kanban_triage_apply",
@@ -176,6 +182,7 @@ export function createToolCatalog({ station, host }) {
 			additionalProperties: false,
 			required: ["status", "report"],
 			properties: {
+				baseRevision,
 				status: {
 					type: "string",
 					enum: ["done", "yield"],
@@ -207,6 +214,7 @@ export function createToolCatalog({ station, host }) {
 			additionalProperties: false,
 			required: ["decision", "report"],
 			properties: {
+				baseRevision,
 				decision: {
 					type: "string",
 					enum: ["APPROVE", "REVISE", "ESCALATE"],

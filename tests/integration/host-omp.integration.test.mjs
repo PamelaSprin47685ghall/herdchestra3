@@ -437,6 +437,12 @@ describe("host-omp integration", () => {
 		expect(two.child.wakeMessages).toEqual([]);
 		expect(text(await execute(two.child, two.ctx, "read", { path: uri }))).toBe("First revision");
 
+		// sendUserMessage has queued the delta, but DevOps is still acting on its old turn.
+		const stale = await execute(one.child, one.ctx, "kanban_finish", { status: "yield", report: "Blocked on the initial mission" });
+		expect(stale.details.code).toBe("CONTRACT_CHANGED");
+		expect(runs.find(({ opts }) => opts.id === one.ctx.agent.id).opts.signal.aborted).toBe(false);
+		expect(wired.engine.station.snapshot().triage).toHaveLength(0);
+
 		const proposal = await execute(one.child, one.ctx, "kanban_propose", { items: [{ title: "Request another revision", body: "Please amend the mission." }] });
 		const sideId = text(proposal).slice("side:".length);
 		expect(JSON.stringify(proposal)).not.toContain("amend the mission");
