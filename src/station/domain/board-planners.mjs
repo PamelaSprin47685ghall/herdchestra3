@@ -1,3 +1,4 @@
+import { formatTextChange } from "./text-diff.mjs";
 import { failure, ok } from "./primitives.mjs";
 import { parseKanbanUri, parseKanbanWrite, renderKanbanDocument } from "./kanban-document.mjs";
 import { buildDevOpsPrompt, buildDevOpsResumePrompt, buildQaPrompt } from "./prompts.mjs";
@@ -93,8 +94,9 @@ export function planDelta(previous, state) {
 		for (const key of new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})])) {
 			if (key === "pendingDevopsEdits" || key === "pendingResume" || key === "devopsSessionRef" || key === "lastResurrection" || key === "presented") continue;
 			if (JSON.stringify(a?.[key]) !== JSON.stringify(b?.[key])) {
-				const value = b?.[key];
-				changes[key] = !a || !b ? true : typeof value === "string" ? value.slice(0, 160) : Array.isArray(value) ? `${value.length} items` : value ?? null;
+				const value = b?.[key], prior = a?.[key];
+				const text = (typeof value === "string" && (typeof prior === "string" || prior == null)) || (typeof prior === "string" && value == null);
+				changes[key] = !a || !b ? true : text ? formatTextChange(prior ?? "", value ?? "") : typeof value === "string" ? value.slice(0, 160) : Array.isArray(value) ? `${value.length} items` : value ?? null;
 			}
 		}
 		if (Object.keys(changes).length) events.push({ id, op: !a ? "created" : !b ? "removed" : "updated", changes });

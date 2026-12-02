@@ -1,3 +1,6 @@
+import { formatChanges } from "./text-diff.mjs";
+import { renderYamlView } from "./yaml-view.mjs";
+
 // Compact prompt compilers for Steward, DevOps, and QA.
 //
 // Targets < 2k total fixed prompt overhead across roles while keeping Guarded
@@ -132,7 +135,7 @@ export function buildDevOpsResumePrompt(id, pending, edits) {
 		if (pending.instructions) lines.push(`Instructions: ${pending.instructions}`);
 	}
 	if (pending.kind === "recovery") lines.push("Resume after interrupted execution; check what remains before proceeding.");
-	if (edits && Object.keys(edits).length) lines.push(`Card edits (exact before/after): ${JSON.stringify(edits)}`);
+	if (edits && Object.keys(edits).length) lines.push(`Card edits:\n${renderYamlView(formatChanges(edits))}`);
 	return lines.join("\n");
 }
 

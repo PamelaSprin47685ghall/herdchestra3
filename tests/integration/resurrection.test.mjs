@@ -47,7 +47,8 @@ test("resurrect aborts active QA, fences stale results, and forwards exact edits
 	expect(follow.sessionRef).toEqual(ref);
 	expect(follow.resumePrompt).toContain("Recheck the edge");
 	expect(follow.resumePrompt).toContain("Add the boundary constraint");
-	expect(JSON.parse(follow.resumePrompt.split("(exact before/after): ")[1])).toEqual({ mission: { before: "Old mission", after: "New mission" }, estimatedMinutes: { before: null, after: 3 } });
+	expect(follow.resumePrompt).toContain('mission: New mission');
+	expect(follow.resumePrompt).toContain('estimatedMinutes: 3');
 	expect(follow.prompt).toContain("## Mission\nNew mission");
 	expect(follow.prompt).toContain("Add the boundary constraint");
 	expect(station.cardView(id).card.pendingDevopsEdits).toBeUndefined();
@@ -108,7 +109,7 @@ test("paused resurrection preserves its budget, instructions, and edit journal t
 	expect(restored.station.snapshot().resurrectionsThisTurn).toBe(1);
 	expect(restored.station.cardView(id).card).toMatchObject({ resurrectCount: 1, lastResurrection: { reason: "Follow up" }, pendingResume: { instructions: "Confirm rollback" }, pendingDevopsEdits: { mission: { before: "Old mission", after: "Final mission" } } });
 	restored.station.onPauseToggle("resume");
-	expect(restored.launches[0].resumePrompt).toContain('"mission":{"before":"Old mission","after":"Final mission"}');
+	expect(restored.launches[0].resumePrompt).toContain('mission: Final mission');
 	expect(restored.launches[0].resumePrompt).toContain("Confirm rollback");
 	expect(restored.station.cardView(id).card.pendingResume).toBeUndefined();
 });
