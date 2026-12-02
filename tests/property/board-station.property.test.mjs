@@ -235,15 +235,17 @@ describe("Resurrection", () => {
 	test("requeues every source column without changing history and fences departed epochs", () => {
 		fc.assert(fc.property(fc.nat(), fc.string(), (epoch, report) => {
 			const initial = beginUserTurn(createInitialBoardState()).nextState;
-			const state = applyTriageFlatMap(initial, { emit: [makeCardInput()] }).nextState;
+			const state = applyTriageFlatMap(initial, { emit: [makeCardInput()], now: 100 }).nextState;
+			expect(state.cards[0].createdAt).toBe(100);
 			for (const column of ALL_CARD_COLUMNS) {
 				const card = { ...state.cards[0], column, epoch, report, devopsReport: report, lastFeedback: report, startedAt: 1, finishedAt: column === "todo" ? null : 10, contextUsage: { tokens: 200 }, devopsSessionRef: { agentId: "saved" } };
 				const source = { ...state, cards: [card], steward: { ...state.steward, awaitingUser: true, wakeNudgeStreak: 1 } };
-				const res = resurrectCard(source, { id: card.id, reason: "continue" });
+				const res = resurrectCard(source, { id: card.id, reason: "continue", now: 200 });
+				if (column !== "todo") expect(res.card.updatedAt).toBe(200);
 				expect(res.card).toMatchObject({ column: "todo", epoch: epoch + Number(column !== "todo"), report, devopsReport: report, lastFeedback: report, startedAt: 1, finishedAt: null, contextUsage: card.contextUsage, devopsSessionRef: card.devopsSessionRef });
 				expect(res.nextState.triage).toEqual(source.triage);
 				expect(res.nextState.steward).toMatchObject({ awaitingUser: false, wakeNudgeStreak: 0 });
-				if (column === "todo") expect(resurrectCard(source, { id: card.id, reason: "continue", hasSlot: true }).card.epoch).toBe(epoch + 1);
+				if (column === "todo") expect(resurrectCard(source, { id: card.id, reason: "continue", hasSlot: true, now: 200 }).card.epoch).toBe(epoch + 1);
 				expect(res.nextState.resurrectionsThisTurn).toBe(1);
 			}
 		}));
@@ -582,7 +584,8 @@ describe("Crash recovery & usage-limit circuit breaker", () => {
 		const legacy = JSON.parse(h.station.serializedBoard());
 		legacy.limits.cardTimeoutMs = 900000;
 		const serialized = JSON.stringify(legacy);
-		const parsed = deserializeBoard(serialized);
+		const parsed = deserializeBoard(serialized, { now: 12345 });
+		expect(parsed.state.cards.find((card) => card.id === c1.id).updatedAt).toBe(12345);
 		expect(parsed.ok).toBe(true);
 		expect(parsed.state.limits).not.toHaveProperty("cardTimeoutMs");
 		expect(parsed.recoveredCardIds.sort()).toEqual([c1.id, c2.id].sort());

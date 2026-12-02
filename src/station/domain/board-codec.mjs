@@ -59,7 +59,7 @@ function posSeq(value, fallback = 1) {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : fallback;
 }
 
-export function deserializeBoard(raw, { limitsOverride = null, now = Date.now() } = {}) {
+export function deserializeBoard(raw, { limitsOverride = null, now } = {}) {
 	let parsed = raw;
 	if (typeof raw === "string") {
 		try {

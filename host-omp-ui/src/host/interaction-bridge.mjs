@@ -1,25 +1,50 @@
-// Web ↔ TUI dialog bridge: one pending-interaction ledger, abort-safe and
-// idempotent. Every station call is best-effort; a missing station must not
-// break the dialog path.
+// Web ↔ TUI dialog bridge: the browser half of the dialog race.
+//
+// The station owns the interaction ledger (which dialogs are open). This module
+// owns the complementary fact: which browser promises are waiting, and how each
+// is released. Every path — answer, host rejection, abort, terminal cancel —
+// takes the request out of the table exactly once. Station calls are
+// best-effort: a broken station must not break the dialog path.
+
 import {
 	buildDefaultFormData,
 	parseAskHtmlForm,
-} from "../../station/domain/html-form-parser.mjs";
-import {
-	approvalAnswer,
-	askDialogAnswer,
-	confirmAnswer,
-	dialogPayload,
-	editorAnswer,
-	formAnswer,
-	recordOf,
-	selectAnswer,
-	textOf,
-} from "./dialog-protocol.mjs";
+} from "../station/domain/html-form-parser.mjs";
+import { dialogPayload, recordOf, textOf } from "./tickets/dialog-protocol.mjs";
+import { answerFor } from "./tickets/interaction-answer.mjs";
+import { createPendingRequests } from "./tickets/pending-requests.mjs";
+
+// A form dialog carries the parsed form itself; a parse failure still opens a
+// (validating) dialog so the browser can show the problem instead of hanging.
+function formRequest(kind, args) {
+	try {
+		const form = parseAskHtmlForm(String(args?.[0] ?? ""));
+		return {
+			form,
+			formError: null,
+			payload: {
+				title: "表单",
+				form: { contexts: form.contexts, fields: form.fields, defaults: buildDefaultFormData(form) },
+			},
+		};
+	} catch (error) {
+		return {
+			form: null,
+			formError: error,
+			payload: { title: "表单", form: { contexts: [], fields: [], defaults: {} } },
+		};
+	}
+}
+
+function dialogRequest(kind, args) {
+	if (kind === "formDialog") return formRequest(kind, args);
+	const payload = dialogPayload(kind, args);
+	return { form: null, formError: null, payload };
+}
 
 export function createUiBridge({ station, getServer } = {}) {
-	const pending = new Map();
-	let sequence = 0;
+	const requests = createPendingRequests();
+
 	// Every station call is best-effort; a broken station must not break the
 	// dialog ledger.
 	const closeQuietly = (id) => {
@@ -36,51 +61,24 @@ export function createUiBridge({ station, getServer } = {}) {
 			// Detaching a finished abort listener is best-effort.
 		}
 	};
-	// Every path that settles or rejects an entry first takes it out of the
-	// ledger and releases its abort listener.
-	const releaseEntry = (id, entry) => {
-		pending.delete(id);
-		detachQuietly(entry);
-	};
-	// Abort is always the same sequence: leave the ledger, close the host
+	// Abort is always the same sequence: leave the table, close the host
 	// interaction, reject the entry. An entry already gone is a no-op.
-	const abortPending = (id) => {
-		const entry = pending.get(id);
+	const abort = (id) => {
+		const entry = requests.take(id);
 		if (!entry) return;
-		pending.delete(id);
 		closeQuietly(id);
 		entry.reject(new Error("interaction aborted"));
 	};
+
 	return {
 		hasClient() {
 			return (getServer()?.clientCount ?? 0) > 0;
 		},
+
 		request(kind, args, { signal } = {}) {
-			const requestId = `i${++sequence}`;
-			let form = null;
-			let formError = null;
-			let payload;
-			if (kind === "formDialog") {
-				try {
-					form = parseAskHtmlForm(String(args?.[0] ?? ""));
-					payload = {
-						title: "表单",
-						form: {
-							contexts: form.contexts,
-							fields: form.fields,
-							defaults: buildDefaultFormData(form),
-						},
-					};
-				} catch (error) {
-					form = null;
-					formError = error;
-					payload = { title: "表单", form: { contexts: [], fields: [], defaults: {} } };
-				}
-			} else {
-				payload = dialogPayload(kind, args);
-			}
 			return new Promise((resolve, reject) => {
-				const entry = {
+				const { form, formError, payload } = dialogRequest(kind, args);
+				const requestId = requests.add({
 					resolve,
 					reject,
 					kind,
@@ -90,8 +88,7 @@ export function createUiBridge({ station, getServer } = {}) {
 					options: payload?.options ?? [],
 					prompt: kind === "approve" ? recordOf(args?.[0]) ?? {} : null,
 					detachAbort: null,
-				};
-				pending.set(requestId, entry);
+				});
 				let opened;
 				try {
 					opened = station?.openInteraction?.({ id: requestId, kind, payload }) ?? { ok: true };
@@ -99,51 +96,38 @@ export function createUiBridge({ station, getServer } = {}) {
 					opened = { ok: true };
 				}
 				if (opened?.ok === false) {
-					pending.delete(requestId);
+					requests.take(requestId);
 					reject(new Error(`interaction not opened: ${opened.code ?? "unknown"}`));
 					return;
 				}
 				if (signal?.aborted) {
-					abortPending(requestId);
+					abort(requestId);
 					return;
 				}
 				if (signal?.addEventListener) {
-					const onAbort = () => abortPending(requestId);
+					const onAbort = () => abort(requestId);
 					signal.addEventListener("abort", onAbort, { once: true });
-					entry.detachAbort = () => signal.removeEventListener?.("abort", onAbort);
+					const entry = requests.get(requestId);
+					if (entry) entry.detachAbort = () => signal.removeEventListener?.("abort", onAbort);
 				}
 			});
 		},
+
 		kindOf(requestId) {
-			return pending.get(requestId)?.kind;
+			return requests.get(requestId)?.kind;
 		},
+
 		resolve(requestId, payload) {
-			const entry = pending.get(requestId);
+			const entry = requests.get(requestId);
 			if (!entry) return { ok: false, code: "not_found" };
-			const input = recordOf(payload) ?? {};
-			const settle = (value) => {
-				releaseEntry(requestId, entry);
-				entry.resolve(value);
-				return { ok: true, kind: entry.kind, value };
-			};
-			if (input.cancelled === true) {
-				const value = entry.kind === "approve" ? "deny" : entry.kind === "confirm" ? false : undefined;
-				return settle(value);
-			}
-			if (entry.kind === "formDialog") {
-				const result = formAnswer(entry, input);
-				return result.ok ? settle(result.value) : result;
-			}
-			if (entry.kind === "askDialog") return settle(askDialogAnswer(entry, input));
-			if (entry.kind === "approve") return settle(approvalAnswer(entry.prompt, input.value ?? input.choice));
-			if (entry.kind === "confirm") return settle(confirmAnswer(input));
-			if (entry.kind === "select") return settle(selectAnswer(entry, input));
-			if (entry.kind === "input" || entry.kind === "editor") return settle(editorAnswer(input));
-			if (entry.kind === "plan_review") {
-				return settle({ choice: input.choice, input: input.input });
-			}
-			return settle(input.value);
+			const answer = answerFor(entry, payload);
+			if (!answer.ok) return answer;
+			requests.take(requestId);
+			detachQuietly(entry);
+			entry.resolve(answer.value);
+			return { ok: true, kind: entry.kind, value: answer.value };
 		},
+
 		draft(input) {
 			try {
 				station?.onTuiDraftChanged?.(input);
@@ -151,6 +135,7 @@ export function createUiBridge({ station, getServer } = {}) {
 				// Draft mirroring is best-effort.
 			}
 		},
+
 		completion(input) {
 			try {
 				station?.onTuiCompletionChanged?.(input);
@@ -158,6 +143,7 @@ export function createUiBridge({ station, getServer } = {}) {
 				// Completion mirroring is best-effort.
 			}
 		},
+
 		mirror(name, args) {
 			try {
 				if (name === "notify") station?.onNotify?.(args?.[0], args?.[1]);
@@ -181,24 +167,22 @@ export function createUiBridge({ station, getServer } = {}) {
 				// Mirroring is best-effort.
 			}
 		},
+
 		reject(requestId, error) {
-			const entry = pending.get(requestId);
+			const entry = requests.take(requestId);
 			if (!entry) return false;
-			releaseEntry(requestId, entry);
+			detachQuietly(entry);
 			entry.reject(error ?? new Error("interaction cancelled"));
 			return true;
 		},
+
 		cancel(requestId) {
-			const targets = requestId ? [[requestId, pending.get(requestId)]] : [...pending];
-			for (const [id, entry] of targets) {
+			const targets = requestId ? [requestId] : requests.ids();
+			for (const id of targets) {
+				const entry = requests.take(id);
 				if (!entry) continue;
-				pending.delete(id);
-				try {
-					entry.detachAbort?.();
-					station?.closeInteraction?.(id);
-				} catch {
-					// Closing is best-effort.
-				}
+				detachQuietly(entry);
+				closeQuietly(id);
 				entry.reject(new Error("interaction cancelled by the terminal"));
 			}
 		},

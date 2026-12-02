@@ -1,7 +1,9 @@
-// Host-side session launch orchestration. This module owns the tmux spawn,
-// the launch-context lifecycle, session catalog wiring, station hydration,
-// the bootstrap snapshot, the host shutdown adapter, and the surface watcher.
-// The composition root only instantiates and binds these pieces.
+// Host-side session launch orchestration. This module owns the tmux spawn, the
+// launch-context lifecycle, the session catalog reader, and the one start
+// ticket that brings the manager runtime up. Snapshot/envelope shapes live in
+// `session-snapshot.mjs`, the shutdown adapter in `shutdown-handler.mjs`, and
+// the surface watcher in `surface-watcher.mjs`.
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { scanMachineSessions } from "../manager/machine-catalog.mjs";
@@ -16,7 +18,9 @@ import {
 	removeLaunchContext,
 } from "./launch-context.mjs";
 import { executeTmuxLaunch } from "./tmux-launch.mjs";
-import { attachSurfaceWatcher, getLastCapture, loadTuiModules } from "./tui-fence.mjs";
+import { createBootstrapSnapshot, hydrateStation } from "./session-snapshot.mjs";
+import { createShutdownHandler } from "./shutdown-handler.mjs";
+import { ensureSurfaceWatcher } from "./surface-watcher.mjs";
 
 function launchContextDirectory() {
 	return join(process.env.XDG_RUNTIME_DIR || join(homedir(), ".omp", "run"), "herd-omp-ui", "launch");
@@ -26,6 +30,12 @@ function resolveOmpPath(env) {
 	const ompPath = env.ompPath ?? Bun.which("omp");
 	if (!ompPath) throw new Error("Cannot find the omp executable in PATH");
 	return ompPath;
+}
+
+// The login shell is an ambient host fact; it is read here, at the host
+// boundary, and handed to the pure launch builders explicitly.
+function resolveShell(env) {
+	return env.shell ?? process.env.SHELL ?? "/bin/sh";
 }
 
 function createTmuxRunner() {
@@ -49,8 +59,8 @@ function createLaunch({ env, port, token, record }) {
 		try {
 			const ompPath = resolveOmpPath(env);
 			const spec = session
-				? buildResumeLaunch({ session, ompPath, launchId: plan.launchId, contextPath: path })
-				: buildNewLaunch({ cwd: plan.cwd, ompPath, launchId: plan.launchId, contextPath: path });
+				? buildResumeLaunch({ session, ompPath, shell: resolveShell(env), launchId: plan.launchId, contextPath: path })
+				: buildNewLaunch({ cwd: plan.cwd, ompPath, shell: resolveShell(env), launchId: plan.launchId, contextPath: path });
 			const run = createTmuxRunner();
 			const hasSession = async (name) => {
 				const result = await run("tmux", ["list-sessions", "-F", "#{session_name}"]);
@@ -112,87 +122,11 @@ export async function createSessionHost({ env, ctx, record }) {
 	const listSessions = createListSessions({ ctx, record });
 	const sessionService = createSessionService({
 		loadSessions: listSessions,
-		buildNewPlan: ({ cwd }) => buildNewLaunch({ cwd, ompPath: resolveOmpPath(env) }),
-		buildPlan: (session) => buildResumeLaunch({ session, ompPath: resolveOmpPath(env) }),
+		buildNewPlan: ({ cwd }) => buildNewLaunch({ cwd, ompPath: resolveOmpPath(env), shell: resolveShell(env), launchId: randomUUID() }),
+		buildPlan: (session) => buildResumeLaunch({ session, ompPath: resolveOmpPath(env), shell: resolveShell(env), launchId: randomUUID() }),
 		launch: createLaunch({ env, port, token, record }),
 	});
 	return { token, port, staticDir, listSessions, sessionService };
-}
-
-export async function hydrateStation(station, adapter, ctx) {
-	station.onSessionHydrate?.(adapter.sessionInfo(), adapter.branch());
-	station.onUsageUpdate?.(adapter.contextUsage() ?? adapter.usage());
-	station.onMetaUpdate?.({
-		model: adapter.currentModel(),
-		thinkingLevel: adapter.thinkingLevel(),
-		thinkingLevels: adapter.thinkingLevels(),
-		modes: adapter.modes(),
-	});
-	station.onModelsUpdate?.(adapter.models());
-	station.onSessionsUpdate?.(await adapter.listProjectSessions(ctx.cwd));
-}
-
-// What a session switch hands the browser: the adapter's reading, with the live
-// context filling any gap the adapter cannot see. Declared once so the
-// composition root only binds it.
-export function sessionEnvelope(adapter, ctx) {
-	const session = adapter.sessionInfo();
-	return {
-		...session,
-		cwd: session?.cwd ?? ctx?.cwd,
-		sessionDir: ctx?.sessionManager?.getSessionDir?.(),
-	};
-}
-
-export function createBootstrapSnapshot({ station, adapter, ctx }) {
-	return async () => {
-		const snap = station.snapshot();
-		const sessionDir = ctx.sessionManager?.getSessionDir?.();
-		snap.session = { ...snap.session, cwd: snap.session?.cwd ?? ctx.cwd, sessionDir };
-		if (!snap.sessions?.length) snap.sessions = await adapter.listProjectSessions(ctx.cwd);
-		return snap;
-	};
-}
-
-export function createShutdownHandler({ ctx, pi, record }) {
-	return () => {
-		const stop = ctx?.shutdown ?? pi?.shutdown;
-		if (typeof stop === "function") {
-			try {
-				return stop.call(ctx ?? pi);
-			} catch (error) {
-				record("shutdown", error);
-			}
-		}
-		const exit = () => process.kill(process.pid, "SIGTERM");
-		const schedule = typeof ctx?.setTimeout === "function" ? ctx.setTimeout.bind(ctx) : setTimeout;
-		schedule(exit, 50);
-	};
-}
-
-export async function ensureSurfaceWatcher(runtimeRef) {
-	if (!runtimeRef || runtimeRef.disposed || runtimeRef.watcher) return;
-	const capture = runtimeRef.capture ?? getLastCapture();
-	const surface = capture?.surface ?? capture?.shell?.surface ?? null;
-	if (!surface) return;
-	const modules = runtimeRef.modules ?? (await loadTuiModules(runtimeRef.pi));
-	// Loading modules yields: shutdown or another capture may have won meanwhile.
-	if (runtimeRef.disposed || runtimeRef.watcher) return;
-	runtimeRef.modules = modules;
-	if (typeof modules?.Reconciler !== "function") return;
-	const watcher = attachSurfaceWatcher({
-		surface,
-		shell: capture?.shell ?? null,
-		ReconcilerClass: modules.Reconciler,
-		onFrame: (frame) => runtimeRef.station.onSurfaceFrame?.(frame),
-	});
-	if (!watcher) return;
-	runtimeRef.reconciler = watcher.reconciler;
-	runtimeRef.watcher = watcher;
-	if (runtimeRef.fence) {
-		runtimeRef.fence.surfaceWatcherActive = true;
-		runtimeRef.station?.onMetaUpdate?.({ fence: runtimeRef.fence });
-	}
 }
 
 export function createStartRuntimeTicket({ record }) {

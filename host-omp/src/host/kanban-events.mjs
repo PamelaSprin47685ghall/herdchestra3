@@ -3,6 +3,7 @@
 // Zero imports between `host-omp` and `host-omp-ui`: both talk purely through
 // OMP's shared `pi.events` bus plus `.kanban/` on disk.
 
+import { boardCommandDecision } from "../domain/board-command.mjs";
 import { record } from "./diagnostics.mjs";
 
 export const KANBAN_BOARD_CHANNEL = "kanban:board";
@@ -24,15 +25,10 @@ export function createKanbanEventBridge(pi, getStation) {
 		const handler = (cmd) => {
 			try {
 				const station = getStation?.();
-				if (!station || !cmd || typeof cmd !== "object") return;
-				if (cmd.action === "pause") station.onPauseToggle("soft", cmd.reason ?? "Paused from Web UI.");
-				else if (cmd.action === "resume") station.onPauseToggle("resume");
-				else if (cmd.action === "stop") station.onPauseToggle("hard", cmd.reason ?? "Stopped from Web UI.");
-				else if (cmd.action === "cancel" && cmd.cardId) {
-					station.executeCancel({ id: cmd.cardId, reason: cmd.reason ?? "Cancelled from Web UI." });
-				} else if (cmd.action === "snapshot") {
-					publish(station.snapshot());
-				}
+				const decision = boardCommandDecision(cmd);
+				if (!station || !decision) return;
+				const result = station[decision.method](...decision.args);
+				if (decision.method === "snapshot") publish(result);
 			} catch (error) {
 				record("kanban-events", error, { phase: "command", action: cmd?.action });
 			}

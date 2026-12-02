@@ -67,7 +67,7 @@ function artifactFor(path, content, language) {
 
 
 /**
- * One view per `await api.*` the script dispatched, in call order. Mapping each
+ * One view per script API call, in call order. Mapping each
  * entry back through `describeToolCall` is what keeps a `write` inside js
  * rendering as a write card — and what lets the artifact collector see it.
  * Depth-limited to one level: a js call cannot contain another js call.

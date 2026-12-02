@@ -1,44 +1,6 @@
 // Native Kanban actions. Board and card documents use the kanban:// protocol.
 
-import { failure } from "../station/domain/primitives.mjs";
-
-function formatResult(result, renderText, details) {
-	if (!result?.ok) {
-		const code = result?.code ?? "ERROR";
-		const message = result?.message ?? "Operation failed.";
-		return {
-			content: [{ type: "text", text: `Error [${code}]: ${message}` }],
-			isError: true,
-			details: { code },
-		};
-	}
-	return {
-		content: [{ type: "text", text: renderText(result) }],
-		details: details?.(result),
-	};
-}
-
-function resolveIdentity(host, ctx) {
-	const raw = host.session.roleOf(ctx);
-	if (!raw || typeof raw !== "object") {
-		return { role: "steward", cardId: null, epoch: null };
-	}
-	return {
-		role: raw.role ?? "steward",
-		cardId: raw.cardId ?? null,
-		epoch: typeof raw.epoch === "number" ? raw.epoch : null,
-	};
-}
-
-function requireRole(identity, allowed, toolName) {
-	if (!allowed.includes(identity.role)) {
-		return failure(
-			"ROLE_FORBIDDEN",
-			`Tool "${toolName}" is restricted to [${allowed.join(", ")}]; current role is "${identity.role}".`,
-		);
-	}
-	return null;
-}
+import { emittedDetails, formatResult, requireRole, resolveIdentity, terminalDetails, toolText } from "../station/domain/tool-policy.mjs";
 
 export function createToolCatalog({ station, host }) {
 	const triageApply = {
@@ -110,17 +72,11 @@ export function createToolCatalog({ station, host }) {
 			},
 		},
 		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const identity = resolveIdentity(host, ctx);
+			const identity = resolveIdentity(host.session.roleOf(ctx));
 			const denied = requireRole(identity, ["steward"], "kanban_triage_apply");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executeTriageApply(params);
-			return formatResult(res, (out) => {
-				const emittedIds = out.emitted.map((c) => c.id).join(",");
-				const head = out.emitted.length
-					? (out.consumed.length ? `${out.consumed.join(",")}→${emittedIds}` : `emit:${emittedIds}`)
-					: `ack:${out.consumed.join(",")}`;
-				return `${head}${out.dispatched.length ? `; run:${out.dispatched.join(",")}` : ""}`;
-			}, (out) => ({ emitted: out.emitted.map(({ id }) => ({ id })) }));
+			return formatResult(res, toolText.triage, emittedDetails);
 		},
 	};
 
@@ -139,11 +95,11 @@ export function createToolCatalog({ station, host }) {
 			},
 		},
 		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const identity = resolveIdentity(host, ctx);
+			const identity = resolveIdentity(host.session.roleOf(ctx));
 			const denied = requireRole(identity, ["steward"], "kanban_cancel");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executeCancel(params);
-			return formatResult(res, (out) => `${out.card.id}→cancelled`);
+			return formatResult(res, toolText.cancel);
 		},
 	};
 
@@ -163,9 +119,9 @@ export function createToolCatalog({ station, host }) {
 			},
 		},
 		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const denied = requireRole(resolveIdentity(host, ctx), ["steward"], "kanban_resurrect");
+			const denied = requireRole(resolveIdentity(host.session.roleOf(ctx)), ["steward"], "kanban_resurrect");
 			if (denied) return formatResult(denied, () => "");
-			return formatResult(station.executeResurrect(params), (out) => `${out.card.id}→todo${out.unchanged ? "" : `(resurrect#${out.card.resurrectCount})`}${out.dispatched.length ? `; run:${out.dispatched.join(",")}` : ""}`);
+			return formatResult(station.executeResurrect(params), toolText.resurrect);
 		},
 	};
 
@@ -201,11 +157,11 @@ export function createToolCatalog({ station, host }) {
 			},
 		},
 		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const identity = resolveIdentity(host, ctx);
+			const identity = resolveIdentity(host.session.roleOf(ctx));
 			const denied = requireRole(identity, ["devops", "qa"], "kanban_propose");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executePropose(identity.cardId, identity.epoch, params);
-			return formatResult(res, (out) => `side:${out.triageIds.join(",")}`);
+			return formatResult(res, toolText.propose);
 		},
 	};
 
@@ -232,11 +188,11 @@ export function createToolCatalog({ station, host }) {
 			},
 		},
 		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const identity = resolveIdentity(host, ctx);
+			const identity = resolveIdentity(host.session.roleOf(ctx));
 			const denied = requireRole(identity, ["devops"], "kanban_finish");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executeFinish(identity.cardId, identity.epoch, params);
-			return formatResult(res, (out) => `${out.card.id}→${out.card.column}${out.triageItem ? `; side:${out.triageItem.id}` : ""}`, (out) => ({ stopLoop: out.stopLoop }));
+			return formatResult(res, toolText.finish, terminalDetails);
 		},
 	};
 
@@ -263,11 +219,11 @@ export function createToolCatalog({ station, host }) {
 			},
 		},
 		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const identity = resolveIdentity(host, ctx);
+			const identity = resolveIdentity(host.session.roleOf(ctx));
 			const denied = requireRole(identity, ["qa"], "kanban_verdict");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executeVerdict(identity.cardId, identity.epoch, params);
-			return formatResult(res, (out) => `${out.card.id}→${out.card.column}(r${out.card.revisions})${out.triageItem ? `; side:${out.triageItem.id}` : ""}`, (out) => ({ stopLoop: out.stopLoop }));
+			return formatResult(res, toolText.verdict, terminalDetails);
 		},
 	};
 

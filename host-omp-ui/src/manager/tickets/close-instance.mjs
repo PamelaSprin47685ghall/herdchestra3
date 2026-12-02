@@ -3,7 +3,7 @@
 // one keepalive omp, waits for its registration, and only then shuts the old
 // one down.
 
-export async function closeInstanceTicket({ station, client, command, newSession, keepaliveCwd }) {
+export async function closeInstanceTicket({ station, client, command, newSession, waiters, keepaliveCwd }) {
   const requestId = command.requestId;
   const target = station.agentById(command.instanceId);
   if (!target) {
@@ -27,13 +27,15 @@ export async function closeInstanceTicket({ station, client, command, newSession
 
   // One microtask hop keeps the launch out of the message handler itself.
   await Promise.resolve();
-  const outcome = await newSession({ cwd: keepaliveCwd }, station.waitForLaunch);
+  const outcome = await newSession({ cwd: keepaliveCwd }, (launchId) => waiters.waitForLaunch(launchId));
   if (!outcome?.ok) {
     station.result(client, requestId, false, outcome?.code || "launch_failed", outcome?.message);
     return;
   }
 
-  const keepalive = await awaitRegistration(station, { instanceId: outcome.instanceId, exceptId: command.instanceId });
+  // `newSession` answers only once the keepalive has registered, so its
+  // instance id names a live agent: no second wait, and no poll to clean up.
+  const keepalive = station.agentById(outcome.instanceId);
   if (!keepalive || keepalive.instanceId === command.instanceId) {
     station.result(client, requestId, false, "registration_failed");
     return;
@@ -44,17 +46,4 @@ export async function closeInstanceTicket({ station, client, command, newSession
   station.shutdown(target, requestId);
   station.publish();
   station.result(client, requestId, true);
-}
-
-function awaitRegistration(station, { instanceId, exceptId, timeout = 5000 }) {
-  const deadline = Date.now() + timeout;
-  return new Promise((resolve) => {
-    const tick = () => {
-      const candidate = instanceId ? station.agentById(instanceId) : station.firstAgent(exceptId);
-      if (candidate) return resolve(candidate);
-      if (Date.now() >= deadline) return resolve(null);
-      setTimeout(tick, 10);
-    };
-    tick();
-  });
 }

@@ -10,64 +10,61 @@ import {
 } from "../../src/station/domain/context-usage.mjs";
 import { DEFAULT_LIMITS, normalizeLimits } from "../../src/station/domain/card-fsm.mjs";
 import { buildStewardSystemPrompt, buildDevOpsPrompt } from "../../src/station/domain/prompts.mjs";
-import { createPersistTicket } from "../../src/tickets/persist-ticket.mjs";
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
 const card = (title) => ({ title, mission: "m", guards: ["g"], checks: ["c"], review: false });
 
-describe("persist ticket revision fence", () => {
+describe("station persistence revision fence", () => {
 	function setup(failures) {
-		let rev = 1;
 		const calls = [];
 		const errors = [];
-		const station = { revision: () => rev, serializedBoard: () => ({ rev }) };
+		let active = 0;
+		let peak = 0;
 		let gate = null;
-		const host = {
-			storage: {
-				async saveBoard(_s, { revision }) {
-					calls.push(revision);
+		const engine = createEngine({ host: {
+			storage: { async saveBoard(_serialized, { revision }) {
+				calls.push(revision);
+				active++;
+				peak = Math.max(peak, active);
+				try {
 					if (gate) await gate;
 					if (failures.has(calls.length)) throw new Error("disk");
-				},
-			},
-			report: { record: (...a) => errors.push(a) },
-		};
-		const persist = createPersistTicket({ host, getStation: () => station });
-		return { persist, calls, errors, setRev: (r) => (rev = r), setGate: (g) => (gate = g) };
+				} finally { active--; }
+			} },
+			report: { record: (...args) => errors.push(args) },
+		} });
+		return { station: engine.station, calls, errors, peak: () => peak, setGate: (g) => (gate = g) };
 	}
 
-	test("failing save with newer rev in flight does not spin and next trigger writes rev 2", async () => {
+	test("failure does not spin even with newer writes; next mutation retries", async () => {
 		const t = setup(new Set([1]));
 		let release;
 		t.setGate(new Promise((r) => (release = r)));
-		t.persist(1);
-		await tick();
-		t.setRev(2);
-		t.persist(2);
+		t.station.onPauseToggle("soft");
+		t.station.onPauseToggle("resume");
 		release();
 		await tick(10);
-		expect(t.calls).toEqual([1]);
-		expect(t.errors.length).toBe(1);
+		expect(t.calls).toHaveLength(1);
+		expect(t.errors).toHaveLength(1);
 		t.setGate(null);
-		t.persist(2);
+		t.station.onPauseToggle("soft");
 		await tick(10);
-		expect(t.calls).toEqual([1, 2]);
-		t.persist(2);
-		await tick(10);
-		expect(t.calls).toEqual([1, 2]);
+		expect(t.calls).toEqual([1, 3]);
+		expect(t.peak()).toBe(1);
 	});
 
-	test("rev 1 failure with no newer rev is retried by the next persist request", async () => {
-		const t = setup(new Set([1]));
-		t.persist(1);
+	test("successful save coalesces burst to newest revision", async () => {
+		const t = setup(new Set());
+		let release;
+		t.setGate(new Promise((r) => (release = r)));
+		t.station.onPauseToggle("soft");
+		t.station.onPauseToggle("resume");
+		t.station.onPauseToggle("soft");
+		t.setGate(null);
+		release();
 		await tick(10);
-		expect(t.calls).toEqual([1]);
-		t.persist(1);
-		await tick(10);
-		expect(t.calls).toEqual([1, 1]);
-		t.persist(1);
-		await tick(10);
-		expect(t.calls).toEqual([1, 1]);
+		expect(t.calls).toEqual([1, 3]);
+		expect(t.peak()).toBe(1);
 	});
 });
 

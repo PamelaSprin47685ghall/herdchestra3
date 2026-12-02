@@ -7,8 +7,6 @@
 // session as attached.
 
 import {
-	buildResumeLaunch,
-	buildNewLaunch,
 	mergeMachineSessions,
 	resolveSessionTarget,
 } from "./domain/session-catalog.mjs";
@@ -133,7 +131,10 @@ export function createSessionService({ loadSessions, findLiveInstance, launch, b
 
 			let plan;
 			try {
-				plan = typeof buildPlan === "function" ? buildPlan(session) : buildResumeLaunch({ session });
+				if (typeof buildPlan !== "function") {
+					return failure("launch_failed", new Error("buildPlan is required"));
+				}
+				plan = buildPlan(session);
 			} catch (error) {
 				return failure(error?.code === "missing_cwd" ? "missing_cwd" : "launch_failed", error);
 			}
@@ -185,7 +186,12 @@ export function createSessionService({ loadSessions, findLiveInstance, launch, b
 		if (existing) return existing;
 		const work = (async () => {
 			let plan;
-			try { plan = buildNewPlan ? buildNewPlan({ cwd }) : buildNewLaunch({ cwd }); }
+			try {
+				if (typeof buildNewPlan !== "function") {
+					return failure("launch_failed", new Error("buildNewPlan is required"));
+				}
+				plan = buildNewPlan({ cwd });
+			}
 			catch (error) { return failure(error?.code || "launch_failed", error); }
 			try {
 				const started = await launch(plan);

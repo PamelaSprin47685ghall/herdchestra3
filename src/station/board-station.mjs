@@ -23,7 +23,8 @@ import { applyUsageSample, summarizeContextUsage } from "./domain/context-usage.
 import { deserializeBoard, serializeBoard } from "./domain/board-codec.mjs";
 import { KanbanDelta } from "./domain/kanban-delta.mjs";
 import { renderYamlView } from "./domain/yaml-view.mjs";
-import { applyKanbanEdit, parseKanbanUri, parseKanbanWrite, renderKanbanDocument } from "./domain/kanban-document.mjs";
+import { applyKanbanEdit, parseKanbanUri, renderKanbanDocument } from "./domain/kanban-document.mjs";
+import { planEffects, planKanbanWrite, planStageSpec, projectSummary } from "./domain/board-planners.mjs";
 import {
 	cloneCard,
 	cloneTriageItem,
@@ -32,12 +33,7 @@ import {
 	timeAppraisal,
 	trimOrNull,
 } from "./domain/primitives.mjs";
-import {
-	buildStewardWakePrompt,
-	buildQaPrompt,
-	buildDevOpsPrompt,
-	buildDevOpsResumePrompt,
-} from "./domain/prompts.mjs";
+import { buildStewardWakePrompt } from "./domain/prompts.mjs";
 import { commitDispatches, selectDispatches } from "./domain/scheduler.mjs";
 import {
 	claimUnpresentedBatch,
@@ -89,6 +85,9 @@ export class BoardStation {
 	#ownerId;
 	#onDelta;
 	#canDeliverDelta;
+	#persistInFlight = false;
+	#latestRequestedRev = -1;
+	#lastPersistedRev = -1;
 
 	constructor({
 		tickets,
@@ -112,36 +111,36 @@ export class BoardStation {
 		this.#delta.subscribe("steward", "index");
 	}
 
-	#boardContextUsage() {
+	#boardContextUsage(state = this.#state) {
 		let peak = null;
-		for (const { id: cardId, contextUsage: usage } of this.#state.cards) {
+		for (const { id: cardId, contextUsage: usage } of state.cards) {
 			if (usage && (!peak || usage.tokens > peak.tokens)) peak = { ...usage, cardId };
 		}
 		return peak;
 	}
 
-	#boardUsageField() {
-		const usage = this.#boardContextUsage();
+	#boardUsageField(state = this.#state) {
+		const usage = this.#boardContextUsage(state);
 		return usage ? { contextUsage: usage } : {};
 	}
 
 	// A terminal tool advances the epoch before its own stage releases the slot.
-	#recordDevOpsResult(cardId, epoch, slot, rawResult) {
-		if (slot.cancelled) return false;
-		const card = this.#state.cards.find((entry) => entry.id === cardId);
-		if (!card || card.epoch !== epoch + Number(slot.terminalCommitted)) return false;
-		const contextUsage = this.#measureUsage(card, rawResult);
+	#planDevOpsResult(state, cardId, epoch, slot, rawResult, now) {
+		if (slot.cancelled) return { state, usage: null };
+		const card = state.cards.find((entry) => entry.id === cardId);
+		if (!card || card.epoch !== epoch + Number(slot.terminalCommitted)) return { state, usage: null };
+		const usage = this.#measureUsage(card, rawResult, now);
+		const contextUsage = usage && summarizeContextUsage(usage.result.card);
 		const sessionRef = rawResult?.sessionRef;
 		const invalidateRef = rawResult?.sessionResumed === false && !sessionRef && card.devopsSessionRef;
-		if (!contextUsage && !sessionRef && !invalidateRef) return false;
+		if (!contextUsage && !sessionRef && !invalidateRef) return { state, usage };
 		const next = { ...card, ...(contextUsage ? { contextUsage } : {}) };
 		if (sessionRef) next.devopsSessionRef = { ...sessionRef };
 		else if (invalidateRef) delete next.devopsSessionRef;
-		this.#state = { ...this.#state, revision: this.#state.revision + 1, cards: this.#state.cards.map((entry) => entry === card ? next : entry) };
-		return true;
+		return { state: { ...state, revision: state.revision + 1, cards: state.cards.map((entry) => entry === card ? next : entry) }, usage };
 	}
 
-	#measureUsage(card, rawResult) {
+	#measureUsage(card, rawResult, now) {
 		if (!rawResult?.usage) return null;
 		const cardId = card.id;
 		const model =
@@ -154,106 +153,39 @@ export class BoardStation {
 			header: rawResult.header,
 			sentChars: rawResult.sentChars,
 			pendingChars: rawResult.pendingChars,
-			now: this.#now(),
+			now,
 		});
-		if (!result) return null;
-		this.#cardUsage.set(cardId, result.card);
-		this.#modelDensity.set(densityKey, result.density);
-		return summarizeContextUsage(result.card);
+		return result ? { cardId, densityKey, result } : null;
 	}
 
 	#now() {
 		return this.#clock();
 	}
 
-	#runningCardIds() {
-		const ids = new Set();
-		for (const slot of this.#runningSlots.values()) ids.add(slot.cardId);
-		return ids;
-	}
-
 	#summaryProjection(state = this.#state) {
-		const counts = {
-			triage: state.triage.length,
-			todo: 0,
-			inProgress: 0,
-			inReview: 0,
-			done: 0,
-			yielded: 0,
-			blocked: 0,
-			cancelled: 0,
-		};
-		const activeCards = [];
-		for (const card of state.cards) {
-			if (card.column === "todo") {
-				counts.todo += 1;
-				activeCards.push({
-					...(card.contextUsage ? { contextUsage: { ...card.contextUsage } } : {}),
-					id: card.id,
-					column: card.column,
-					title: card.title,
-					scope: [...card.scope],
-					revisions: card.revisions,
-					gen: card.gen,
-				});
-			} else if (card.column === "in-progress") {
-				counts.inProgress += 1;
-				activeCards.push({
-					...(card.contextUsage ? { contextUsage: { ...card.contextUsage } } : {}),
-					id: card.id,
-					column: card.column,
-					title: card.title,
-					scope: [...card.scope],
-					revisions: card.revisions,
-					gen: card.gen,
-				});
-			} else if (card.column === "in-review") {
-				counts.inReview += 1;
-				activeCards.push({
-					...(card.contextUsage ? { contextUsage: { ...card.contextUsage } } : {}),
-					id: card.id,
-					column: card.column,
-					title: card.title,
-					scope: [...card.scope],
-					revisions: card.revisions,
-					gen: card.gen,
-				});
-			} else if (card.column === "done") counts.done += 1;
-			else if (card.column === "yielded") counts.yielded += 1;
-			else if (card.column === "blocked") counts.blocked += 1;
-			else if (card.column === "cancelled") counts.cancelled += 1;
-		}
-		return {
-			revision: state.revision,
-			counts,
-			activeCards,
-			turnCardsEmitted: state.turnCardsEmitted,
-			resurrectionsThisTurn: state.resurrectionsThisTurn,
-			limits: { ...state.limits },
-			enginePaused: state.enginePaused,
-			globalPause: state.globalPause,
-			pauseReason: state.pauseReason,
-			stewardState: state.steward.state,
-			awaitingUser: state.steward.awaitingUser,
-			runningCount: this.#runningSlots.size,
-			...this.#boardUsageField(),
-			active: isBoardActive(state),
-		};
+		return projectSummary(state, this.#runningSlots.size, this.#boardUsageField(state));
 	}
 
 	/**
 	 * Compute + Commit ready stage dispatches, returning the StageSpecs to launch
 	 * strictly at the tail of the caller.
 	 */
-	#commitReadyDispatches(now) {
-		const dispatches = selectDispatches(this.#state, this.#runningCardIds(), this.#ownerId);
-		if (dispatches.length === 0) return [];
-		const committed = commitDispatches(this.#state, dispatches, now);
-		this.#state = committed.nextState;
-		const summary = this.#summaryProjection(this.#state);
-		const stageSpecs = [];
-		for (const launch of committed.launches) {
+	#planReadyDispatches(state, now, runningSlots = this.#runningSlots) {
+		const runningIds = new Set([...runningSlots.values()].map((slot) => slot.cardId));
+		const dispatches = selectDispatches(state, runningIds, this.#ownerId);
+		if (dispatches.length === 0) return { nextState: state, slots: [], stageSpecs: [] };
+		const committed = commitDispatches(state, dispatches, now);
+		const summary = projectSummary(committed.nextState, runningSlots.size, this.#boardUsageField(state));
+		const slots = committed.launches.map((launch) => {
 			const controller = new AbortController();
+			return { launch, controller, spec: planStageSpec(launch, summary, controller.signal) };
+		});
+		return { nextState: committed.nextState, slots, stageSpecs: slots.map(({ spec }) => spec) };
+	}
+
+	#commitDispatchPlan(plan) {
+		this.#state = plan.nextState;
+		for (const { launch, controller } of plan.slots) {
 			const key = slotKeyOf(launch.card.id, launch.epoch);
 			this.#runningSlots.set(key, {
 				slotKey: key,
@@ -265,30 +197,7 @@ export class BoardStation {
 				cancelled: false,
 			});
 			this.#delta.subscribe(`${launch.card.id}:${launch.stage}#${launch.epoch}`, launch.card.id);
-			const isQa = launch.stage === "qa";
-			const resume = isQa ? null : launch.pendingResume;
-			const resumePrompt = buildDevOpsResumePrompt(launch.card.id, resume, launch.pendingDevopsEdits);
-			const prompt = isQa ? buildQaPrompt(launch.card, summary) : [
-				buildDevOpsPrompt(launch.card, summary),
-				resume?.kind !== "qa-revise" && buildDevOpsResumePrompt(launch.card.id, resume, null),
-			].filter(Boolean).join("\n\n");
-			stageSpecs.push({
-				id: `${launch.card.id}:${launch.stage}#${launch.epoch}`,
-				cardId: launch.card.id,
-				stage: launch.stage,
-				role: isQa ? "qa" : "devops",
-				epoch: launch.epoch,
-				label: `[${launch.card.id}] ${isQa ? "QA" : "DevOps"}: ${launch.card.title}`,
-				prompt,
-				resumePrompt,
-				sessionRef: isQa ? null : launch.card.devopsSessionRef ?? null,
-				allowResume: Boolean(resumePrompt && launch.card.devopsSessionRef),
-				readOnly: isQa,
-				model: isQa ? (launch.card.qaModel ?? launch.card.model) : launch.card.model,
-				signal: controller.signal,
-			});
 		}
-		return stageSpecs;
 	}
 
 	/**
@@ -301,55 +210,49 @@ export class BoardStation {
 		wake = null,
 		aborts = [],
 	} = {}) {
-		const hold = shouldHoldRun(this.#state, {
-			interactive: this.#isInteractive(),
-			runningCount: this.#runningSlots.size,
+		const plan = planEffects(this.#state, this.#deltaState, {
+			interactive: this.#isInteractive(), runningCount: this.#runningSlots.size,
+			persist, publish, snapshot: publish ? this.snapshot() : null, stageSpecs, wake, aborts,
 		});
-		const revision = this.#state.revision;
-		const snapshot = publish ? this.snapshot() : null;
-		const previous = this.#deltaState;
-		if (previous !== this.#state) {
-			const before = new Map([...previous.cards, ...previous.triage].map((item) => [item.id, item]));
-			const after = new Map([...this.#state.cards, ...this.#state.triage].map((item) => [item.id, item]));
-			let entityChanged = false;
-			for (const id of new Set([...before.keys(), ...after.keys()])) {
-				const a = before.get(id), b = after.get(id);
-				if (a === b) continue;
-				const changes = {};
-				for (const key of new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})])) {
-					if (key === "pendingDevopsEdits" || key === "pendingResume" || key === "devopsSessionRef" || key === "lastResurrection" || key === "presented") continue;
-					if (JSON.stringify(a?.[key]) !== JSON.stringify(b?.[key])) {
-						const value = b?.[key];
-						changes[key] = !a || !b ? true : typeof value === "string" ? value.slice(0, 160) : Array.isArray(value) ? `${value.length} items` : value ?? null;
-					}
-				}
-				if (Object.keys(changes).length) {
-					entityChanged = true;
-					this.#delta.append(revision, id, !a ? "created" : !b ? "removed" : "updated", changes);
-				}
-			}
-			if (entityChanged && previous.revision !== revision) this.#delta.append(revision, "index", "updated", { revision: true });
-			this.#deltaState = this.#state;
+		for (const event of plan.deltas) {
+			this.#delta.append(plan.revision, event.id, event.op, event.changes);
 		}
+		this.#deltaState = this.#state;
 		const deliveries = this.#onDelta ? this.#delta.deliveries(this.#canDeliverDelta) : [];
 		if (deliveries.length) this.#onDelta(deliveries);
 
-		for (const item of aborts) {
+		for (const item of plan.aborts) {
 			try {
 				item.controller.abort(item.reason);
 			} catch {
 				// Abort listener errors must not disrupt other cancellations.
 			}
 		}
-		this.#tickets.syncRunHold(hold);
-		if (persist) this.#tickets.persistBoard(revision);
-		if (publish) this.#tickets.publishBoard(snapshot);
-		for (const spec of stageSpecs) {
-			this.#tickets.runStage(spec);
-		}
-		if (wake) {
-			this.#tickets.wakeSteward(wake);
-		}
+		this.#tickets.syncRunHold(plan.hold);
+		if (plan.persist) this.#requestPersist(plan.revision);
+		if (plan.publish) this.#tickets.publishBoard(plan.snapshot);
+		for (const spec of plan.stageSpecs) this.#tickets.runStage(spec);
+		if (plan.wake) this.#tickets.wakeSteward(plan.wake);
+	}
+
+	#requestPersist(revision) {
+		this.#latestRequestedRev = Math.max(this.#latestRequestedRev, revision);
+		if (this.#persistInFlight || this.#latestRequestedRev <= this.#lastPersistedRev) return;
+		this.#persistInFlight = true;
+		this.#tickets.persistBoard({ revision: this.#state.revision, serialized: this.serializedBoard() });
+	}
+
+	reconcilePersist({ revision, ok }) {
+		this.#persistInFlight = false;
+		if (!ok) return;
+		this.#lastPersistedRev = Math.max(this.#lastPersistedRev, revision);
+		if (this.#latestRequestedRev > this.#lastPersistedRev) this.#requestPersist(this.#latestRequestedRev);
+	}
+
+	reconcileRestore(raw) {
+		if (raw === null || raw === undefined) return { ok: true, restored: false, recoveredCardIds: [] };
+		const result = this.restore(raw);
+		return result.ok ? { ok: true, restored: true, ...result } : result;
 	}
 
 	// =========================================================================
@@ -391,41 +294,18 @@ export class BoardStation {
 		return { ...result, baseline: renderYamlView(baseline) };
 	}
 	readKanban(uri, options = {}) {
+		if (options.peerBoard) return renderKanbanDocument(options.peerBoard, uri, options);
 		const result = renderKanbanDocument(this.#state, uri, options);
 		if (result.ok && options.subscriberId) this.#delta.subscribe(options.subscriberId, result.entity);
 		return result;
 	}
 	writeKanban(uri, content, options = {}) {
-		const parsed = parseKanbanUri(uri);
-		if (!parsed.ok) return parsed;
-		if (!parsed.entity.startsWith("K-") || parsed.section) return failure("READ_ONLY", "Only whole card documents can be written.");
-		if (options.role !== "steward") return failure("ROLE_FORBIDDEN", "Use kanban_propose to request a card revision.");
-		if (options.baseRevision !== undefined && options.baseRevision !== this.#state.revision) return failure("REVISION_CONFLICT", "Board revision changed.");
-		const card = this.#state.cards.find((c) => c.id === parsed.entity);
-		if (!card) return failure("NOT_FOUND", "Card not found.");
-		if (card.ownerId && card.ownerId !== this.#ownerId) return failure("READ_ONLY", "Foreign card is read-only.");
-		const current = renderKanbanDocument(this.#state, uri);
-		const before = parseKanbanWrite(current.content), after = parseKanbanWrite(content);
-		if (!after.ok) return after;
-		for (const key of ["id", "metadata", "devopsReport", "lastFeedback", "report"]) if (before[key] !== after[key]) return failure("READ_ONLY", "Lifecycle fields are read-only.");
-		const next = { ...card, estimatedMinutes: after.estimatedMinutes, title: after.title, mission: after.mission, guards: after.guards, checks: after.checks, scope: after.scope, note: after.note || null, updatedAt: this.#now() };
-		let journal;
-		for (const key of ["title", "mission", "guards", "checks", "scope", "note", "estimatedMinutes"]) {
-			if (JSON.stringify(next[key]) === JSON.stringify(card[key])) continue;
-			const field = key === "note" ? "notes" : key;
-			journal ??= { ...card.pendingDevopsEdits };
-			const original = journal[field] ? journal[field].before : card[key];
-			if (JSON.stringify(original) === JSON.stringify(next[key])) delete journal[field];
-			else journal[field] = { before: original, after: next[key] };
-		}
-		if (journal) {
-			if (Object.keys(journal).length) next.pendingDevopsEdits = journal;
-			else delete next.pendingDevopsEdits;
-		}
-		this.#state = { ...this.#state, revision: this.#state.revision + 1, cards: this.#state.cards.map((c) => c.id === card.id ? next : c) };
-		this.#delta.subscribe(options.subscriberId ?? "steward", card.id);
+		const plan = planKanbanWrite(this.#state, uri, content, options, this.#ownerId, this.#now());
+		if (!plan.ok) return plan;
+		this.#state = plan.nextState;
+		this.#delta.subscribe(options.subscriberId ?? "steward", plan.id);
 		this.#tailDispatch({ persist: true, publish: true });
-		return ok({ id: card.id, revision: this.#state.revision });
+		return ok({ id: plan.id, revision: plan.nextState.revision });
 	}
 	editKanban(uri, edit = {}) {
 		const parsed = parseKanbanUri(uri);
@@ -594,8 +474,9 @@ export class BoardStation {
 			askedUser: Boolean(askedUser),
 			interactive: this.#isInteractive(),
 		});
-		this.#state = endPlan.nextState;
-		const stageSpecs = this.#commitReadyDispatches(now);
+		const dispatch = this.#planReadyDispatches(endPlan.nextState, now);
+		const { stageSpecs } = dispatch;
+		this.#commitDispatchPlan(dispatch);
 		this.#tailDispatch({
 			persist: endPlan.nudge || stageSpecs.length > 0,
 			publish: true,
@@ -623,10 +504,10 @@ export class BoardStation {
 				globalPause: false,
 				pauseReason: null,
 			});
-			this.#state = res.nextState;
-			const stageSpecs = this.#commitReadyDispatches(now);
-			const wakePlan = planWakeForUnpresented(this.#state);
-			this.#state = wakePlan.nextState;
+			const dispatch = this.#planReadyDispatches(res.nextState, now);
+			const wakePlan = planWakeForUnpresented(dispatch.nextState);
+			const { stageSpecs } = dispatch;
+			this.#commitDispatchPlan({ ...dispatch, nextState: wakePlan.nextState });
 			this.#tailDispatch({
 				persist: true,
 				publish: true,
@@ -646,10 +527,10 @@ export class BoardStation {
 			globalPause: nextSoft ? this.#state.globalPause : false,
 			pauseReason: nextSoft ? (reason ?? "Soft paused by operator.") : null,
 		});
-		this.#state = res.nextState;
-		const stageSpecs = nextSoft ? [] : this.#commitReadyDispatches(now);
-		const wakePlan = nextSoft ? { wake: false, nextState: this.#state } : planWakeForUnpresented(this.#state);
-		this.#state = wakePlan.nextState;
+		const dispatch = nextSoft ? { nextState: res.nextState, slots: [], stageSpecs: [] } : this.#planReadyDispatches(res.nextState, now);
+		const wakePlan = nextSoft ? { wake: false, nextState: dispatch.nextState } : planWakeForUnpresented(dispatch.nextState);
+		const { stageSpecs } = dispatch;
+		this.#commitDispatchPlan({ ...dispatch, nextState: wakePlan.nextState });
 		this.#tailDispatch({
 			persist: true,
 			publish: true,
@@ -667,10 +548,19 @@ export class BoardStation {
 		return this.#triggerGlobalPause(reason, { emitBlocker: false, now: this.#now() });
 	}
 
-	#triggerGlobalPause(reason, { emitBlocker, now }) {
-		const res = enterGlobalPause(this.#state, { reason, emitBlocker, now });
-		this.#state = res.nextState;
+	#triggerGlobalPause(reason, { emitBlocker, now, state = this.#state, releasedKey = null, usage = null }) {
+		const res = enterGlobalPause(state, { reason, emitBlocker, now });
 		const aborts = [];
+		if (releasedKey) {
+			const released = this.#runningSlots.get(releasedKey);
+			this.#delta.unsubscribe(`${released.cardId}:${released.stage}#${released.epoch}`);
+			this.#runningSlots.delete(releasedKey);
+		}
+		if (usage) {
+			this.#cardUsage.set(usage.cardId, usage.result.card);
+			this.#modelDensity.set(usage.densityKey, usage.result.density);
+		}
+		this.#state = res.nextState;
 		for (const slot of this.#runningSlots.values()) {
 			slot.cancelled = true;
 			aborts.push({ controller: slot.controller, reason });
@@ -701,9 +591,11 @@ export class BoardStation {
 			now,
 		});
 		if (!res.ok) return res;
+		const nextState = { ...res.nextState, cards: res.nextState.cards.map((card) => res.emitted.some((item) => item.id === card.id) && this.#ownerId ? { ...card, ownerId: this.#ownerId } : card) };
+		const dispatch = this.#planReadyDispatches(nextState, now);
+		const { stageSpecs } = dispatch;
 		for (const card of res.emitted) this.#delta.subscribe("steward", card.id);
-		this.#state = { ...res.nextState, cards: res.nextState.cards.map((card) => res.emitted.some((item) => item.id === card.id) && this.#ownerId ? { ...card, ownerId: this.#ownerId } : card) };
-		const stageSpecs = this.#commitReadyDispatches(now);
+		this.#commitDispatchPlan(dispatch);
 		this.#tailDispatch({
 			persist: true,
 			publish: true,
@@ -727,7 +619,8 @@ export class BoardStation {
 			now,
 		});
 		if (!res.ok) return res;
-		this.#state = res.nextState;
+		const dispatch = this.#planReadyDispatches(res.nextState, now);
+		const { stageSpecs } = dispatch;
 		for (const slot of this.#runningSlots.values()) if (slot.cardId === res.card.id) this.#delta.unsubscribe(`${slot.cardId}:${slot.stage}#${slot.epoch}`);
 		const aborts = [];
 		for (const slot of this.#runningSlots.values()) {
@@ -736,7 +629,7 @@ export class BoardStation {
 				aborts.push({ controller: slot.controller, reason: res.card.report });
 			}
 		}
-		const stageSpecs = this.#commitReadyDispatches(now);
+		this.#commitDispatchPlan(dispatch);
 		this.#tailDispatch({
 			persist: true,
 			publish: true,
@@ -756,14 +649,15 @@ export class BoardStation {
 		const res = resurrectCard(this.#state, { ...params, id, hasSlot: Boolean(slot), now });
 		if (!res.ok) return res;
 		const changed = this.#state !== res.nextState;
-		this.#state = res.nextState;
+		const dispatch = this.#planReadyDispatches(res.nextState, now);
+		const { stageSpecs } = dispatch;
 		const aborts = [];
 		if (slot && !slot.cancelled) {
 			slot.cancelled = true;
 			this.#delta.unsubscribe(`${slot.cardId}:${slot.stage}#${slot.epoch}`);
 			aborts.push({ controller: slot.controller, reason: "KANBAN_RESURRECT" });
 		}
-		const stageSpecs = this.#commitReadyDispatches(now);
+		this.#commitDispatchPlan(dispatch);
 		this.#tailDispatch({ persist: changed || stageSpecs.length > 0, publish: true, stageSpecs, aborts });
 		return ok({ card: res.card, unchanged: res.unchanged, dispatched: stageSpecs.map((s) => s.cardId) });
 	}
@@ -777,8 +671,7 @@ export class BoardStation {
 			now,
 		});
 		if (!res.ok) return res;
-		this.#state = res.nextState;
-		const wakePlan = planWakeForUnpresented(this.#state);
+		const wakePlan = planWakeForUnpresented(res.nextState);
 		this.#state = wakePlan.nextState;
 		this.#tailDispatch({
 			persist: true,
@@ -801,12 +694,10 @@ export class BoardStation {
 			now,
 		});
 		if (!res.ok) return res;
-		this.#state = res.nextState;
+		const wakePlan = planWakeForUnpresented(res.nextState);
 		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
 		if (slot) slot.terminalCommitted = true;
 		if (slot) this.#delta.unsubscribe(`${cardId}:${slot.stage}#${epoch}`);
-
-		const wakePlan = planWakeForUnpresented(this.#state);
 		this.#state = wakePlan.nextState;
 		this.#tailDispatch({
 			persist: true,
@@ -830,12 +721,10 @@ export class BoardStation {
 			now,
 		});
 		if (!res.ok) return res;
-		this.#state = res.nextState;
+		const wakePlan = planWakeForUnpresented(res.nextState);
 		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
 		if (slot) slot.terminalCommitted = true;
 		if (slot) this.#delta.unsubscribe(`${cardId}:${slot.stage}#${epoch}`);
-
-		const wakePlan = planWakeForUnpresented(this.#state);
 		this.#state = wakePlan.nextState;
 		this.#tailDispatch({
 			persist: true,
@@ -855,12 +744,13 @@ export class BoardStation {
 
 	claimWakeBatch(wakeEpoch, { nudge = false } = {}) {
 		const res = claimUnpresentedBatch(this.#state, wakeEpoch);
-		this.#state = res.nextState;
 		if (!res.ok) {
+			this.#state = res.nextState;
 			this.#tailDispatch({ publish: true });
 			return ok({ claimed: false, items: [], itemIds: [], prompt: null });
 		}
-		const prompt = buildStewardWakePrompt(res.items, this.#summaryProjection(this.#state), { nudge });
+		const prompt = buildStewardWakePrompt(res.items, this.#summaryProjection(res.nextState), { nudge });
+		this.#state = res.nextState;
 		this.#tailDispatch({ persist: true, publish: true });
 		return ok({
 			claimed: true,
@@ -893,22 +783,21 @@ export class BoardStation {
 		const key = slotKeyOf(cardId, epoch);
 		const slot = this.#runningSlots.get(key);
 		if (slot?.stage !== stage) return ok({ released: false, dispatched: [] });
-		this.#delta.unsubscribe(`${cardId}:${stage}#${epoch}`);
-		this.#runningSlots.delete(key);
-
-		let persisted = stage === "devops" && this.#recordDevOpsResult(cardId, epoch, slot, rawResult);
+		const resultPlan = stage === "devops" ? this.#planDevOpsResult(this.#state, cardId, epoch, slot, rawResult, now) : { state: this.#state, usage: null };
+		let nextState = resultPlan.state;
+		let persisted = nextState !== this.#state;
 
 		const sessionErr = extractSessionError(rawResult);
 		// Usage-limit circuit breaker fires even if the stage exited with a swallowed error.
 		if (!slot.cancelled && sessionErr && isUsageLimitError(sessionErr)) {
 			return this.#triggerGlobalPause(`Provider usage limit detected: ${sessionErr}`, {
 				emitBlocker: true,
-				now,
+				now, state: nextState, releasedKey: key, usage: resultPlan.usage,
 			});
 		}
 
 		if (!slot.terminalCommitted && !slot.cancelled) {
-			const reconciled = reconcileAbnormalExit(this.#state, {
+			const reconciled = reconcileAbnormalExit(nextState, {
 				cardId,
 				epoch,
 				stage,
@@ -920,13 +809,22 @@ export class BoardStation {
 				},
 				now,
 			});
-			this.#state = reconciled.nextState;
+			nextState = reconciled.nextState;
 			persisted ||= !reconciled.stale;
 		}
 
-		const stageSpecs = this.#commitReadyDispatches(now);
-		const wakePlan = planWakeForUnpresented(this.#state);
-		this.#state = wakePlan.nextState;
+		const remainingSlots = new Map(this.#runningSlots);
+		remainingSlots.delete(key);
+		const dispatch = this.#planReadyDispatches(nextState, now, remainingSlots);
+		const wakePlan = planWakeForUnpresented(dispatch.nextState);
+		const { stageSpecs } = dispatch;
+		this.#delta.unsubscribe(`${cardId}:${stage}#${epoch}`);
+		this.#runningSlots.delete(key);
+		if (resultPlan.usage) {
+			this.#cardUsage.set(resultPlan.usage.cardId, resultPlan.usage.result.card);
+			this.#modelDensity.set(resultPlan.usage.densityKey, resultPlan.usage.result.density);
+		}
+		this.#commitDispatchPlan({ ...dispatch, nextState: wakePlan.nextState });
 
 		this.#tailDispatch({
 			persist: persisted || stageSpecs.length > 0,

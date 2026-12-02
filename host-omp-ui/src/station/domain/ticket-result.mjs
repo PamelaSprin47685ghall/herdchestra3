@@ -26,19 +26,3 @@ export function ticketResultOutcomes(event, result) {
 	}
 	return { outcomes };
 }
-
-/**
- * Commit the outcomes that are state, hand back the ones that are transport.
- * `commit` is the Station's own meta commit, injected so this stays pure.
- */
-export function commitTicketResult(commit, event, result) {
-	const { outcomes } = ticketResultOutcomes(event, result);
-	const rest = [];
-	for (const outcome of outcomes) {
-		// A meta patch is a state commit, and the commit broadcasts its own frame:
-		// the wiring must not send it a second time.
-		if (outcome.kind === "meta") commit(outcome.patch);
-		else rest.push(outcome);
-	}
-	return { outcomes: rest };
-}

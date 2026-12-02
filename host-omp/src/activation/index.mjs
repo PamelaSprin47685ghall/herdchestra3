@@ -3,9 +3,27 @@
 // Imports ONLY `{ createEngine }` from `"herdchestra3"` (enforced by ratchet).
 // Instantiates host adapters and wires native Kanban tools, hooks, and commands.
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { createEngine } from "herdchestra3";
+import {
+	didTurnAskUser,
+	formatBoardCommandOutput,
+	hardStopMessage,
+	resumeMessage,
+	retryContext as buildRetryContext,
+	roleOf as pureRoleOf,
+	sessionKey,
+	isTerminalResult,
+	shouldObserveUsage,
+	shouldQuarantineRestore,
+	shouldRecordUserPrompt,
+	shouldRestoreBoard,
+	softPauseMessage,
+	stewardStartResponse,
+	usageSubscriberId,
+	wakeCapability,
+} from "../domain/activation-policy.mjs";
 import { formatDiagnostics, record, snapshot as diagSnapshot } from "../host/diagnostics.mjs";
 import { createGoalNudgeGuard } from "../host/goal-nudge-guard.mjs";
 import { createKanbanEventBridge } from "../host/kanban-events.mjs";
@@ -19,58 +37,6 @@ import { installUserAbortCapture } from "../host/user-abort.mjs";
 import { bindUsageSession, messageUsage, sharedUsage } from "../host/usage.mjs";
 import { wireHostDiagnosis } from "./diagnosis.mjs";
 
-// Restore failures that mean the persisted bytes are unusable (not a transient I/O error).
-const CORRUPT_BOARD_CODES = new Set(["INVALID_JSON", "INVALID_BOARD", "UNSUPPORTED_VERSION"]);
-
-const WAKE_MARKER = "[Kanban ";
-
-function isKanbanWakePrompt(text) {
-	return typeof text === "string" && text.startsWith(WAKE_MARKER);
-}
-
-function didTurnAskUser(messages) {
-	if (!Array.isArray(messages)) return false;
-	for (let i = messages.length - 1; i >= 0; i -= 1) {
-		const msg = messages[i];
-		if (!msg || typeof msg !== "object") continue;
-		if (msg.role === "toolResult" && msg.toolName === "ask") return true;
-		if (msg.role === "assistant" && Array.isArray(msg.content)) {
-			for (const block of msg.content) {
-				if (block?.type === "toolCall" && block.name === "ask") return true;
-			}
-		}
-		if (msg.role === "user") break;
-	}
-	return false;
-}
-
-function formatBoardCommandOutput(station) {
-	const view = station.boardView({ includeArchived: true });
-	const snap = station.snapshot();
-	const lines = [formatKanbanStatusLine(snap)];
-	if (snap.globalPause || snap.enginePaused) {
-		lines.push(`State: ${snap.globalPause ? "STOPPED" : "SOFT-PAUSED"}${snap.pauseReason ? ` (${snap.pauseReason})` : ""}`);
-	}
-	lines.push(`Budget: ${snap.turnCardsEmitted}/${snap.limits.maxCards} cards | Resurrections: ${snap.resurrectionsThisTurn}/${snap.limits.maxResurrections} | maxGen=${snap.limits.maxGen} | maxConcurrent=${snap.limits.maxConcurrent}`);
-	for (const col of ["triage", "todo", "in-progress", "in-review", "done", "blocked", "yielded", "cancelled"]) {
-		const entries = view.columns[col] ?? [];
-		if (entries.length === 0) continue;
-		lines.push(`\n${col.toUpperCase()} (${entries.length}):`);
-		for (const item of entries) {
-			const extra = col === "triage"
-				? `[${item.kind}${item.fromCardId ? ` from ${item.fromCardId}` : ""}]`
-				: `[gen=${item.gen} rev=${item.revisions}]`;
-			const usage = item.contextUsage?.percent == null ? "" : ` · context ${item.contextUsage.percent}%`;
-			lines.push(`  - ${item.id} ${extra} ${item.title}${usage}`);
-		}
-	}
-	return lines.join("\n");
-}
-
-function systemPromptSignature(systemPrompt) {
-	if (!Array.isArray(systemPrompt)) return "";
-	return createHash("sha256").update(JSON.stringify(systemPrompt)).digest("hex").slice(0, 16);
-}
 
 export function wireExtension(pi, env = process.env, options = {}) {
 	const registry = options.registry ?? getProcessRegistry();
@@ -84,22 +50,11 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	let restored = false;
 	let goalGuard = null;
 	const sessions = new Map();
-	const sessionKey = (ctx) => ctx?.sessionManager ?? ctx?.agent?.id ?? ctx?.agentId;
 	const sessionFor = (ctx) => sessions.get(sessionKey(ctx));
 
 	const getRootContext = () => rootCtx;
 
-	const roleOf = (ctx) => {
-		const agentId = ctx?.agent?.id ?? ctx?.agentId ?? null;
-		const binding = agentId ? registry.bindingOf(agentId) : null;
-		if (binding) {
-			return binding;
-		}
-		if (ctx?.agent?.kind && ctx.agent.kind !== "main") {
-			return { role: "external", cardId: null, epoch: null, onTerminal: null };
-		}
-		return { role: "steward", cardId: null, epoch: null, onTerminal: null };
-	};
+	const roleOf = (ctx) => pureRoleOf(ctx, registry);
 
 	const runHold = createRunHold({ getRootContext });
 	const eventBridge = createKanbanEventBridge(pi, () => engine?.station ?? null);
@@ -144,9 +99,8 @@ export function wireExtension(pi, env = process.env, options = {}) {
 					},
 					steward: {
 						async wake(prompt) {
-							if (typeof pi?.sendUserMessage !== "function") {
-								return { ok: false, error: "Host does not support pi.sendUserMessage." };
-							}
+							const capability = wakeCapability(pi);
+							if (!capability.ok) return capability;
 							await pi.sendUserMessage(prompt, { deliverAs: "followUp" });
 							return { ok: true };
 						},
@@ -185,10 +139,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
 				const liveTool = liveEngine.tools.find((t) => t.name === tool.name) ?? tool;
 				const result = await liveTool.execute(toolCallId, params, signal, onUpdate, ctx);
-				if (result && !result.isError && result.details?.stopLoop === true) {
-					const identity = roleOf(ctx);
-					identity.onTerminal?.();
-				}
+				if (isTerminalResult(result)) roleOf(ctx).onTerminal?.();
 				return result;
 			},
 		});
@@ -242,10 +193,10 @@ export function wireExtension(pi, env = process.env, options = {}) {
 			installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
 			if (!goalGuard) goalGuard = createGoalNudgeGuard({ ctx, station: liveEngine.station, report: record, load: options.loadOmp });
 			await goalGuard;
-			if (!restored) {
+			if (shouldRestoreBoard(restored)) {
 				restored = true;
 				const res = await liveEngine.restoreFromDisk();
-				if (res && res.ok === false && CORRUPT_BOARD_CODES.has(res.code)) {
+				if (shouldQuarantineRestore(res)) {
 					// Preserve the corrupt bytes before any persistBoard overwrites board.json.
 					try {
 						const moved = await storage.quarantineBoard();
@@ -279,9 +230,9 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		const usage = messageUsage(event?.message);
 		if (!usage) return undefined;
 		const identity = roleOf(ctx);
-		if (event.message.stopReason !== "aborted" && event.message.stopReason !== "error") identity.onUsage?.(usage);
+		if (shouldObserveUsage(event.message.stopReason)) identity.onUsage?.(usage);
 		const { ledger } = sharedUsage();
-		ledger.recordUsage(null, identity.subscriberId ?? ctx?.agent?.id ?? ctx?.agentId ?? null, usage);
+		ledger.recordUsage(null, usageSubscriberId(identity, ctx), usage);
 		statusWidget.updateUsage(ledger.read(null));
 		return undefined;
 	});
@@ -291,23 +242,16 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		if (identity.role === "external") return undefined;
 		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
 		const { role, subscriberId } = registerSession(ctx, liveEngine);
-		const isPrompt = event?.reason !== "revive" && typeof event?.prompt === "string";
-		const retryContext = isPrompt
-			? { prompt: event.prompt, systemPromptSig: systemPromptSignature(event?.systemPrompt) }
-			: null;
+		const retryContext = buildRetryContext(event);
 		const message = registry.drainSession(liveEngine, subscriberId, retryContext);
 		if (role !== "steward") return !identity.resuming && message ? { message } : undefined;
 		rootCtx = ctx;
 		installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
-		if (isPrompt && event.prompt.trim() && !isKanbanWakePrompt(event.prompt)) {
+		if (shouldRecordUserPrompt(event)) {
 			liveEngine.station.onUserPrompt();
 		}
 		liveEngine.station.onStewardStart();
-		const baseSystem = Array.isArray(event?.systemPrompt) ? event.systemPrompt : [];
-		return {
-			...(message ? { message } : {}),
-			systemPrompt: [...baseSystem, liveEngine.stewardSystemPrompt],
-		};
+		return stewardStartResponse(message, liveEngine.stewardSystemPrompt, event?.systemPrompt);
 	});
 
 	const commitDelivered = (_event, ctx) => {
@@ -363,7 +307,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 			description: "Show Herdchestra 3 Kanban board summary",
 			handler: (_args, ctx) => {
 				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
-				const text = formatBoardCommandOutput(liveEngine.station);
+				const text = formatBoardCommandOutput(liveEngine.station, formatKanbanStatusLine);
 				ctx?.ui?.notify?.(text, "info");
 				return text;
 			},
@@ -373,9 +317,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 			handler: (_args, ctx) => {
 				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
 				const res = liveEngine.station.onPauseToggle("toggle-soft");
-				const msg = res.enginePaused
-					? "Kanban soft-paused: running cards will finish, no new cards dispatched."
-					: "Kanban resumed.";
+				const msg = softPauseMessage(res.enginePaused);
 				ctx?.ui?.notify?.(msg, "info");
 				return msg;
 			},
@@ -385,7 +327,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 			handler: (_args, ctx) => {
 				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
 				const res = liveEngine.station.onPauseToggle("hard", "Stopped via /kanban-stop.");
-				const msg = `Kanban hard-stopped (${res.affectedCardIds.length} in-flight card(s) returned to todo). Run /kanban-resume to continue.`;
+				const msg = hardStopMessage(res);
 				ctx?.ui?.notify?.(msg, "warning");
 				return msg;
 			},
@@ -395,7 +337,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 			handler: (_args, ctx) => {
 				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
 				const res = liveEngine.station.onPauseToggle("resume");
-				const msg = `Kanban resumed (dispatched: ${res.dispatched.length}).`;
+				const msg = resumeMessage(res);
 				ctx?.ui?.notify?.(msg, "info");
 				return msg;
 			},

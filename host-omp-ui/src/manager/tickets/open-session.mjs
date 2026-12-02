@@ -2,7 +2,7 @@
 // when no live instance serves it. The single flight lives in the station's
 // `opening` table, so two clicks on one conversation still start one process.
 
-export async function openSessionTicket({ station, client, command, ensureSession }) {
+export async function openSessionTicket({ station, client, command, ensureSession, waiters }) {
   const id = command.sessionId ?? command.payload?.sessionId;
   const requestId = command.requestId ?? command.payload?.requestId;
   const { operation, generation } = station.beginOperation(client, requestId);
@@ -22,7 +22,7 @@ export async function openSessionTicket({ station, client, command, ensureSessio
         return;
       }
       let task = station.openingFor(id);
-      if (!task) task = station.trackOpening(id, launchAndAwait({ station, id, ensureSession }));
+      if (!task) task = station.trackOpening(id, launchAndAwait({ station, id, ensureSession, waiters }));
       const resolved = await task;
       if (!station.operationCurrent(client, operation)) return;
       if (!resolved.outcome?.ok) {
@@ -47,8 +47,8 @@ export async function openSessionTicket({ station, client, command, ensureSessio
   }
 }
 
-async function launchAndAwait({ station, id, ensureSession }) {
+async function launchAndAwait({ station, id, ensureSession, waiters }) {
   const outcome = await ensureSession(id, station.catalogOptions());
   if (!outcome?.ok) return { outcome };
-  return { outcome, agent: station.agentById(outcome.instanceId) ?? (await station.waitForSession(id)) };
+  return { outcome, agent: station.agentById(outcome.instanceId) ?? (await waiters.waitForSession(id)) };
 }

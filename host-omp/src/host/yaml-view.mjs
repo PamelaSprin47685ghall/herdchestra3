@@ -4,8 +4,8 @@
  * Bun 1.4.4 ships Bun.YAML.stringify, but it prints one flow line, keeps
  * newlines escaped, turns Map/Date/RegExp into {} and throws on BigInt.
  * Display needs the other shape: block mappings, block sequences, and a
- * literal block for a multi-line string. This module is that single renderer;
- * the REPL probe and the js result both call it.
+ * literal block for a multi-line string. This module is the host diagnostics
+ * renderer for structured detail and evidence values.
  *
  * Output is data, never an executable document. A value with no YAML form
  * becomes a stable placeholder, so a render cannot throw.
@@ -13,13 +13,8 @@
 
 const INDENT = 2;
 
-export function renderYamlView(value, options) {
-	const opts = options || {};
-	const frame = {
-		depth: opts.depth === undefined ? 4 : opts.depth,
-		maxStringLength: opts.maxStringLength === undefined ? 20000 : opts.maxStringLength,
-		seen: new Set(),
-	};
+export function renderYamlView(value) {
+	const frame = { seen: new Set() };
 	const out = emit(value, 0, frame);
 	if (out.kind === "inline") return out.text;
 	if (out.header) return [out.header].concat(out.lines).join("\n");
@@ -40,8 +35,7 @@ function pad(level) {
 
 function emit(value, indent, frame) {
 	if (value === null || value === undefined) return inline("null");
-	if (typeof value !== "object") return scalar(value, indent, frame);
-	if (indent / INDENT > frame.depth) return inline(quote("..."));
+	if (typeof value !== "object") return scalar(value, indent);
 
 	if (Array.isArray(value)) {
 		if (frame.seen.has(value)) return inline(quote("<circular>"));
@@ -55,7 +49,9 @@ function emit(value, indent, frame) {
 	if (ArrayBuffer.isView(value)) {
 		return inline(quote("<" + value.constructor.name + " " + value.byteLength + " bytes>"));
 	}
-	if (value instanceof Date) return inline(quote(value.toISOString()));
+	if (value instanceof Date) {
+		return inline(quote(Number.isNaN(value.getTime()) ? "<Invalid Date>" : value.toISOString()));
+	}
 	if (value instanceof RegExp) return inline(quote(String(value)));
 	if (value instanceof Error) return inline(quote(value.name + ": " + value.message));
 	if (value instanceof Map) return inline(quote("<Map(" + value.size + ")>"));
@@ -109,7 +105,7 @@ function emitArray(value, indent, frame) {
 	return block(lines);
 }
 
-function scalar(value, indent, frame) {
+function scalar(value, indent) {
 	switch (typeof value) {
 		case "boolean":
 			return inline(value ? "true" : "false");
@@ -122,17 +118,14 @@ function scalar(value, indent, frame) {
 		case "function":
 			return inline(quote("<function " + (value.name || "anonymous") + ">"));
 		case "string":
-			return stringValue(value, indent, frame);
+			return stringValue(value, indent);
 		default:
 			return inline(quote(String(value)));
 	}
 }
 
-function stringValue(value, indent, frame) {
-	let text = value;
-	if (Number.isFinite(frame.maxStringLength) && text.length > frame.maxStringLength) {
-		text = text.slice(0, frame.maxStringLength) + "… [truncated at " + frame.maxStringLength + " chars]";
-	}
+function stringValue(value, indent) {
+	const text = value;
 	if (text === "") return inline(quote(""));
 	if (/[\r\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) return inline(quote(text));
 	if (text.indexOf("\n") !== -1) {

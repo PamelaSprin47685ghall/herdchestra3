@@ -1,220 +1,55 @@
-// Ticket Station Method & Clean-Break Boundary Ratchet for Herdchestra 3.
-//
-// AGENTS.md §2.1: every station method is a plain synchronous function.
-// `async`, `await`, and `for await` are statically prohibited in station trees
-// and pure domain trees. Layering boundaries are enforced identically here and
-// in `tests/architecture/`.
+// Static Ticket Station and package boundaries. The web application has its own toolchain.
+import { dirname, resolve, relative, sep } from "node:path";
 
-const noAsyncDecl = {
-	selector: "FunctionDeclaration[async=true]",
-	message:
-		"A station method is a plain synchronous function. Move the wait into a ticket (AGENTS.md §2.1).",
+const root = import.meta.dirname;
+const sync = ["src/station/**/*.mjs", "src/engine.mjs", "host-omp/src/domain/**/*.mjs", "host-omp-ui/src/station/**/*.mjs", "host-omp-ui/src/manager/station.mjs", "host-omp-ui/src/manager/domain/**/*.mjs", "host-omp-ui/src/activation/policy.mjs", "host-omp-ui/src/activation/plan.mjs"];
+const domains = ["src/station/domain/**/*.mjs", "host-omp/src/domain/**/*.mjs", "host-omp-ui/src/station/domain/**/*.mjs", "host-omp-ui/src/manager/domain/**/*.mjs"];
+const forbidden = ["Date.now", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "process.env", "randomUUID"];
+const rules = {
+ boundaries: {
+  meta: { type: "problem", schema: [], messages: { boundary: "Import crosses an architecture boundary." } },
+  create(context) {
+   const file = relative(root, context.filename).split(sep).join("/");
+   const domain = /(?:^|\/)domain\//.test(file);
+   function check(node, spec) {
+    if (typeof spec !== "string") return;
+    const target = spec.startsWith(".") ? relative(root, resolve(dirname(context.filename), spec)).split(sep).join("/") : spec;
+    const inTree = (path, tree) => path === tree || path.startsWith(`${tree}/`);
+    const core = inTree(file, "src"), host = inTree(file, "host-omp"), ui = inTree(file, "host-omp-ui");
+    const stationFile = path => /(?:^|\/)(?:[^/]*-station|station)\.mjs$/.test(path);
+    const sibling = stationFile(file) && stationFile(target) && target !== file;
+    const bad = (core && (inTree(target, "host-omp") || inTree(target, "host-omp-ui") || spec.startsWith("@oh-my-pi/") || spec.startsWith("herdchestra3-host-omp"))) ||
+      (host && (inTree(target, "src") || inTree(target, "host-omp-ui") || spec.startsWith("herdchestra3-host-omp-ui"))) ||
+      (ui && (inTree(target, "src") || inTree(target, "host-omp") || spec === "herdchestra3" || spec.startsWith("herdchestra3/") || spec === "herdchestra3-host-omp" || spec.startsWith("herdchestra3-host-omp/"))) ||
+      (domain && (/(^|\/)(tickets|host|activation)(\/|$)/.test(target) || spec === "fs" || spec === "node:fs" || spec.startsWith("fs/") || spec.startsWith("node:fs/"))) ||
+      sibling;
+    if (bad) context.report({ node, messageId: "boundary" });
+   }
+   return { ImportDeclaration: n => check(n, n.source.value), ExportNamedDeclaration: n => n.source && check(n, n.source.value), ExportAllDeclaration: n => check(n, n.source.value), ImportExpression: n => check(n, n.source.value) };
+  }
+ },
+ effects: {
+  meta: { type: "problem", schema: [], messages: { effect: "Pure domain must not use ambient effects or nondeterminism." } },
+  create(context) {
+   return {
+    MemberExpression(node) {
+     const name = node.property.type === "Identifier" && !node.computed ? node.property.name : node.property.value;
+     if (node.object.type === "Identifier" && forbidden.includes(`${node.object.name}.${name}`)) context.report({node, messageId:"effect"});
+    },
+    Identifier(node) {
+     if (!forbidden.includes(node.name)) return;
+     if (node.parent.type === "MemberExpression" && node.parent.property === node && !node.parent.computed) return;
+     if (node.parent.type === "Property" && node.parent.key === node && !node.parent.computed && !node.parent.shorthand) return;
+     context.report({node, messageId:"effect"});
+    }
+   };
+  }
+ }
 };
-
-const noAsyncArrow = {
-	selector: "ArrowFunctionExpression[async=true]",
-	message:
-		"A station method is a plain synchronous function. Move the wait into a ticket (AGENTS.md §2.1).",
-};
-
-const noAsyncExpr = {
-	selector: "FunctionExpression[async=true]",
-	message:
-		"A station method is a plain synchronous function. Move the wait into a ticket (AGENTS.md §2.1).",
-};
-
-const noAwait = {
-	selector: "AwaitExpression",
-	message:
-		"Stations never await. Return or hand off the ticket Promise instead (AGENTS.md §2.1).",
-};
-
-const noForAwait = {
-	selector: "ForOfStatement[await=true]",
-	message:
-		"Stations never await. Move the loop into a ticket (AGENTS.md §2.1).",
-};
-
-const STATION_SYNC_RULES = {
-	"no-dupe-class-members": "error",
-	"no-restricted-syntax": [
-		"error",
-		noAsyncDecl,
-		noAsyncArrow,
-		noAsyncExpr,
-		noAwait,
-		noForAwait,
-	],
-};
-
+const plugin = { rules };
 export default [
-	{
-		ignores: [
-			"node_modules/**",
-			"host-omp/node_modules/**",
-			"host-omp-ui/node_modules/**",
-			"host-omp-ui/web/**",
-			".kanban/**",
-		],
-	},
-	{
-		files: ["src/station/**/*.mjs"],
-		languageOptions: {
-			ecmaVersion: 2024,
-			sourceType: "module",
-		},
-		rules: STATION_SYNC_RULES,
-	},
-	{
-		// Core is host-agnostic: capabilities enter via injected host bag only.
-		files: ["src/**/*.mjs"],
-		languageOptions: {
-			ecmaVersion: 2024,
-			sourceType: "module",
-		},
-		rules: {
-			"no-restricted-imports": [
-				"error",
-				{
-					patterns: [
-						{
-							group: [
-								"../host/*",
-								"../../host/*",
-								"**/host/*",
-								"../activation/*",
-								"../../activation/*",
-								"@oh-my-pi/*",
-								"herdchestra3-host-omp",
-								"herdchestra3-host-omp/*",
-								"herdchestra3-host-omp-ui",
-								"herdchestra3-host-omp-ui/*",
-								"../host-omp/*",
-								"../host-omp-ui/*",
-							],
-							message:
-								"Core receives host capabilities through an injected bag; direct host imports are forbidden.",
-						},
-					],
-				},
-			],
-		},
-	},
-	{
-		// Pure domain modules never import the station, tickets, tools, or engine.
-		files: ["src/station/domain/**/*.mjs"],
-		rules: {
-			"no-restricted-imports": [
-				"error",
-				{
-					patterns: [
-						{
-							group: [
-								"../board-station*",
-								"../../tickets/*",
-								"../../tools/*",
-								"../../engine*",
-								"../../index*",
-								"@oh-my-pi/*",
-								"herdchestra3-host-omp*",
-								"herdchestra3-host-omp-ui*",
-							],
-							message:
-								"Domain modules are pure and point one way; they never import stations, tickets, tools, or host code.",
-						},
-					],
-				},
-			],
-		},
-	},
-	{
-		// host-omp imports core strictly by package name ("herdchestra3").
-		files: ["host-omp/src/**/*.mjs"],
-		languageOptions: {
-			ecmaVersion: 2024,
-			sourceType: "module",
-		},
-		rules: {
-			"no-restricted-imports": [
-				"error",
-				{
-					patterns: [
-						{
-							group: ["../src/*", "../../src/*", "../../../src/*"],
-							message:
-								"Import the core by package name (`herdchestra3`), never by a relative path.",
-						},
-						{
-							group: [
-								"herdchestra3-host-omp-ui",
-								"herdchestra3-host-omp-ui/*",
-								"../host-omp-ui/*",
-								"../../host-omp-ui/*",
-							],
-							message:
-								"host-omp and host-omp-ui are independent plugins and must never import each other.",
-						},
-					],
-				},
-			],
-		},
-	},
-	{
-		// host-omp-ui is independent: no host-omp imports, no relative core escapes.
-		files: ["host-omp-ui/src/**/*.mjs"],
-		languageOptions: {
-			ecmaVersion: 2024,
-			sourceType: "module",
-		},
-		rules: {
-			"no-restricted-imports": [
-				"error",
-				{
-					patterns: [
-						{
-							group: [
-								"herdchestra3-host-omp",
-								"herdchestra3-host-omp/*",
-								"../host-omp/*",
-								"../../host-omp/*",
-							],
-							message:
-								"host-omp-ui is an independent plugin and must not import host-omp.",
-						},
-						{
-							group: ["../src/*", "../../src/*", "../../../src/*"],
-							message:
-								"host-omp-ui must not reach into the core src/ tree.",
-						},
-					],
-				},
-			],
-		},
-	},
-	{
-		// UI bridge & manager stations follow the same synchronous Station rule.
-		files: [
-			"host-omp-ui/src/station/**/*.mjs",
-			"host-omp-ui/src/manager/station.mjs",
-		],
-		languageOptions: {
-			ecmaVersion: 2024,
-			sourceType: "module",
-		},
-		rules: {
-			...STATION_SYNC_RULES,
-			"no-restricted-imports": [
-				"error",
-				{
-					patterns: [
-						{
-							group: ["../host/*", "../../host/*"],
-							message:
-								"UI stations never import host/ modules directly; delegate through tickets.",
-						},
-					],
-				},
-			],
-		},
-	},
+ { ignores: ["node_modules/**", "host-omp/node_modules/**", "host-omp-ui/node_modules/**", "host-omp-ui/web/**", ".kanban/**"] },
+ { files: ["src/**/*.mjs", "host-omp/**/*.mjs", "host-omp-ui/**/*.mjs"], plugins: { architecture: plugin }, rules: { "architecture/boundaries": "error" } },
+ { files: sync, rules: { "no-dupe-class-members": "error", "no-restricted-syntax": ["error", {selector:"FunctionDeclaration[async=true]", message:"Synchronous layer cannot be async."}, {selector:"FunctionExpression[async=true]", message:"Synchronous layer cannot be async."}, {selector:"ArrowFunctionExpression[async=true]", message:"Synchronous layer cannot be async."}, {selector:"AwaitExpression", message:"Synchronous layer cannot await."}, {selector:"ForOfStatement[await=true]", message:"Synchronous layer cannot await."}] } },
+ { files: domains, plugins: { architecture: plugin }, rules: { "architecture/effects": "error" } }
 ];

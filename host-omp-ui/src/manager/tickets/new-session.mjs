@@ -1,7 +1,7 @@
 // new-session ticket: start one real omp in a trusted working directory and
 // report success only after the new instance has registered with the manager.
 
-export async function newSessionTicket({ station, client, command, newSession }) {
+export async function newSessionTicket({ station, client, command, newSession, waiters }) {
   const requestId = command.requestId;
   if (typeof newSession !== "function") {
     station.result(client, requestId, false, "unavailable");
@@ -17,7 +17,7 @@ export async function newSessionTicket({ station, client, command, newSession })
     // One microtask hop keeps the launch out of the message handler itself, as
     // the socket callback must finish before the launcher touches the host.
     await Promise.resolve();
-    const outcome = await newSession({ cwd: command.cwd }, station.waitForLaunch);
+    const outcome = await newSession({ cwd: command.cwd }, (launchId) => waiters.waitForLaunch(launchId));
     if (!station.operationCurrent(client, operation) || !station.registered(client)) return;
     station.releaseOperation(client, operation);
     if (!outcome?.ok) {

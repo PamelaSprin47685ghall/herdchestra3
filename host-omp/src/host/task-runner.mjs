@@ -7,12 +7,12 @@
 // `onTerminal()`, aborting the child's per-run AbortController cleanly to free
 // concurrency slots immediately (CSP D2).
 
-import { createHash, randomUUID } from "node:crypto";
-import { mkdir, rename, stat } from "node:fs/promises";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
+import { mkdir, rename, stat } from "node:fs/promises";
 import { record } from "./diagnostics.mjs";
 import { clearSessionQueues } from "./queue-clear.mjs";
+import { agentDefinition, canResumeSession, compatibilityKey, hookContractMatches, liveContractMatches, modelIdentity, nativeResultDetails, optionalNumber, preferredUsage, resultSessionRef, resultUsage, runOutcome, sessionCheckpoint, sessionLayout, subprocessSpec, toolFingerprint } from "../domain/task-runner-policy.mjs";
 
 const MAIN_EXTENSION_PATH = fileURLToPath(new URL("../main.mjs", import.meta.url));
 
@@ -27,29 +27,9 @@ async function resolveRunSubprocess(pi) {
 	return null;
 }
 
-function buildAgentDefinition(spec) {
-	const isQa = spec.role === "qa";
-	return {
-		name: isQa ? "kanban-qa" : "kanban-devops",
-		description: spec.label,
-		systemPrompt: isQa
-			? "You own independent, adversarial quality assurance. Inspect actual behavior, exercise every AI Manual Check with clean eyes, and report a verdict with evidence via kanban_verdict."
-			: "You own end-to-end DevOps delivery for your assigned card, including implementation and build/runtime reliability. Exercise the checks, send side discoveries via kanban_propose, and conclude via kanban_finish.",
-		source: "project",
-	};
-}
-
 async function fileExists(file) {
 	try { return (await stat(file)).isFile(); }
 	catch (error) { if (error.code === "ENOENT") return false; throw error; }
-}
-
-function fingerprint(value) {
-	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
-}
-
-function toolFingerprint(tools) {
-	return fingerprint(tools.map(({ name, description, parameters }) => [name, description, parameters]).sort(([a], [b]) => a.localeCompare(b)));
 }
 
 async function archiveSession(file) {
@@ -63,10 +43,6 @@ async function archiveSession(file) {
 /** Whether OMP's native `runSubprocess` can be resolved in this runtime. */
 export async function hasRunSubprocess(pi, override = null) {
 	return typeof (override ?? (await resolveRunSubprocess(pi))) === "function";
-}
-
-function optionalNumber(value) {
-	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
 export function createTaskRunner({
@@ -95,21 +71,10 @@ export function createTaskRunner({
 
 		const rootCtx = getRootContext?.() ?? null;
 		const cwd = rootCtx?.cwd ?? process.cwd();
-		const devops = spec.role === "devops";
-		const agentId = devops ? `${spec.cardId}-devops` : `${spec.cardId}-qa-${spec.epoch}`;
-		const parent = rootCtx?.sessionManager;
-		const parentSessionFile = parent?.getSessionFile?.();
-		// OMP Agent Hub filters `AgentRegistry.global()` to refs whose `sessionFile`
-		// lives inside `<parentSessionFile without .jsonl>/` (`isSessionTreeRef`).
-		// Keep both DevOps and QA transcripts in the parent session's artifacts tree
-		// whenever the main session is on disk so every worker appears in Agent Hub.
-		const sessionArtifactsDir = typeof parentSessionFile === "string" && parentSessionFile.endsWith(".jsonl")
-			? parentSessionFile.slice(0, -".jsonl".length)
-			: null;
-		const artifactsDir = sessionArtifactsDir ?? (devops ? join(cwd, ".kanban", "agent-sessions") : undefined);
-		const sessionFile = artifactsDir ? join(artifactsDir, `${agentId}.jsonl`) : undefined;
+		const parentSessionFile = rootCtx?.sessionManager?.getSessionFile?.();
+		const { devops, agentId, artifactsDir, sessionFile } = sessionLayout({ spec, cwd, parentSessionFile });
 		const parentAgentId = rootCtx?.agent?.id ?? runtime?.MAIN_AGENT_ID;
-		const rootSessionId = parent?.getSessionId?.();
+		const rootSessionId = rootCtx?.sessionManager?.getSessionId?.();
 		let sessionResumed = false;
 		const runController = new AbortController();
 		let terminalCommitted = false;
@@ -163,12 +128,12 @@ export function createTaskRunner({
 				// OMP 19.4.1 reports unset effort on spawn and restores it as "off".
 				const effort = session?.configuredThinkingLevel?.() ?? "off";
 				const liveModel = session?.model;
-				const identity = liveModel && `${liveModel.provider}/${liveModel.id}`;
+				const identity = modelIdentity(liveModel);
 				if (resuming) {
-					contractVerified = ref.toolFingerprint === observedContract && (ref.effort ?? "off") === effort && ref.modelIdentity === identity;
+					contractVerified = hookContractMatches(ref, observedContract, session);
 					if (!contractVerified) resumeController.abort("KANBAN_INCOMPATIBLE_CONTRACT");
 				} else if (key && identity && !checkpointRef) {
-					checkpointRef = { agentId, sessionFile, compatibilityKey: key, model: identity, modelIdentity: identity, effort, toolFingerprint: observedContract };
+					checkpointRef = sessionCheckpoint({ agentId, sessionFile, compatibilityKey: key, model: identity, effort, toolFingerprint: observedContract });
 					spec.onSessionRef?.(checkpointRef);
 				}
 			},
@@ -187,16 +152,12 @@ export function createTaskRunner({
 		launchSeq += 1;
 
 		try {
-			const parentModel = rootCtx?.model
-				? `${rootCtx.model.provider}/${rootCtx.model.id}`
-				: undefined;
-			const agent = buildAgentDefinition(spec);
+			const parentModel = rootCtx?.model ? modelIdentity(rootCtx.model) : undefined;
+			const agent = agentDefinition(spec);
 			const selector = spec.model ?? parentModel;
 			const inventory = devops && pi?.getAllTools?.();
 			const extensions = extensionPath ? [extensionPath] : undefined;
-			key = devops && runtime?.VERSION && inventory
-				? fingerprint([runtime.VERSION, agent.systemPrompt, toolFingerprint(inventory), extensions, selector, spec.effort])
-				: null;
+			key = compatibilityKey({ runtime, agent, inventory, extensions, selector, effort: spec.effort });
 			const ompRegistry = runtime?.AgentRegistry?.global();
 			const nativeRegistry = devops ? ompRegistry : null;
 			const rootSession = parentAgentId ? ompRegistry?.get(parentAgentId)?.session : null;
@@ -234,18 +195,6 @@ export function createTaskRunner({
 					});
 				},
 			};
-			const matchesLiveContract = (liveSession) => {
-				if (!liveSession || !ref) return false;
-				const effort = liveSession.configuredThinkingLevel?.() ?? "off";
-				const liveModel = liveSession.model;
-				const identity = liveModel && `${liveModel.provider}/${liveModel.id}`;
-				if ((ref.effort ?? "off") !== effort || ref.modelIdentity !== identity) return false;
-				const enabled = new Set(liveSession.getEnabledToolNames?.() ?? []);
-				const liveTools = typeof liveSession.getAllToolInfos === "function"
-					? liveSession.getAllToolInfos().filter(({ name }) => enabled.has(name))
-					: null;
-				return liveTools ? ref.toolFingerprint === toolFingerprint(liveTools) : false;
-			};
 			const releasePriorAgent = async (prior) => {
 				if (!prior || !ompRegistry) return;
 				if (prior.session) {
@@ -258,10 +207,21 @@ export function createTaskRunner({
 				const current = ompRegistry.get(agentId);
 				if (current === prior && !current.session) ompRegistry.unregister(agentId, current);
 			};
-			const canResume = devops && spec.allowResume && spec.resumePrompt && ref?.agentId === agentId && ref.sessionFile === sessionFile &&
-				key && ref.compatibilityKey === key && (!nativeRegistry || ref.toolFingerprint) && typeof runtime?.runSubagentFollowUpTurn === "function";
+			const resumeCandidate = canResumeSession({
+				devops,
+				allowResume: spec.allowResume,
+				resumePrompt: spec.resumePrompt,
+				sessionRef: ref,
+				agentId,
+				sessionFile,
+				compatibilityKey: key,
+				hasSessionFile: true,
+				nativeRegistry,
+				runFollowUp: runtime?.runSubagentFollowUpTurn,
+			});
+			const canResume = resumeCandidate && await fileExists(sessionFile);
 			let singleResult;
-			if (canResume && await fileExists(sessionFile) && !runController.signal.aborted) {
+			if (canResume && !runController.signal.aborted) {
 				resuming = true;
 				resumeController = new AbortController();
 				let registered;
@@ -275,7 +235,7 @@ export function createTaskRunner({
 					if (registered && registered.sessionFile !== sessionFile) throw new Error("DevOps agent ID is owned by a different session.");
 					if (registered?.session) {
 						// Live `idle` sessions skip cold revival (`replayRevivedAgentStart`), so validate the contract up front.
-						contractVerified = matchesLiveContract(registered.session);
+						contractVerified = liveContractMatches(ref, registered.session);
 						if (!contractVerified) throw new Error("DevOps live session contract drifted.");
 					}
 					singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, signal: AbortSignal.any([runController.signal, resumeController.signal]), get message() {
@@ -303,35 +263,10 @@ export function createTaskRunner({
 					// runSubprocess opens an existing file in place, which isn't a fresh session.
 					await archiveSession(sessionFile);
 				}
-				singleResult = await runner({
-					...shared,
-					cwd,
-					task: spec.prompt,
-					modelOverride: spec.model ?? undefined,
-					effort: spec.effort,
-					parentActiveModelPattern: parentModel,
-					parentActiveProvider: rootCtx?.model?.provider,
-					modelRegistry: rootCtx?.modelRegistry,
-					settings: rootSession?.settings,
-					asyncJobManager: rootSession?.asyncJobManager,
-					preloadedExtensionPaths: extensions,
-					preloadedPreparedExtensions: rootSession?.preparedExtensions,
-					sessionFile: parentSessionFile,
-					parentAgentId,
-					rootSessionId,
-					parentSessionKey: rootSessionId,
-					enableIrc: false,
-					// OMP's cold reviver doesn't expose MCP management in bash. Match it on spawn.
-					...(devops && rootSession ? { enableMCP: false, enableLsp: Boolean(rootSession.getToolByName?.("lsp")) } : {}),
-					// Keep transcript-backed Kanban workers registered in AgentRegistry (`idle` -> TTL `parked`)
-					// so `kanban_finish`/`kanban_verdict` leave them visible as Done in Agent Hub rather than tombstoned/unregistered.
-					keepAlive: Boolean(sessionFile),
-					taskDepth: 0,
-				});
+				singleResult = await runner(subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId, sessionFile, devops }));
 			}
 
-			const outputText = typeof singleResult?.output === "string" ? singleResult.output : "";
-			const rawError = singleResult?.error ?? (singleResult?.exitCode !== 0 ? singleResult?.stderr : null) ?? null;
+			const { output: outputText, rawError } = nativeResultDetails(singleResult, terminalCommitted);
 
 			spec.onLog?.({
 				type: "stage_end",
@@ -348,7 +283,7 @@ export function createTaskRunner({
 				clearSessionQueues(singleResult?.session, singleResult?.agent ?? singleResult?.session?.agent);
 			}
 
-			const usage = singleResult?.usage && typeof singleResult.usage === "object" ? singleResult.usage : undefined;
+			const usage = resultUsage(singleResult);
 			if (usage) {
 				try {
 					onUsage?.({ agentId: spec.id, kind: "result", usage });
@@ -359,19 +294,34 @@ export function createTaskRunner({
 			const reportedModel = singleResult?.resolvedModel ?? singleResult?.model;
 			const model = typeof reportedModel === "string" && reportedModel ? reportedModel : undefined;
 			const contextWindow = optionalNumber(singleResult?.contextWindow);
-			const sessionRef = sessionResumed ? ref : key && (terminalCommitted || (singleResult?.exitCode === 0 && !rawError && !singleResult?.aborted)) && await fileExists(sessionFile)
-				? { ...checkpointRef, agentId, sessionFile, compatibilityKey: key, model: model ?? checkpointRef?.model ?? selector ?? null, effort: checkpointRef?.effort ?? singleResult?.resolvedThinkingLevel ?? spec.effort ?? null, toolFingerprint: observedContract }
-				: null;
+			const sessionRef = resultSessionRef({
+				resumed: sessionResumed,
+				ref,
+				key,
+				checkpointRef,
+				terminalCommitted,
+				exitCode: singleResult?.exitCode,
+				rawError,
+				aborted: singleResult?.aborted,
+				hasSessionFile: sessionFile ? await fileExists(sessionFile) : false,
+				agentId,
+				sessionFile,
+				reportedModel: model,
+				selector,
+				resolvedThinkingLevel: singleResult?.resolvedThinkingLevel,
+				effort: spec.effort,
+				observedContract,
+			});
+			const outcome = runOutcome({ singleResult, terminalCommitted, signalAborted: spec.signal?.aborted, rawError });
 
 			return {
-				ok: terminalCommitted || (singleResult?.exitCode === 0 && !rawError && !singleResult?.aborted),
-				aborted: !terminalCommitted && (Boolean(singleResult?.aborted) || Boolean(spec.signal?.aborted)),
+				...outcome,
 				text: outputText,
-				error: terminalCommitted ? null : rawError,
+				error: outcome.error,
 				sessionError: rawError,
 				terminalCommitted,
 				...(devops ? { sessionResumed, sessionRef } : {}),
-				...(lastUsage || usage ? { usage: lastUsage ?? usage } : {}),
+				...(preferredUsage(lastUsage, usage) ? { usage: preferredUsage(lastUsage, usage) } : {}),
 				...(model ? { model } : {}),
 				...(contextWindow ? { contextWindow } : {}),
 			};

@@ -3,6 +3,7 @@ export class KanbanDelta {
 	#subscribers = new Map();
 	#events = [];
 	#seq = 0;
+	#delivering = false;
 	subscribe(id, entity) {
 		if (!id) return;
 		let sub = this.#subscribers.get(id);
@@ -34,14 +35,21 @@ export class KanbanDelta {
 		return events;
 	}
 	deliveries(canDeliver) {
-		const result = [];
-		for (const id of this.#subscribers.keys()) {
-			if (canDeliver && !canDeliver(id)) continue;
-			const sub = this.#subscribers.get(id);
-			if (sub.needsFullResync || (this.#events.length && sub.cursor < this.#events[0].seq - 1)) continue;
-			const deltas = this.drain(id);
-			if (Array.isArray(deltas) && deltas.length) result.push({ subscriberId: id, deltas });
+		if (this.#delivering) return [];
+		this.#delivering = true;
+		try {
+			const candidates = [...this.#subscribers.keys()];
+			const eligible = candidates.filter((id) => !canDeliver || canDeliver(id));
+			const result = [];
+			for (const id of eligible) {
+				const sub = this.#subscribers.get(id);
+				if (!sub || sub.needsFullResync || (this.#events.length && sub.cursor < this.#events[0].seq - 1)) continue;
+				const deltas = this.drain(id);
+				if (deltas.length) result.push({ subscriberId: id, deltas });
+			}
+			return result;
+		} finally {
+			this.#delivering = false;
 		}
-		return result;
 	}
 }

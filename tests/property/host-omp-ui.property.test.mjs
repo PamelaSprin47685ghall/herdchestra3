@@ -8,7 +8,7 @@ import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
 
 import { collectArtifacts } from "../../host-omp-ui/src/station/domain/artifact-hydration.mjs";
-import { createDeltaMerger } from "../../host-omp-ui/src/station/domain/delta-merger.mjs";
+import { createDeltaMerger } from "../../host-omp-ui/src/station/delta-merger.mjs";
 import { arbitrateDraft } from "../../host-omp-ui/src/station/domain/draft-arbiter.mjs";
 import {
 	alignToTurnStart,

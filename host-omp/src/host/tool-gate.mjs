@@ -1,17 +1,9 @@
 // Keep OMP's native tool objects and presenters; change only dispatch and role metadata.
 import { record } from "./diagnostics.mjs";
-import { documentDenial, documentDescription, documentError, documentParameters, executeDocument, virtualPath } from "./kanban-protocol.mjs";
+import { documentDenial, documentDescription, documentError, documentParameters, virtualPath } from "../domain/tool-document-policy.mjs";
+import { executeDocument } from "./kanban-protocol.mjs";
+import { computeToolSelection, isToolBlacklisted, roleHasBlacklist, ROLE_BLACKLIST, selectionDrifted } from "../domain/tool-gate-policy.mjs";
 import { isWriteTool } from "./write-serialization.mjs";
-
-const BLACKLIST = {
-	steward: new Set([
-		"bash", "eval", "debug", "glob", "grep", "find", "lsp", "ast_grep", "ast_edit", "apply_patch", "security_scan",
-		"github", "gitlab", "web_search", "task", "wait", "checkpoint", "rewind", "manage_skill", "memory_edit",
-		"retain", "recall", "reflect", "learn", "kanban_propose", "kanban_finish", "kanban_verdict",
-	]),
-	devops: new Set(["task", "kanban_triage_apply", "kanban_cancel", "kanban_resurrect", "kanban_verdict"]),
-	qa: new Set(["edit", "write", "ast_edit", "apply_patch", "manage_skill", "task", "kanban_triage_apply", "kanban_cancel", "kanban_resurrect", "kanban_finish"]),
-};
 
 // Like the goal guard, associate the extension context and the live AgentSession
 // by sessionManager. OMP's getAllTools synchronously calls getAllToolInfos on
@@ -66,7 +58,7 @@ export function installToolGate({ pi, roleOf, writeQueue, protocolFor, onAgent, 
 			replace(target, "execute", { writable: true, value: function (id, params, signal, onUpdate, toolCtx) {
 				const uri = virtualPath(name, params);
 				const reason = documentDenial(role, name, uri);
-				if (reason || BLACKLIST[role]?.has(name)) return documentError(reason ?? `${role} cannot call ${name}.`);
+				if (reason || isToolBlacklisted(role, name)) return documentError(reason ?? `${role} cannot call ${name}.`);
 				if (uri) return executeDocument(protocolFor(ctx), role, name, uri, params);
 				const invoke = () => execute.call(this, id, params, signal, onUpdate, toolCtx);
 				if (isWriteTool(name)) return writeQueue.serializeWrite(name, params, ctx.cwd, invoke, signal);
@@ -111,7 +103,7 @@ export function installToolGate({ pi, roleOf, writeQueue, protocolFor, onAgent, 
 	async function syncRoleTools(ctx, checkContract = false) {
 		const { role, preserveTools } = roleOf(ctx);
 		const instrumented = new Set();
-		if (!BLACKLIST[role]) return instrumented;
+		if (!roleHasBlacklist(role)) return instrumented;
 		try {
 			if (typeof pi.getAllTools !== "function" || typeof pi.setActiveTools !== "function") throw new Error("Host lacks pi.getAllTools or pi.setActiveTools.");
 			if (!runtime && !ctx?.session?.getToolByName && !Array.isArray(ctx?.agent?.state?.tools)) runtime = pi.pi ? Promise.resolve(pi.pi) : loadOmp().catch(() => ({}));
@@ -119,10 +111,9 @@ export function installToolGate({ pi, roleOf, writeQueue, protocolFor, onAgent, 
 			const agent = session?.agent ?? ctx?.agent;
 			onAgent?.(ctx, agent);
 			const preserved = preserveTools ? new Set(session?.getEnabledToolNames?.() ?? pi.getActiveTools()) : null;
-			const next = [];
+			const next = computeToolSelection(infos, role, preserved);
 			let changed = false;
 			for (const { name, sourceInfo } of infos) {
-				if (!BLACKLIST[role].has(name) && (!preserved || preserved.has(name))) next.push(name);
 				if (sourceInfo && sourceInfo.source !== "builtin") continue;
 				const tool = session?.getToolByName?.(name) ?? agent?.state?.tools?.find((entry) => entry.name === name);
 				if (tool) {
@@ -130,15 +121,10 @@ export function installToolGate({ pi, roleOf, writeQueue, protocolFor, onAgent, 
 					if (originals.has(tool)) instrumented.add(name);
 				}
 			}
-			if (preserved) {
-				const available = new Set(next);
-				next.length = 0;
-				for (const name of preserved) if (available.has(name)) next.push(name);
-			}
 			const active = pi.getActiveTools?.();
-			const selectionDrifted = active && (active.some((name) => BLACKLIST[role].has(name)) || lastActive.some((name) => !active.includes(name)));
+			const selectionDriftedNow = selectionDrifted(active, ROLE_BLACKLIST[role], lastActive);
 			const selection = next.join("\0");
-			if (changed || selection !== lastSelection || selectionDrifted) {
+			if (changed || selection !== lastSelection || selectionDriftedNow) {
 				// OMP's task extension API filters out todo without prewalk. The live
 				// session can apply our already role-filtered inventory directly.
 				if (role !== "steward" && typeof session?.setActiveToolsByName === "function") {
@@ -166,13 +152,13 @@ export function installToolGate({ pi, roleOf, writeQueue, protocolFor, onAgent, 
 	pi.on("before_agent_start", async (_event, ctx) => { await syncRoleTools(ctx, true); });
 	pi.on("tool_call", async (event, ctx) => {
 		const { role } = roleOf(ctx);
-		if (!BLACKLIST[role]) return undefined;
+		if (!roleHasBlacklist(role)) return undefined;
 		const synced = await syncRoleTools(ctx);
 		const name = event.toolName;
 		const uri = virtualPath(name, event.input);
 		const reason = documentDenial(role, name, uri);
 		if (reason) return { block: true, reason };
-		if (BLACKLIST[role].has(name)) return { block: true, reason: `${role} cannot call ${name}.` };
+		if (isToolBlacklisted(role, name)) return { block: true, reason: `${role} cannot call ${name}.` };
 		if (!synced.has(name)) {
 			if (uri) return { block: true, reason: "The native kanban:// tool binding is unavailable." };
 			if (isWriteTool(name)) return { block: true, reason: "The native tool lock binding is unavailable." };

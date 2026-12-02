@@ -1,15 +1,13 @@
-// The TUI fence ticket: installs InteractiveMode capture, binds the built-in
-// Composer bridge, decorates ctx.ui dialogs, and starts the reactive surface
+// The TUI fence ticket: install InteractiveMode capture, bind the built-in
+// Composer bridge, decorate ctx.ui dialogs, and start the reactive surface
 // watcher for one interactive TUI session.
 
 import { applyCapture } from "../../station/domain/fence-lifecycle.mjs";
 import {
 	bindComposerBridge,
 	decorateUiContext,
-	getLastCapture,
 	installInteractiveModeCapture,
 	probeInteractiveMode,
-	subscribeComposerCapture,
 } from "../tui-fence.mjs";
 
 function noteFenceError(runtimeRef, record, domain, error) {
@@ -27,6 +25,10 @@ export function mountTuiFence({
 	isCurrent,
 	ensureSurfaceWatcher,
 }) {
+	// Every capture reading this runtime produces lands in its own hub, so a
+	// session's fence state never changes because another session captured.
+	const hub = runtimeRef.captureHub;
+
 	const adoptCapture = (capture) => {
 		if (!capture || !isCurrent() || runtimeRef.disposed) return;
 		runtimeRef.capture = capture;
@@ -46,12 +48,12 @@ export function mountTuiFence({
 		applyCapture(runtimeRef.fence, capture, {
 			editorBound: Boolean(runtimeRef.editorBinding),
 		});
-		runtimeRef.station?.onMetaUpdate?.({ fence: runtimeRef.fence });
+		runtimeRef.station?.reconcileFenceMeta?.({ fence: runtimeRef.fence });
 		void ensureSurfaceWatcher(runtimeRef)
 			.then(() => {
 				if (!isCurrent() || runtimeRef.disposed || !runtimeRef.fence) return;
 				runtimeRef.fence.surfaceWatcherActive = Boolean(runtimeRef.watcher);
-				runtimeRef.station?.onMetaUpdate?.({ fence: runtimeRef.fence });
+				runtimeRef.station?.reconcileFenceMeta?.({ fence: runtimeRef.fence });
 			})
 			.catch((error) => record?.("capture-watcher", error));
 	};
@@ -64,9 +66,7 @@ export function mountTuiFence({
 		}
 	}
 
-	runtimeRef.unsubscribeCapture = subscribeComposerCapture((capture) => {
-		adoptCapture(capture);
-	});
+	runtimeRef.unsubscribeCapture = hub.subscribe((capture) => adoptCapture(capture));
 
 	try {
 		const decorated = decorateUiContext({ ui: ctx.ui, mode: ctx.mode, isSubagent: false, bridge });
@@ -77,11 +77,11 @@ export function mountTuiFence({
 	}
 
 	try {
-		const captured = probeInteractiveMode(ctx.ui) ?? getLastCapture();
+		const captured = probeInteractiveMode(ctx.ui);
 		if (captured) adoptCapture(captured);
 	} catch (error) {
 		noteFenceError(runtimeRef, record, "probe-mode", error);
 	}
 
-	station.onMetaUpdate?.({ fence: runtimeRef.fence });
+	station.reconcileFenceMeta?.({ fence: runtimeRef.fence });
 }

@@ -121,7 +121,7 @@ export function beginUserTurn(state) {
 /**
  * DevOps or QA side-triage proposal. Non-blocking: never changes the card's column.
  */
-export function enqueueSideProposals(state, { cardId, epoch, items, now = Date.now() }) {
+export function enqueueSideProposals(state, { cardId, epoch, items, now }) {
 	const idx = findCardIndex(state.cards, cardId);
 	if (idx === -1) return failure("CARD_NOT_FOUND", `Card "${cardId}" does not exist.`);
 	const card = state.cards[idx];
@@ -205,7 +205,7 @@ function validateEmitCard(raw, index) {
  * consumed triage ID or at least one emitted card; any validation or variant
  * failure rejects the entire batch.
  */
-export function applyTriageFlatMap(state, { consume = [], emit = [], note = null, now = Date.now() }) {
+export function applyTriageFlatMap(state, { consume = [], emit = [], note = null, now }) {
 	if (!Array.isArray(consume)) {
 		return failure("INVALID_CONSUME", "consume must be an array of triage IDs (omit or pass [] for direct user dispatch).");
 	}
@@ -326,7 +326,7 @@ export function applyTriageFlatMap(state, { consume = [], emit = [], note = null
  * - status="done" & review=false -> done (emits 1 report triage)
  * - status="yield"               -> yielded (emits 1 blocker triage)
  */
-export function finishDevOps(state, { cardId, epoch, status, report, now = Date.now() }) {
+export function finishDevOps(state, { cardId, epoch, status, report, now }) {
 	if (status !== "done" && status !== "yield") {
 		return failure("INVALID_STATUS", `kanban_finish status must be "done" or "yield", got "${status}".`);
 	}
@@ -415,7 +415,7 @@ export function finishDevOps(state, { cardId, epoch, status, report, now = Date.
  * - REVISE   -> todo (revisions+1, 0 triage) when revisions < maxRevisions; else blocked + 1 blocker triage
  * - ESCALATE -> blocked + 1 blocker triage
  */
-export function applyVerdict(state, { cardId, epoch, decision, report, now = Date.now() }) {
+export function applyVerdict(state, { cardId, epoch, decision, report, now }) {
 	if (decision !== "APPROVE" && decision !== "REVISE" && decision !== "ESCALATE") {
 		return failure("INVALID_DECISION", `kanban_verdict decision must be APPROVE, REVISE, or ESCALATE.`);
 	}
@@ -507,7 +507,7 @@ export function applyVerdict(state, { cardId, epoch, decision, report, now = Dat
  * Reconcile a DevOps or QA task that returned WITHOUT calling its terminal tool.
  * Guarantees no card ever vanishes silently.
  */
-export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, now = Date.now() }) {
+export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, now }) {
 	const idx = findCardIndex(state.cards, cardId);
 	if (idx === -1) return ok({ stale: true, card: null, triageItem: null, nextState: state });
 	const card = state.cards[idx];
@@ -582,7 +582,7 @@ export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, no
 /**
  * Steward cancels any non-terminal card. Increments epoch to fence late writes.
  */
-export function cancelCard(state, { id, reason = null, now = Date.now() }) {
+export function cancelCard(state, { id, reason = null, now }) {
 	const cardId = trimOrNull(id);
 	if (!cardId) return failure("INVALID_ID", "kanban_cancel requires a non-empty card id.");
 	const idx = findCardIndex(state.cards, cardId);
@@ -609,7 +609,7 @@ export function cancelCard(state, { id, reason = null, now = Date.now() }) {
 }
 
 /** Requeue any card, fencing an unreconciled stage even if it already returned to todo. */
-export function resurrectCard(state, { id, reason, instructions, hasSlot = false, now = Date.now() }) {
+export function resurrectCard(state, { id, reason, instructions, hasSlot = false, now }) {
 	const cardId = trimOrNull(id);
 	if (!cardId) return failure("INVALID_ID", "kanban_resurrect requires a non-empty card id.");
 	const cleanReason = trimOrNull(reason);
@@ -652,7 +652,7 @@ export function resurrectCard(state, { id, reason, instructions, hasSlot = false
  * cards safely to `todo` (bumping epoch, preserving revisions/feedback) without
  * marking them failed, and set globalPause = true.
  */
-export function enterGlobalPause(state, { reason, emitBlocker = false, now = Date.now() }) {
+export function enterGlobalPause(state, { reason, emitBlocker = false, now }) {
 	const cleanReason = trimOrNull(reason) ?? "Stopped by operator.";
 	const affectedCardIds = [];
 	const nextCards = state.cards.map((card) => {

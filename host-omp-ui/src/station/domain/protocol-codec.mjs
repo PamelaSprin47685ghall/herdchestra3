@@ -40,6 +40,14 @@ export function parseClientCommand(raw) {
   return { ok: true, type, payload };
 }
 
+export function clientCommandRefusal(clientId, raw, parsed) {
+  const command = raw && typeof raw === "object" ? raw : null;
+  const requestId = command?.requestId ?? command?.payload?.requestId;
+  return typeof requestId === "string" && requestId
+    ? { type: "sendClientFrame", payload: { clientId, frame: { type: "command.result", requestId, ok: false, code: parsed.code } } }
+    : { type: "client.error", payload: { clientId, ...parsed } };
+}
+
 // A web draft reaches the browser as this frame; the TUI editor write travels as
 // its own event, so the pair is named here once.
 export const DRAFT_FRAME = "draft.sync";

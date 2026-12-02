@@ -7,6 +7,8 @@ import { resolve, sep, extname, join } from "node:path";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { createManagerStation } from "./station.mjs";
+import { createStationEvents } from "./domain/station-events.mjs";
+import { createWaiterRegistry } from "./tickets/waiter-registry.mjs";
 import { openSessionTicket } from "./tickets/open-session.mjs";
 import { newSessionTicket } from "./tickets/new-session.mjs";
 import { closeInstanceTicket } from "./tickets/close-instance.mjs";
@@ -18,7 +20,9 @@ export async function createManagerServer({ preferredPort = 37421, token, static
 
   const report = (where, error) => { try { diagnostics?.record?.(where, error); } catch {} };
   const send = (ws, value) => { try { ws.send(JSON.stringify(value)); return true; } catch { return false; } };
-  const station = createManagerStation({ send, schedule: setTimeout, clearTimer: clearTimeout });
+  const events = createStationEvents();
+  const station = createManagerStation({ send, schedule: setTimeout, clearTimer: clearTimeout, events });
+  const waiters = createWaiterRegistry({ station, events, schedule: setTimeout, clearTimer: clearTimeout });
 
   let nextClient = 0;
   let idleTimer = null;
@@ -69,21 +73,21 @@ export async function createManagerServer({ preferredPort = 37421, token, static
       return;
     }
     if (command.type === "manager.open_session") {
-      openSessionTicket({ station, client, command, ensureSession }).catch((error) => {
+      openSessionTicket({ station, client, command, ensureSession, waiters }).catch((error) => {
         report("manager-open-session", error);
         station.result(client, requestId, false, "failed", String(error));
       });
       return;
     }
     if (command.type === "manager.new_session") {
-      newSessionTicket({ station, client, command, newSession }).catch((error) => {
+      newSessionTicket({ station, client, command, newSession, waiters }).catch((error) => {
         report("manager-new-session", error);
         station.result(client, requestId, false, "failed");
       });
       return;
     }
     if (command.type === "manager.close_instance") {
-      closeInstanceTicket({ station, client, command, newSession, keepaliveCwd }).catch((error) => {
+      closeInstanceTicket({ station, client, command, newSession, waiters, keepaliveCwd }).catch((error) => {
         report("manager-close-instance", error);
         station.result(client, requestId, false, "failed");
       });

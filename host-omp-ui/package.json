@@ -1,6 +1,6 @@
 {
   "name": "herdchestra3-host-omp-ui",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "description": "Independent OMP + Herdchestra 3 Kanban Web UI plugin",
   "type": "module",
   "private": true,

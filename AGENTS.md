@@ -8,10 +8,14 @@ Every subsystem in `herdchestra3` follows the Ticket Station Method:
   - Rich aggregate root owning state invariants and pure synchronous decisions.
   - **Every method MUST be a plain synchronous function (`async`/`await`/`for await` statically forbidden by ESLint).**
   - Strict 3-phase structure: **Compute (pure domain) → Commit (atomic state mutation + epoch bump) → Tail-Dispatch (invoke ticket capability at the tail)**.
-  - Stations never import sibling stations and never hold an in-flight ticket table; domain-level `AbortController` handles are held only for cooperative cancellation.
+  - Stations never import sibling stations or hold an in-flight ticket table. `BoardStation` running slots are domain resource and cooperative-cancellation handles, not a ticket ledger.
+- **Pure domain**: domain modules are synchronous deterministic computations. Inject clocks and other capabilities; never read ambient time, timers, environment, randomness or filesystem. Domain does not depend on host, tickets or activation.
+- **Host resource locks**: `WriteLock` serializes writes by canonical path and is not a station or ticket scheduler.
+- **Static enforcement**: `eslint.config.mjs` and `tests/architecture/**` ratchet synchronous layers, package boundaries, domain effects and ticket entrypoints. The independent web application uses its own tooling and is ignored by root ESLint.
 - **Ticket (`src/tickets/**`, `host-omp-ui/src/host/tickets/**`, `host-omp-ui/src/manager/tickets/**`)**:
   - Thin `async` coroutine — the ONLY place `await` is allowed.
-  - Fire-and-forget tickets MUST wrap execution in a catch-all error boundary.
+  - Detached tickets MUST have a catch-all error boundary; result-bearing events return their ticket promise (or `Promise.all`) to the caller.
+  - Core ticket factories must not retain cross-invocation scheduling state. Ticket-side `host-omp-ui/src/manager/tickets/waiter-registry.mjs` is a legitimate waiting boundary.
   - Tickets never mutate station fields directly; they return raw results + `epoch` to synchronous station reconciliation methods (never to `onXxx` event entrypoints).
 - **Wiring (`src/engine.mjs`, `host-omp/src/activation/**`, `host-omp-ui/src/activation/**`)**:
   - Pure mechanical composition root: instantiate, inject single-hop capabilities, bind hooks/tools/commands. Zero domain branching.

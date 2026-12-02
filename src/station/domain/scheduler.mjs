@@ -58,7 +58,7 @@ export function selectDispatches(state, runningCardIds, ownerId = null) {
  * moves `todo` -> `in-progress`, and returns immutable launch specs for
  * tail-dispatching `cardTicket`.
  */
-export function commitDispatches(state, dispatches, now = Date.now()) {
+export function commitDispatches(state, dispatches, now) {
 	if (!Array.isArray(dispatches) || dispatches.length === 0) {
 		return { nextState: state, launches: [] };
 	}

@@ -24,8 +24,8 @@ import {
 import { arbitrateDraft } from "./domain/draft-arbiter.mjs";
 import { normalizeMetaPatch } from "./domain/meta-normalize.mjs";
 import { applyTspOpsToDocument, createEmptyDocument } from "./domain/surface-fence.mjs";
-import { parseClientCommand } from "./domain/protocol-codec.mjs";
-import { commitTicketResult, ticketResultOutcomes } from "./domain/ticket-result.mjs";
+import { clientCommandRefusal, parseClientCommand } from "./domain/protocol-codec.mjs";
+import { ticketResultOutcomes } from "./domain/ticket-result.mjs";
 import { projectSnapshot } from "./domain/snapshot-doc.mjs";
 import { isValidKanbanAction, normalizeKanbanBoard } from "./domain/kanban-model.mjs";
 
@@ -33,12 +33,8 @@ import { isValidKanbanAction, normalizeKanbanBoard } from "./domain/kanban-model
 // that treat the Station as the bridge's public face keep working.
 export { ticketResultOutcomes };
 
-// The timer that coalesces deltas belongs to the ticket side, not the Station.
-// It lives in the domain layer, which imports nothing: the Station's own
-// directory may not reach into ../host.
-import { createDeltaMerger } from "./domain/delta-merger.mjs";
-
-export { createDeltaMerger };
+// Batching rules are pure; the adapter receives host scheduling capabilities.
+import { createDeltaMerger } from "./delta-merger.mjs";
 
 function wireDelta(event, next) {
   const update = event.assistantMessageEvent;
@@ -202,7 +198,7 @@ export function createUiBridgeStation(options) {
   // One merger per station. The dispatch closure is stable, so the old
   // module-level WeakMap added a lookup and left shutdown with nothing to
   // enumerate. The station owns the merger and can flush it directly.
-  const deltaMerger = createDeltaMerger(dispatch, options?.schedule);
+  const deltaMerger = createDeltaMerger(dispatch, capabilities.scheduleDelta, capabilities.cancelDelta);
 
   function pendingInteractions() {
     return listOpenInteractions(ledger).map((entry) => ({
@@ -295,7 +291,8 @@ export function createUiBridgeStation(options) {
     state.streaming = null;
     state.toolExecutions = {};
     state.queue = { steering: [], followUp: [] };
-    dispatch({ type: "session.switched", seq: state.seq ?? 0, payload: { snapshot: snapshot() } });
+    const doc = snapshot();
+    dispatch({ type: "session.switched", seq: state.seq ?? 0, payload: { snapshot: doc } });
     return { ok: true };
   }
 
@@ -320,13 +317,14 @@ export function createUiBridgeStation(options) {
       { text, origin },
     );
     if (decision.kind === "noop") {
+      const rev = state.draft.rev;
       if (origin === "web" && clientId && requestId) {
         dispatch({
           type: "sendClientFrame",
           payload: { clientId, frame: { type: "command.result", requestId, ok: true } },
         });
       }
-      return { rev: state.draft.rev };
+      return { rev };
     }
     state.draftTrail = decision.trail;
     if (decision.kind === "echo") return { rev: state.draft.rev };
@@ -586,7 +584,8 @@ export function createUiBridgeStation(options) {
       // Whole-branch projection lives in the domain kernel: only candidates are
       // read, and contiguous runs of them share one pairing-map allocation.
       state.artifacts = collectArtifacts({ entries: list, index });
-      dispatch({ type: "snapshot", seq: state.seq ?? 0, payload: snapshot() });
+      const doc = snapshot();
+      dispatch({ type: "snapshot", seq: state.seq ?? 0, payload: doc });
       return { ok: true };
     },
 
@@ -623,14 +622,18 @@ export function createUiBridgeStation(options) {
       trimHistoryWindow();
       state.meta = { ...state.meta, busy: event?.type !== "agent_end" };
       const delta = wireDelta(event, next);
+      const finalSnapshot = event?.type === "message_end" || event?.type === "agent_end"
+        ? snapshot()
+        : null;
       if (delta) {
         state.seq = (state.seq ?? 0) + 1;
         delta.seq = state.seq;
-        deltaMerger.push(delta);
       }
-      if (event?.type === "message_end" || event?.type === "agent_end") {
-        deltaMerger.flush();
-        dispatch({ type: "snapshot", seq: state.seq ?? 0, payload: snapshot() });
+      if (finalSnapshot) finalSnapshot.seq = state.seq ?? 0;
+      if (delta) deltaMerger.push(delta, Boolean(finalSnapshot));
+      else if (finalSnapshot) deltaMerger.flush();
+      if (finalSnapshot) {
+        dispatch({ type: "snapshot", seq: finalSnapshot.seq, payload: finalSnapshot });
       }
       return { ok: true };
     },
@@ -649,6 +652,10 @@ export function createUiBridgeStation(options) {
       state.usage = { ...state.usage, ...(usage ?? {}) };
       dispatch({ type: "usage.update", payload: state.usage });
       return { ok: true };
+    },
+
+    reconcileFenceMeta(patch) {
+      return commitMeta(patch);
     },
 
     onMetaUpdate(patch) {
@@ -709,13 +716,7 @@ export function createUiBridgeStation(options) {
     onClientCommand(clientId, raw) {
       const parsed = parseClientCommand(raw);
       if (!parsed.ok) {
-        const command = raw && typeof raw === "object" ? raw : null;
-        const requestId = command?.requestId ?? command?.payload?.requestId;
-        if (typeof requestId === "string" && requestId) {
-          dispatch({ type: "sendClientFrame", payload: { clientId, frame: { type: "command.result", requestId, ok: false, code: parsed.code } } });
-        } else {
-          dispatch({ type: "client.error", payload: { clientId, ...parsed } });
-        }
+        dispatch(clientCommandRefusal(clientId, raw, parsed));
         return parsed;
       }
       const { type, payload } = parsed;
@@ -728,7 +729,11 @@ export function createUiBridgeStation(options) {
     },
 
     reconcileTicketResult(event, result) {
-      return commitTicketResult(commitMeta, event, result);
+      const { outcomes } = ticketResultOutcomes(event, result);
+      const meta = outcomes.find((outcome) => outcome.kind === "meta");
+      const rest = outcomes.filter((outcome) => outcome.kind !== "meta");
+      if (meta) commitMeta(meta.patch);
+      return { outcomes: rest };
     },
 
     onTuiDraftChanged(draft) {

@@ -1,99 +1,50 @@
 // Composition root. It instantiates the station, adapter, fence, tickets and
-// server, then binds them with mechanical wiring only. No business branching.
+// server, then binds them with mechanical wiring only. No business branching:
+// everything a decision needs lives in a pure module or a ticket.
 import { record } from "../host/diagnostics.mjs";
 import { createKanbanObserver } from "../host/kanban-watcher.mjs";
 import { createHostTickets } from "../host/tickets/host-tickets.mjs";
-import { createUiBridge } from "../host/tickets/interaction-bridge.mjs";
-import { createSessionAdapter } from "../host/session-adapter.mjs";
-import {
-	createStartRuntimeTicket,
-	ensureSurfaceWatcher,
-	hydrateStation,
-	sessionEnvelope,
-} from "../host/session-launch.mjs";
+import { createUiBridge } from "../host/interaction-bridge.mjs";
 import { mountTuiFence } from "../host/tickets/fence-ticket.mjs";
-import { initialFence, isTuiSurface } from "../station/domain/fence-lifecycle.mjs";
+import { createSessionAdapter } from "../host/session-adapter.mjs";
+import { createStartRuntimeTicket } from "../host/session-launch.mjs";
+import { hydrateStation, sessionEnvelope } from "../host/session-snapshot.mjs";
+import { ensureSurfaceWatcher } from "../host/surface-watcher.mjs";
 import {
-	getLastCapture,
+	createCaptureHub,
 	installInteractiveModeCapture,
 	loadTuiModules,
 } from "../host/tui-fence.mjs";
 import { createUiBridgeStation } from "../station/ui-bridge-station.mjs";
+import { initialFence, isTuiSurface } from "../station/domain/fence-lifecycle.mjs";
 import { wireCommands } from "./commands.mjs";
 import { wireHooks } from "./hooks.mjs";
+import { isMainSession } from "./policy.mjs";
+import { bindStationDispatch, shutdownRuntime } from "./shutdown.mjs";
 import { buildBridgeCapabilities } from "./tickets.mjs";
 
-function diagnostics() {
-	return { record };
-}
+export { bindStationDispatch, shutdownRuntime };
+
+const diagnostics = () => ({ record });
 
 const startRuntime = createStartRuntimeTicket({ record });
 
-// Teardown order matters. `disposed` goes first so a boot still in flight
-// cannot install a runtime; then we wait for that boot to settle (bounded),
-// so its later writes land before the final flush; then the flush runs while
-// the caller's runtime still resolves dispatch; only then do we clear and tear
-// down. A boot that is already past its disposed checks closes its own server.
-function settleBoot(boot, deadlineMs) {
-	if (!boot) return Promise.resolve();
-	return new Promise((resolve) => {
-		let settled = false;
-		const timer = setTimeout(() => finish(), deadlineMs);
-		timer.unref?.();
-		function finish() {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			resolve();
-		}
-		Promise.resolve(boot).then(finish, finish);
-	});
-}
-
-// A station's dispatch must resolve through the runtimeRef it was born with.
-// Reading a shared runtime reference at flush time would deliver one
-// session's pending deltas to whichever session was installed most recently.
-export function bindStationDispatch(runtimeRef) {
-	return (event) => runtimeRef?.capabilitiesDispatch?.(event);
-}
-
-export async function shutdownRuntime(current, { deadlineMs = 2000, onClear = null } = {}) {
-	if (!current) return;
-	current.disposed = true;
-	await settleBoot(current.bootPromise, deadlineMs);
-	current.station?.flushDeltas?.();
-	onClear?.(current);
-	current.unsubscribeCapture?.();
-	try {
-		current.editorBinding?.dispose?.();
-	} catch (error) {
-		record("editor-binding-dispose", error);
-	}
-	try {
-		current.bridge?.cancel?.();
-	} catch (error) {
-		record("bridge-cancel", error);
-	}
-	try {
-		current.watcher?.dispose?.();
-	} catch (error) {
-		record("watcher-dispose", error);
-	}
-	try {
-		current.kanbanObserver?.dispose?.();
-	} catch (error) {
-		record("kanban-observer-dispose", error);
-	}
-	try {
-		current.uiDecoration?.dispose?.();
-	} catch (error) {
-		record("ui-decoration-dispose", error);
-	}
-	try {
-		await current.server?.close?.();
-	} catch (error) {
-		record("server-close", error);
-	}
+function buildRuntimeRef({ ctx, pi, adapter, modules }) {
+	return {
+		ctx,
+		pi,
+		adapter,
+		modules,
+		captureHub: createCaptureHub(),
+		capture: null,
+		editorBinding: null,
+		url: null,
+		reason: "starting the local web surface",
+		server: null,
+		watcher: null,
+		reconciler: null,
+		disposed: false,
+	};
 }
 
 export function wireUiExtension(pi, env = {}) {
@@ -113,7 +64,7 @@ export function wireUiExtension(pi, env = {}) {
 
 	const onSessionStart = async (_event, ctx) => {
 		try {
-			if (!ctx || (ctx.agent?.kind && ctx.agent.kind !== "main")) {
+			if (!isMainSession(ctx)) {
 				runtime = { reason: "session is not a main session", url: null };
 				return;
 			}
@@ -122,31 +73,26 @@ export function wireUiExtension(pi, env = {}) {
 			}
 			const isTui = isTuiSurface(ctx);
 			const modules = isTui ? await loadTuiModules(pi) : null;
+
+			const adapter = createSessionAdapter({ ctx, pi });
+			const runtimeRef = buildRuntimeRef({ ctx, pi, adapter, modules });
+			// The class patch is idempotent; each runtime reads its own hub, so a
+			// session's fence state never changes because another session captured.
 			if (modules?.InteractiveMode) {
 				installInteractiveModeCapture({ InteractiveModeClass: modules.InteractiveMode });
 			}
+			if (isTui) runtimeRef.capture = runtimeRef.captureHub.getLastCapture();
 
-			const adapter = createSessionAdapter({ ctx, pi });
-			const runtimeRef = {
-				ctx,
-				pi,
-				adapter,
-				modules,
-				capture: isTui ? getLastCapture() : null,
-				editorBinding: null,
-				url: null,
-				reason: "starting the local web surface",
-				server: null,
-				watcher: null,
-				reconciler: null,
-				disposed: false,
-			};
 			const station = createUiBridgeStation({
 				cwd: ctx.cwd,
 				// Bind to this session's ref, not the module-level current runtime:
 				// during shutdown's bounded boot wait a new runtime may already be
 				// installed, and this station's pending deltas must never reach it.
-				capabilities: { dispatch: bindStationDispatch(runtimeRef) },
+				capabilities: {
+					dispatch: bindStationDispatch(runtimeRef),
+					scheduleDelta: (flush) => setTimeout(flush, 16),
+					cancelDelta: clearTimeout,
+				},
 			});
 			const tickets = createHostTickets({
 				adapter,
@@ -200,9 +146,19 @@ export function wireUiExtension(pi, env = {}) {
 		}
 	};
 
-	const onSessionShutdown = async () => {
+	const onSessionShutdown = () => shutdownRuntime(runtime, { onClear: clearIfCurrent });
+
+	const onSessionChange = (ctx) => {
 		const current = runtime;
-		await shutdownRuntime(current, { onClear: clearIfCurrent });
+		if (!current?.adapter) return;
+		const next = ctx ?? current.ctx;
+		void hydrateStation(current.station, current.adapter, next)
+			.then(() => {
+				if (runtime === current && !current.disposed) {
+					current.server?.update?.(sessionEnvelope(current.adapter, next), current.station.snapshot());
+				}
+			})
+			.catch((error) => record("refresh-sessions", error));
 	};
 
 	wireHooks({
@@ -211,18 +167,14 @@ export function wireUiExtension(pi, env = {}) {
 		diagnostics: diagnostics(),
 		onSessionStart,
 		onSessionShutdown,
-		onSessionChange: (ctx) => {
-			const current = runtime;
-			if (!current?.adapter) return;
-			const next = ctx ?? current.ctx;
-			void hydrateStation(current.station, current.adapter, next).then(() => {
-				if (runtime === current && !current.disposed) {
-					current.server?.update?.(sessionEnvelope(current.adapter, next), current.station.snapshot());
-				}
-			}).catch((error) => record("refresh-sessions", error));
+		onSessionChange,
+	});
+	wireCommands({
+		pi,
+		getStatus: status,
+		getAdapter: () => runtime?.adapter,
+		onSessionResult: (result) => {
+			if (!result.ok) runtime?.station?.onNotify?.(`Session: ${result.code}`, "error");
 		},
 	});
-	wireCommands({ pi, getStatus: status, getAdapter: () => runtime?.adapter, onSessionResult: (result) => {
-		if (!result.ok) runtime?.station?.onNotify?.(`Session: ${result.code}`, "error");
-	} });
 }

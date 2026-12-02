@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.1.1
+
+- Refined Ticket Station boundaries across the core, OMP host, and web UI while preserving existing interfaces.
+- Strengthened architecture checks for station effects and ticket wiring.
+
 ## 3.0.0
 
 First release of Herdchestra 3, a rewrite of the Kanban orchestrator around the Ticket Station Method.

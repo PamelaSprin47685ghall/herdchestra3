@@ -6,9 +6,8 @@
 // reactive surface. Every host import below stays a string literal so omp's
 // extension loader rewrites it in both source and compiled-binary modes.
 export {
+	createCaptureHub,
 	getLastCapture,
-	subscribeComposerCapture,
-	publishCapture,
 	installInteractiveModeCapture,
 	probeInteractiveMode,
 	decorateUiContext,
@@ -19,6 +18,8 @@ export {
 } from "./fence/editor.mjs";
 export {
 	attachSurfaceWatcher,
+} from "./fence/surface.mjs";
+export {
 	routeSurfaceEvent,
 } from "./fence/watcher.mjs";
 

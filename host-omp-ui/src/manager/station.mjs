@@ -1,23 +1,25 @@
 // ManagerStation: the synchronous owner of manager state.
 //
 // Every mutable manager fact lives here: connected instances, browser clients,
-// waiter tables, selections, and in-flight operations. Every method is a plain
-// synchronous function. Anything that waits lives in manager/tickets/, which
-// call back into these methods to commit. Frame delivery is delegated to the
-// injected `send` capability, so this module never touches a socket itself.
+// selections, and in-flight operations. Every method is a plain synchronous
+// function. Anything that *waits* lives in manager/tickets/ (see
+// `tickets/waiter-registry.mjs`), which reads this station's state through
+// `findAgent` and subscribes to the lifecycle emitter below. Frame delivery is
+// delegated to the injected `send` capability, so this module never touches a
+// socket itself.
+
+import { createStationEvents } from "./domain/station-events.mjs";
 
 const MAX_BARRIER_FRAMES = 4096;
 const MAX_BARRIER_BYTES = 16 * 1024 * 1024;
 
-export function createManagerStation({ send, clearTimer = clearTimeout, schedule = setTimeout } = {}) {
+export function createManagerStation({ send, schedule = setTimeout, clearTimer = clearTimeout, events = createStationEvents() } = {}) {
   if (typeof send !== "function") throw new TypeError("send is required");
 
   const agents = new Map();
   const clients = new Map();
   const knownSessionDirs = new Set();
-  const pending = new Map(); // sessionId -> Set<finish>
   const opening = new Map(); // sessionId -> Promise (one launch per conversation)
-  const launchPending = new Map(); // launchId -> Set<finish>
   let closed = false;
   let hadAgent = false;
 
@@ -140,8 +142,7 @@ export function createManagerStation({ send, clearTimer = clearTimeout, schedule
     rememberSessionDir(agent.session);
     say(ws, { type: "manager.registered", instanceId: agent.instanceId });
     publish();
-    for (const finish of pending.get(agent.session?.id) ?? []) finish(agent);
-    if (agent.launchId) for (const finish of launchPending.get(agent.launchId) ?? []) finish(agent);
+    events.emit("agent", agent);
     for (const client of clients.values()) if (!client.selected) select(client, agent.instanceId);
     return true;
   }
@@ -255,10 +256,7 @@ export function createManagerStation({ send, clearTimer = clearTimeout, schedule
   function closeAll() {
     if (closed) return false;
     closed = true;
-    for (const waits of pending.values()) for (const waiter of waits) waiter(null);
-    pending.clear();
-    for (const waits of launchPending.values()) for (const waiter of waits) waiter(null);
-    launchPending.clear();
+    events.emit("closed");
     for (const client of clients.values()) {
       if (client.barrier) clearTimer(client.barrier.timer);
       if (client.awaitingSelection) clearTimer(client.awaitingSelection.timer);
@@ -268,32 +266,6 @@ export function createManagerStation({ send, clearTimer = clearTimeout, schedule
     clients.clear();
     agents.clear();
     return true;
-  }
-
-  function waitForAgent(predicate, table, id, timeout = 15000) {
-    const found = [...agents.values()].find(predicate);
-    if (found) return Promise.resolve(found);
-    return new Promise((done) => {
-      let waiters = table.get(id);
-      if (!waiters) table.set(id, waiters = new Set());
-      let deadline = null;
-      const finish = (agent) => {
-        if (deadline !== null) clearTimer(deadline);
-        waiters.delete(finish);
-        if (!waiters.size) table.delete(id);
-        done(agent);
-      };
-      waiters.add(finish);
-      deadline = schedule(() => finish(null), timeout);
-    });
-  }
-
-  function waitForSession(sessionId, timeout = 15000) {
-    return waitForAgent((agent) => agent.session?.id === sessionId, pending, sessionId, timeout);
-  }
-
-  function waitForLaunch(launchId, timeout = 15000) {
-    return waitForAgent((agent) => agent.launchId === launchId, launchPending, launchId, timeout);
   }
 
   return {
@@ -310,11 +282,10 @@ export function createManagerStation({ send, clearTimer = clearTimeout, schedule
     agentUpdate,
     disconnectAgent,
     closeAll,
-    waitForSession,
-    waitForLaunch,
 
     clientById: (id) => clients.get(id),
     agentById: (instanceId) => agents.get(instanceId),
+    findAgent: (predicate) => [...agents.values()].find(predicate) ?? null,
     agentBySessionId: (sessionId) => [...agents.values()].find((agent) => agent.session?.id === sessionId) ?? null,
     agentCount: () => agents.size,
     firstAgent: (exceptId) => [...agents.values()].find((candidate) => candidate.instanceId !== exceptId) ?? null,

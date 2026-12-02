@@ -6,7 +6,8 @@
 
 import { BoardStation } from "./station/board-station.mjs";
 import { buildStewardSystemPrompt } from "./station/domain/prompts.mjs";
-import { renderKanbanDocument } from "./station/domain/kanban-document.mjs";
+import { createRestoreTicket } from "./tickets/restore-ticket.mjs";
+import { createHostEffects } from "./tickets/host-effects.mjs";
 import { renderYamlView } from "./station/domain/yaml-view.mjs";
 import { createCardTicket } from "./tickets/card-ticket.mjs";
 import { createPersistTicket } from "./tickets/persist-ticket.mjs";
@@ -37,15 +38,15 @@ const DEFAULT_HOST = Object.freeze({
 		isInteractive: () => true,
 	}),
 	task: Object.freeze({
-		run: async () => ({ ok: false, error: "No host task runner bound." }),
+		run: () => Promise.resolve({ ok: false, error: "No host task runner bound." }),
 	}),
 	steward: Object.freeze({
-		wake: async () => ({ ok: false, error: "No host steward wake bound." }),
+		wake: () => Promise.resolve({ ok: false, error: "No host steward wake bound." }),
 	}),
 	storage: Object.freeze({
-		loadBoard: async () => null,
-		saveBoard: async () => {},
-		appendCardLog: async () => {},
+		loadBoard: () => Promise.resolve(null),
+		saveBoard: () => Promise.resolve(),
+		appendCardLog: () => Promise.resolve(),
 	}),
 	runHold: Object.freeze({
 		sync: () => {},
@@ -94,20 +95,7 @@ export function createEngine({
 		runStage,
 		wakeSteward,
 		persistBoard,
-		syncRunHold(active) {
-			try {
-				host.runHold.sync(Boolean(active));
-			} catch (error) {
-				host.report.record("run-hold", error);
-			}
-		},
-		publishBoard(snapshot) {
-			try {
-				host.ui.publishBoard(snapshot);
-			} catch (error) {
-				host.report.record("publish-board", error);
-			}
-		},
+		...createHostEffects(host),
 	});
 
 	station = new BoardStation({
@@ -122,29 +110,11 @@ export function createEngine({
 
 	const tools = createToolCatalog({ station, host });
 
-	async function restoreFromDisk() {
-		try {
-			const raw = await host.storage.loadBoard();
-			if (raw === null || raw === undefined) return { ok: true, restored: false, recoveredCardIds: [] };
-			const res = station.restore(raw);
-			if (!res.ok) {
-				host.report.record("restore", new Error(res.message), { code: res.code });
-				return res;
-			}
-			return { ok: true, restored: true, ...res };
-		} catch (error) {
-			host.report.record("restore", error);
-			return { ok: false, code: "RESTORE_ERROR", message: error instanceof Error ? error.message : String(error) };
-		}
-	}
+	const restoreFromDisk = createRestoreTicket({ host, station });
 
 	return Object.freeze({
 		station,
-		readKanban(uri, options) {
-			return options?.peerBoard
-				? renderKanbanDocument(options.peerBoard, uri, options)
-				: station.readKanban(uri, options);
-		},
+		readKanban: (...args) => station.readKanban(...args),
 		editKanban: (...args) => station.editKanban(...args),
 		writeKanban: (...args) => station.writeKanban(...args),
 		subscribe: (...args) => station.subscribe(...args),

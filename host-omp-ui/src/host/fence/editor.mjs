@@ -7,181 +7,23 @@
 //   subtree expose the live slash and mention completion items;
 // - dispatching a field `edit` event for bare `/...` tokens runs `Composer.#onEdit`
 //   and triggers native slash-command completion without echoing back to Web.
+//
+// This file owns *binding* only: subscriptions, throttling, and the handle the
+// host drives. Every read of the composer lives in `./composer-state.mjs`.
+
+import {
+	dispatchRemoteSlashEdit,
+	extractCompletionState,
+	isSubmitDisabled,
+	readComposerCursor,
+	readComposerText,
+	readPasteTexts,
+} from "./composer-state.mjs";
+
+export { extractCompletionState };
 
 const COMPOSER_BRIDGE = Symbol.for("herd.omp.ui.composerBridge");
 const COMPLETION_THROTTLE_MS = 60;
-
-function spansToPlain(value) {
-	if (typeof value === "string") return value;
-	if (!Array.isArray(value)) return "";
-	return value
-		.map((part) => {
-			if (typeof part === "string") return part;
-			if (part && typeof part === "object") return String(part.t ?? part.text ?? "");
-			return "";
-		})
-		.join("");
-}
-
-function offsetToCursor(text, offset) {
-	const safeText = typeof text === "string" ? text : "";
-	const clamped = Math.max(0, Math.min(safeText.length, Number(offset) || 0));
-	const before = safeText.slice(0, clamped).split("\n");
-	return { line: before.length - 1, col: before.at(-1).length };
-}
-
-function findNodeByKey(root, targetKey, depth = 0) {
-	if (!root || depth > 6) return null;
-	if (typeof root.key === "function" && root.key() === targetKey) return root;
-	const children = typeof root.children === "function" ? root.children() : [];
-	for (const child of children) {
-		const found = findNodeByKey(child, targetKey, depth + 1);
-		if (found) return found;
-	}
-	return null;
-}
-
-function findNodeByKind(root, targetKind, depth = 0) {
-	if (!root || depth > 6) return null;
-	if (root.kind === targetKind) return root;
-	const children = typeof root.children === "function" ? root.children() : [];
-	for (const child of children) {
-		const found = findNodeByKind(child, targetKind, depth + 1);
-		if (found) return found;
-	}
-	return null;
-}
-
-function activeTokenBeforeCaret(composer) {
-	const text = typeof composer?.text === "function" ? composer.text() : "";
-	const caret = typeof composer?.cursor === "function" ? composer.cursor() : text.length;
-	const before = text.slice(0, Math.max(0, Math.min(text.length, caret)));
-	const match = /(?:^|\s)(\S*)$/.exec(before);
-	return match ? match[1] : "";
-}
-
-/**
- * Read the live completion popup from omp 19.3's Composer node tree.
- */
-export function extractCompletionState(composer) {
-	if (!composer) return null;
-	const open = typeof composer.completing === "function" ? composer.completing() === true : false;
-	if (!open) {
-		return { open: false, prefix: "", items: [], selectedIndex: -1, enterAccepts: false };
-	}
-	const popup = findNodeByKey(composer.node, "complete");
-	if (!popup) {
-		return { open: true, prefix: activeTokenBeforeCaret(composer), items: [], selectedIndex: -1, enterAccepts: false };
-	}
-	if (popup.kind === "picker") {
-		const props = typeof popup.props === "function" ? popup.props() ?? {} : {};
-		const rawItems = Array.isArray(props.items) ? props.items : [];
-		const items = rawItems.slice(0, 50).map((item) => {
-			const value = String(item?.id ?? item?.value ?? "");
-			const label = spansToPlain(item?.title ?? item?.label) || value;
-			const description = spansToPlain(item?.detail ?? item?.subtitle ?? item?.description) || undefined;
-			const hint = spansToPlain(item?.meta ?? item?.hint) || undefined;
-			return {
-				value,
-				label,
-				...(description ? { description } : {}),
-				...(hint ? { hint } : {}),
-				disabled: item?.disabled === true,
-			};
-		});
-		const selected = typeof props.selected === "string" ? props.selected : null;
-		const selectedIndex = selected == null ? -1 : items.findIndex((item) => item.value === selected);
-		return {
-			open: true,
-			prefix: typeof props.query === "string" ? props.query : activeTokenBeforeCaret(composer),
-			items,
-			selectedIndex,
-			enterAccepts: items.length > 0,
-		};
-	}
-
-	const listNode = findNodeByKind(popup, "list");
-	if (!listNode) {
-		return { open: true, prefix: activeTokenBeforeCaret(composer), items: [], selectedIndex: -1, enterAccepts: false };
-	}
-	const listProps = typeof listNode.props === "function" ? listNode.props() ?? {} : {};
-	const rawChildren = typeof listNode.children === "function" ? listNode.children() : [];
-	const items = rawChildren.slice(0, 50).map((itemNode) => {
-		const itemProps = typeof itemNode.props === "function" ? itemNode.props() ?? {} : {};
-		const value = String((typeof itemNode.key === "function" ? itemNode.key() : undefined) ?? itemProps.value ?? "");
-		const label = String((itemProps.term?.label ?? spansToPlain(itemProps.label)) || value);
-		const description = String(itemProps.term?.detail ?? spansToPlain(itemProps.detail) ?? "").trim() || undefined;
-		const hint = spansToPlain(itemProps.value).trim() || undefined;
-		return {
-			value,
-			label,
-			...(description ? { description } : {}),
-			...(hint ? { hint } : {}),
-			disabled: itemProps.disabled === true,
-		};
-	});
-	const selected = typeof listProps.selected === "string" ? listProps.selected : null;
-	const selectedIndex = selected == null ? -1 : items.findIndex((item) => item.value === selected);
-	return {
-		open: true,
-		prefix: activeTokenBeforeCaret(composer),
-		items,
-		selectedIndex,
-		enterAccepts: items.length > 0,
-	};
-}
-
-function readComposerText(composer) {
-	if (typeof composer?.text === "function") return String(composer.text() ?? "");
-	if (typeof composer?.getText === "function") return String(composer.getText() ?? "");
-	return "";
-}
-
-function readComposerCursor(composer, text) {
-	if (typeof composer?.cursor === "function") return offsetToCursor(text, composer.cursor());
-	if (typeof composer?.getCursor === "function") return composer.getCursor() ?? { line: 0, col: 0 };
-	return offsetToCursor(text, text.length);
-}
-
-function readPasteTexts(composer) {
-	if (typeof composer?.chips === "function") {
-		return composer
-			.chips()
-			.filter((atom) => atom?.kind === "paste")
-			.map((atom) => String(atom.expansion ?? atom.content ?? ""));
-	}
-	return Array.isArray(composer?.pendingTexts) ? [...composer.pendingTexts] : [];
-}
-
-function isSubmitDisabled(composer) {
-	if (composer?.disableSubmit === true) return true;
-	const fieldProps = typeof composer?.field?.props === "function" ? composer.field.props() : null;
-	if (fieldProps && "sendable" in fieldProps && fieldProps.sendable === false) return true;
-	return false;
-}
-
-function dispatchRemoteSlashEdit(composer, text, dispatch) {
-	if (!composer?.node || !composer?.field) return false;
-	if (
-		typeof dispatch?.pathTo !== "function" ||
-		typeof dispatch?.keypathOf !== "function" ||
-		typeof dispatch?.bubbleEvent !== "function"
-	) {
-		return false;
-	}
-	const path = dispatch.pathTo([composer.node], composer.field);
-	if (!Array.isArray(path) || path.length === 0) return false;
-	const current = readComposerText(composer);
-	return dispatch.bubbleEvent(path, {
-		type: "edit",
-		key: dispatch.keypathOf(path),
-		from: 0,
-		to: current.length,
-		text,
-		cursor: text.length,
-		len: current.length,
-	});
-}
 
 /**
  * Attach a bidirectional draft, attachment, submission and completion bridge
@@ -261,11 +103,10 @@ export function bindComposerBridge({ composer, bridge, reactive, dispatch } = {}
 		state.disposeReactive = reactive.createRoot((dispose) => {
 			let firstDraft = true;
 			reactive.effect(() => {
-				const text = readComposerText(composer);
-				const cursor = readComposerCursor(composer, text);
-				const pasteCount = readPasteTexts(composer).length;
-				void cursor;
-				void pasteCount;
+				// Reading these signals is what subscribes the effect to them.
+				readComposerText(composer);
+				void readComposerCursor(composer, readComposerText(composer));
+				void readPasteTexts(composer).length;
 				if (firstDraft) {
 					firstDraft = false;
 					return;
@@ -274,6 +115,7 @@ export function bindComposerBridge({ composer, bridge, reactive, dispatch } = {}
 			});
 			let firstCompletion = true;
 			reactive.effect(() => {
+				// Reading `completing()` subscribes the effect to completion state.
 				const open = typeof composer.completing === "function" ? composer.completing() : false;
 				if (open) extractCompletionState(composer);
 				if (firstCompletion) {

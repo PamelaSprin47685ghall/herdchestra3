@@ -1,5 +1,11 @@
-// The TUI fence captures the live InteractiveMode (shell, reactive surface,
-// and built-in Composer) and decorates the host UI dialog/status methods.
+// The TUI fence: capture the live `InteractiveMode` (shell, reactive surface,
+// and built-in Composer) once, and decorate the host UI dialog/status methods.
+//
+// The capture *state* lives in explicit owners: `createCaptureHub()` creates one
+// hub per runtime, the prototype patch publishes into every live hub, and each
+// runtime reads only its own. `getLastCapture` is the process-wide fallback for
+// callers that have no runtime yet (the extension entry).
+
 const CAPTURE = Symbol.for("herd.omp.ui.interactiveModeCapture");
 const DIALOG_OPTION_INDEX = {
 	select: 2,
@@ -12,18 +18,87 @@ const DIALOG_OPTION_INDEX = {
 };
 const ONE_WAY = ["notify", "setStatus", "setWidget", "setTitle", "setWorkingMessage"];
 
-let lastCapture = null;
-let lastNotified = null;
-const captureListeners = new Set();
+// Every live hub, so one prototype capture reaches each runtime's owner. A hub
+// that has been disposed leaves the registry with its listeners. This is the
+// process's one capture registry: the class patch is installed on a prototype
+// shared by every runtime in the process, so fan-out has exactly one owner.
+const captureRegistry = {
+	hubs: new Set(),
+	/** The fallback hub for callers that have no runtime of their own yet. */
+	fallback: null,
+	publish(value) {
+		for (const hub of this.hubs) hub.publish(value);
+	},
+	add(hub) {
+		this.hubs.add(hub);
+		return hub;
+	},
+	remove(hub) {
+		this.hubs.delete(hub);
+	},
+};
 
-export function getLastCapture() {
-	return lastCapture;
+/** One owner for the capture reading and its listeners. */
+export function createCaptureHub() {
+	let lastCapture = null;
+	let lastNotified = null;
+	let disposed = false;
+	const listeners = new Set();
+
+	function publish(value) {
+		if (disposed) return;
+		lastCapture = value;
+		const changed =
+			lastNotified?.mode !== value?.mode ||
+			lastNotified?.shell !== value?.shell ||
+			lastNotified?.surface !== value?.surface ||
+			lastNotified?.composer !== value?.composer;
+		if (changed) {
+			lastNotified = value;
+			for (const listener of listeners) {
+				try {
+					listener(value);
+				} catch {
+					// A listener must not break the host lifecycle.
+				}
+			}
+		}
+	}
+
+	const hub = {
+		publish,
+		getLastCapture: () => lastCapture,
+		subscribe(listener) {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
+		dispose() {
+			disposed = true;
+			listeners.clear();
+			captureRegistry.remove(hub);
+		},
+	};
+	return captureRegistry.add(hub);
 }
 
-export function subscribeComposerCapture(listener) {
-	captureListeners.add(listener);
-	return () => captureListeners.delete(listener);
+// The process-wide fallback for callers that have no runtime of their own (the
+// extension entry installs the class patch before any runtime exists). A class
+// patch outlives any one runtime, so this hub is never disposed: it keeps the
+// last capture for opportunistic probing.
+captureRegistry.fallback = createCaptureHub();
+
+/** Publish a capture into every live hub. */
+function publishCapture(value) {
+	captureRegistry.publish(value);
+	try {
+		const state = value?.mode?.constructor?.prototype?.[CAPTURE];
+		state?.callback?.(value);
+	} catch {
+		// An onCaptured hook must not break the host lifecycle either.
+	}
 }
+
+export const getLastCapture = () => captureRegistry.fallback?.getLastCapture() ?? null;
 
 function captureSnapshot(instance) {
 	if (!instance || typeof instance !== "object") return null;
@@ -31,31 +106,6 @@ function captureSnapshot(instance) {
 	const surface = instance.surface ?? shell?.surface ?? null;
 	const composer = instance.composer ?? null;
 	return { mode: instance, shell, surface, composer };
-}
-
-export function publishCapture(value) {
-	lastCapture = value;
-	const changed =
-		lastNotified?.mode !== value?.mode ||
-		lastNotified?.shell !== value?.shell ||
-		lastNotified?.surface !== value?.surface ||
-		lastNotified?.composer !== value?.composer;
-	if (changed) {
-		lastNotified = value;
-		for (const listener of captureListeners) {
-			try {
-				listener(value);
-			} catch {
-				// A listener must not break the host lifecycle.
-			}
-		}
-	}
-	try {
-		const state = value?.mode?.constructor?.prototype?.[CAPTURE];
-		state?.callback?.(value);
-	} catch {
-		// An onCaptured hook must not break the host lifecycle either.
-	}
 }
 
 function findDescriptor(proto, key) {
@@ -66,6 +116,11 @@ function findDescriptor(proto, key) {
 	return null;
 }
 
+/**
+ * Install the prototype capture wrapper once per class. The wrapper publishes
+ * into every live hub, so each runtime owns its own reading while the class
+ * patch stays a single idempotent installation.
+ */
 export function installInteractiveModeCapture({ InteractiveModeClass, onCaptured } = {}) {
 	if (!InteractiveModeClass?.prototype) return { installed: false };
 	const proto = InteractiveModeClass.prototype;
@@ -108,8 +163,9 @@ export function installInteractiveModeCapture({ InteractiveModeClass, onCaptured
 }
 
 /**
- * Synchronously capture the live InteractiveMode bound to `ui` via the side-effect-free
- * `getToolsExpanded()` query, which reads `InteractiveMode.prototype.toolOutputExpanded`.
+ * Synchronously capture the live InteractiveMode bound to `ui` via the
+ * side-effect-free `getToolsExpanded()` query, which reads
+ * `InteractiveMode.prototype.toolOutputExpanded`.
  */
 export function probeInteractiveMode(ui) {
 	try {
@@ -117,7 +173,7 @@ export function probeInteractiveMode(ui) {
 	} catch {
 		// Probing is opportunistic; pre-captured instances remain available.
 	}
-	return lastCapture;
+	return getLastCapture();
 }
 
 const DIALOG_WRAPPER = Symbol.for("herd.omp.ui.dialogWrapper");

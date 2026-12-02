@@ -1,119 +1,9 @@
-// Reactive surface watcher and TSP event router for omp 19.3's `Surface`.
+// TSP event routing: the pure decision layer between a web frame and the live
+// reactive `Surface`.
 //
-// Constructs a dedicated `Reconciler(surface, "s:web", env, schedule)` without
-// touching `NativeBackend.start()`, keeping the local terminal renderer intact
-// while streaming exact TSP tuple diffs and JSON-safe overlay summaries to Web.
-
-function plainTitle(value) {
-	if (typeof value === "string" && value.trim()) return value.trim();
-	if (Array.isArray(value)) {
-		const joined = value
-			.map((part) => (typeof part === "string" ? part : part && typeof part === "object" ? String(part.t ?? part.text ?? "") : ""))
-			.join("")
-			.trim();
-		return joined || undefined;
-	}
-	return undefined;
-}
-
-function nodeTitle(node, depth = 0) {
-	if (!node || depth > 2) return undefined;
-	const props = typeof node.props === "function" ? node.props() ?? {} : {};
-	const direct = plainTitle(props.title) ?? plainTitle(props.head) ?? plainTitle(props.label);
-	if (direct) return direct;
-	const children = typeof node.children === "function" ? node.children() : [];
-	for (const child of children) {
-		const found = nodeTitle(child, depth + 1);
-		if (found) return found;
-	}
-	return undefined;
-}
-
-function summarizeLayerOverlays(surface, reconciler) {
-	const rawLayer = typeof surface?.layer === "function" ? surface.layer() : [];
-	if (!Array.isArray(rawLayer) || rawLayer.length === 0) return [];
-	const seen = new Set();
-	const out = [];
-	for (const [index, node] of rawLayer.entries()) {
-		if (!node || node.disposed) continue;
-		const props = typeof node.props === "function" ? node.props() ?? {} : {};
-		if (props.hidden === true) continue;
-		const wireId = reconciler?.idOf?.(node);
-		const nodeKey = typeof node.key === "function" ? node.key() : undefined;
-		const baseId =
-			(typeof wireId === "string" && wireId) ||
-			(typeof nodeKey === "string" && nodeKey) ||
-			`overlay-${index}`;
-		let id = baseId;
-		for (let suffix = 2; seen.has(id); suffix += 1) id = `${baseId}#${suffix}`;
-		seen.add(id);
-		const kind = typeof node.kind === "string" && node.kind ? node.kind : "overlay";
-		const title = nodeTitle(node);
-		out.push({ id, kind, ...(title ? { title } : {}) });
-	}
-	return out;
-}
-
-export function attachSurfaceWatcher({ surface, shell, ReconcilerClass, onFrame, env } = {}) {
-	if (!surface || typeof ReconcilerClass !== "function") return null;
-
-	let disposed = false;
-	let pendingTick = false;
-	let sequence = 0;
-	let lastOverlayKey = "";
-	let reconciler = null;
-
-	const nativeEnv = env ?? {
-		cols: () => {
-			const cols = Number(shell?.size?.()?.columns);
-			return Number.isFinite(cols) && cols > 0 ? cols : 120;
-		},
-		rows: () => {
-			const rows = Number(shell?.size?.()?.rows);
-			return Number.isFinite(rows) && rows > 0 ? rows : 40;
-		},
-		hasFeature: () => false,
-	};
-
-	const tick = () => {
-		if (disposed || !reconciler) return;
-		try {
-			const frame = reconciler.reconcile();
-			const ops = Array.isArray(frame) ? frame : (frame?.ops ?? []);
-			const overlays = summarizeLayerOverlays(surface, reconciler);
-			const overlayKey = overlays.map((item) => `${item.id}:${item.kind}:${item.title ?? ""}`).join("|");
-			const overlaysChanged = overlayKey !== lastOverlayKey;
-			if (ops.length > 0 || overlaysChanged) {
-				lastOverlayKey = overlayKey;
-				onFrame?.({ sf: "s:web", s: ++sequence, ops, overlays });
-			}
-		} catch {
-			// A transient surface error must not tear down the terminal loop.
-		}
-	};
-
-	const schedule = () => {
-		if (disposed || pendingTick) return;
-		pendingTick = true;
-		queueMicrotask(() => {
-			pendingTick = false;
-			if (!disposed) tick();
-		});
-	};
-
-	reconciler = new ReconcilerClass(surface, "s:web", nativeEnv, schedule);
-	schedule();
-
-	return {
-		reconciler,
-		tick,
-		dispose() {
-			if (disposed) return;
-			disposed = true;
-			reconciler?.dispose?.();
-		},
-	};
-}
+// Nothing here creates a watcher or holds state: a routing function is given
+// the current runtime handles and one web event, and answers whether the event
+// was accepted. The reconciler/scheduler mechanics live in `./surface.mjs`.
 
 function toUiEvent(event, key, resolveItem) {
 	switch (event.ev) {
@@ -194,6 +84,8 @@ function resolveFocusPath(surface, reconciler, dispatch) {
 	return [focused];
 }
 
+// A shell without `input()` (a headless surface) gets decoded keys delivered
+// through the focus path instead.
 function deliverInputFallback(inputEvent, surface, shell, reconciler, dispatch) {
 	const path = resolveFocusPath(surface, reconciler, dispatch);
 	const focused = path.at(-1);
@@ -212,18 +104,41 @@ function deliverInputFallback(inputEvent, surface, shell, reconciler, dispatch) 
 	}
 }
 
+// A `send` only lands on a sendable editor/input field: the browser cannot
+// submit a hidden, disabled, or read-only one.
+function acceptsSend(field, text) {
+	if (!field || (field.kind !== "editor" && field.kind !== "input")) return false;
+	const props = typeof field.props === "function" ? field.props() ?? {} : {};
+	if (props.sendable !== true || props.readonly || props.hidden || props.disabled === true) return false;
+	return typeof text === "string" && text.trim() !== "";
+}
+
+// An edit/undo that replaces the whole field clears a stale selection anchor.
+function clearStaleSelection(field, ui) {
+	const selection = field?.fieldSelection;
+	if (!selection || selection.anchor === null || (ui.type !== "edit" && ui.type !== "undo")) return;
+	const props = typeof field.props === "function" ? field.props() ?? {} : {};
+	const text = typeof props.text === "string" ? props.text : "";
+	if (ui.type === "undo" || ui.len === text.length) selection.anchor = null;
+}
+
+// Focus may only leave a modal overlay once the modal itself has allowed it.
+function focusTarget(field, surface, reconciler, dispatch, path) {
+	const focusPath = resolveFocusPath(surface, reconciler, dispatch);
+	const modal = focusPath.findLast((node) => {
+		if (node?.kind !== "overlay") return false;
+		const props = typeof node.props === "function" ? node.props() ?? {} : {};
+		return props.modal === true && !props.hidden;
+	});
+	if (!modal || path.includes(modal)) surface.focus(field);
+}
+
 /**
  * Route one Web TSP event or raw key sequence into omp 19.3's reactive Surface.
+ *
+ * @returns {{ ok: boolean }} whether the event was accepted
  */
-export function routeSurfaceEvent({
-	reconciler,
-	shell,
-	surface,
-	dispatch,
-	reactive,
-	onAfterInput,
-	event,
-} = {}) {
+export function routeSurfaceEvent({ reconciler, shell, surface, dispatch, reactive, onAfterInput, event } = {}) {
 	if (!event || typeof event !== "object") return { ok: false };
 	const runBatch = typeof reactive?.batch === "function" ? reactive.batch : (fn) => fn();
 
@@ -248,21 +163,8 @@ export function routeSurfaceEvent({
 	if (!Array.isArray(path) || path.length === 0) return { ok: false };
 	if (typeof dispatch?.bubbleEvent !== "function") return { ok: false };
 
-	if (event.ev === "send") {
-		const field = path.at(-1);
-		if (!field || (field.kind !== "editor" && field.kind !== "input")) return { ok: false };
-		const props = typeof field.props === "function" ? field.props() ?? {} : {};
-		if (
-			props.sendable !== true ||
-			props.readonly ||
-			props.hidden ||
-			props.disabled === true ||
-			typeof event.text !== "string" ||
-			event.text.trim() === ""
-		) {
-			return { ok: false };
-		}
-	}
+	const field = path.at(-1);
+	if (event.ev === "send" && !acceptsSend(field, event.text)) return { ok: false };
 
 	const key = typeof dispatch.keypathOf === "function" ? dispatch.keypathOf(path) : "";
 	const resolveItem = (rawItem) => {
@@ -273,22 +175,10 @@ export function routeSurfaceEvent({
 	if (!ui) return { ok: false };
 
 	runBatch(() => {
-		const field = path.at(-1);
-		const selection = field?.fieldSelection;
-		if (selection && selection.anchor !== null && (ui.type === "edit" || ui.type === "undo")) {
-			const props = typeof field.props === "function" ? field.props() ?? {} : {};
-			const text = typeof props.text === "string" ? props.text : "";
-			if (ui.type === "undo" || ui.len === text.length) selection.anchor = null;
-		}
+		clearStaleSelection(field, ui);
 		const handled = dispatch.bubbleEvent(path, ui);
 		if (!handled && ui.type === "focus" && typeof surface?.focus === "function") {
-			const focusPath = resolveFocusPath(surface, reconciler, dispatch);
-			const modal = focusPath.findLast((node) => {
-				if (node?.kind !== "overlay") return false;
-				const props = typeof node.props === "function" ? node.props() ?? {} : {};
-				return props.modal === true && !props.hidden;
-			});
-			if (!modal || path.includes(modal)) surface.focus(field);
+			focusTarget(field, surface, reconciler, dispatch, path);
 		}
 	});
 	onAfterInput?.();

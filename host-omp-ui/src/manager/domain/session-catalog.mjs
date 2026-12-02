@@ -1,13 +1,11 @@
 // Machine-wide session catalog: normalization, id-addressed lookup and the
 // real `tmux` + `omp --resume` launch plan.
 //
-// This module reads no host object and writes nothing: the manager process owns
-// the machine-wide list, instances only supply raw records. Two defaults are
-// ambient on purpose — the login shell comes from `process.env.SHELL` and a
-// launch id is minted per call — so a caller that needs them fixed passes them.
+// This module reads no host object and writes nothing. `shell` and `launchId`
+// are required parameters for both launch builders; callers at the host/ticket
+// boundary supply them explicitly so this domain module stays deterministic.
 
 import { isAbsolute } from "node:path";
-import { randomUUID } from "node:crypto";
 
 const TMUX_NAME_PREFIX = "omp-";
 
@@ -143,9 +141,11 @@ function tmuxArgs({ tmuxSession, cwd, shell, commandLine }) {
 	];
 }
 
-export function buildNewLaunch({ cwd, ompPath = "omp", shell = process.env.SHELL || "/bin/sh", contextPath, launchId = randomUUID() }) {
+export function buildNewLaunch({ cwd, ompPath = "omp", shell, contextPath, launchId }) {
 	if (!cwd) throw Object.assign(new Error("working directory is required"), { code: "missing_cwd" });
 	if (typeof cwd !== "string" || !isAbsolute(cwd) || cwd.split(/[\\/]/).includes("..")) throw Object.assign(new Error("invalid working directory"), { code: "invalid_cwd" });
+	if (typeof shell !== "string" || !shell) throw Object.assign(new Error("shell is required"), { code: "missing_shell" });
+	if (typeof launchId !== "string" || !launchId) throw Object.assign(new Error("launchId is required"), { code: "missing_launch_id" });
 	const tmuxSession = tmuxSessionName(launchId);
 	const commandLine = launchCommand({ ompPath, launchId, contextPath });
 	return {
@@ -158,7 +158,9 @@ export function buildNewLaunch({ cwd, ompPath = "omp", shell = process.env.SHELL
 	};
 }
 
-export function buildResumeLaunch({ session, ompPath = "omp", shell = process.env.SHELL || "/bin/sh", contextPath, launchId = randomUUID() }) {
+export function buildResumeLaunch({ session, ompPath = "omp", shell, contextPath, launchId }) {
+	if (typeof shell !== "string" || !shell) throw Object.assign(new Error("shell is required"), { code: "missing_shell" });
+	if (typeof launchId !== "string" || !launchId) throw Object.assign(new Error("launchId is required"), { code: "missing_launch_id" });
 	const record = normalizeSessionRecord(session);
 	const cwd = record.cwd;
 	if (!cwd) throw missingCwdError(record);
