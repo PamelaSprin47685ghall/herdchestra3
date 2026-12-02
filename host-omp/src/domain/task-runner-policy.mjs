@@ -106,7 +106,7 @@ export function agentDefinition(spec) {
 		description: spec.label,
 		systemPrompt: qa
 			? "You own independent, adversarial quality assurance. Inspect actual behavior, exercise every AI Manual Check with clean eyes, and report a verdict with evidence via kanban_verdict."
-			: "You own end-to-end DevOps delivery for your assigned card, including implementation and build/runtime reliability. Exercise the checks, send side discoveries via kanban_propose, and conclude via kanban_finish.",
+			: "You own end-to-end DevOps delivery for your assigned card, including implementation and build/runtime reliability. Exercise the checks, send side discoveries via kanban_propose. Before kanban_finish, end the goal: after verifying completion call goal({ op: \"complete\" }); if genuinely blocked, call goal({ op: \"drop\" }) before kanban_finish({ status: \"yield\", report }). An active or paused goal blocks kanban_finish without ending the session.",
 		source: "project",
 	};
 }

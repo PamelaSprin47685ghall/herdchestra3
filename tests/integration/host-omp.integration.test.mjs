@@ -135,6 +135,14 @@ function makeRootCtx(cwd, { hasUI = false } = {}) {
 	const jobs = new Map();
 	let nextJob = 1;
 	let aborted = false;
+	let goalState;
+	const goalRuntime = {
+		async createGoal({ objective }) { goalState = { enabled: true, goal: { objective, status: "active" } }; },
+		async dropGoal() { goalState = undefined; },
+		async resumeGoal() { goalState.enabled = true; goalState.goal.status = "active"; },
+		async completeGoalFromTool() { goalState.enabled = false; goalState.goal.status = "complete"; },
+		buildContinuationPrompt() { return goalState?.goal.status === "active" ? "continue goal" : undefined; },
+	};
 
 	return {
 		cwd,
@@ -151,7 +159,8 @@ function makeRootCtx(cwd, { hasUI = false } = {}) {
 		},
 		session: {
 			getToolByName: () => undefined,
-			goalRuntime: { async dropGoal() {}, async createGoal() {}, buildContinuationPrompt() {} },
+			goalRuntime,
+			getGoalModeState: () => goalState,
 			asyncJobManager: {
 				register(type, label, run) {
 					const id = `job-${nextJob++}`;
@@ -211,6 +220,8 @@ describe("host-omp integration", () => {
 		expect(nextTurn.message).toBeUndefined();
 		expect(wired.engine.station.snapshot().triage).toHaveLength(0);
 		// Steward dispatches directly without consuming a redundant user triage item.
+		expect(pi.tools.get("kanban_finish").description).toContain('goal({ op: "complete" })');
+		expect(pi.tools.get("kanban_finish").description).toContain('goal({ op: "drop" })');
 		const applied = await execute(pi, root, "kanban_triage_apply", { emit: [cardInput("Fix bug", "Patch root cause")] });
 		expect(applied.isError).toBeUndefined();
 		expect(text(applied)).toStartWith("emit:K-001");
@@ -265,6 +276,9 @@ describe("host-omp integration", () => {
 			await untilStageReady(() => pending.length > 0);
 			const job = pending.shift();
 			const child = { cwd, agent: { id: job.opts.id, kind: "sub" } };
+			const session = makeRootCtx(cwd).session;
+			await wired.registry.bindingOf(job.opts.id).onContract([], session);
+			await session.goalRuntime.completeGoalFromTool();
 			await pi.tools.get("kanban_finish").execute("finish", { status: "done", report: "done" }, undefined, undefined, child);
 			job.resolve({ exitCode: 0, output: "done" });
 			await Bun.sleep(30);
@@ -438,6 +452,7 @@ describe("host-omp integration", () => {
 		expect(text(await execute(two.child, two.ctx, "read", { path: uri }))).toBe("First revision");
 
 		// sendUserMessage has queued the delta, but DevOps is still acting on its old turn.
+		await one.ctx.session.goalRuntime.dropGoal();
 		const stale = await execute(one.child, one.ctx, "kanban_finish", { status: "yield", report: "Blocked on the initial mission" });
 		expect(stale.details.code).toBe("CONTRACT_CHANGED");
 		expect(runs.find(({ opts }) => opts.id === one.ctx.agent.id).opts.signal.aborted).toBe(false);
@@ -537,9 +552,18 @@ describe("host-omp integration", () => {
 			const childCtx = { cwd, agent: { id: opts.id, kind: "sub" } };
 			opts.onToolResult?.({ toolName: "read", isError: false, text: "read src/a.mjs" });
 			if (opts.agent.name === "kanban-devops") {
+				const session = makeRootCtx(cwd).session;
+				await wired.registry.bindingOf(opts.id).onContract([], session);
+				expect(session.getGoalModeState().goal.objective).toBe(opts.task);
+				const blocked = await pi.tools.get("kanban_finish").execute("early", { status: "done", report: "too early" }, undefined, undefined, childCtx);
+				expect(blocked.details.code).toBe("GOAL_NOT_ENDED");
+				expect(text(blocked)).toContain('goal({ op: "complete" })');
+				expect(opts.signal.aborted).toBe(false);
+				expect(wired.engine.station.cardView(wired.registry.bindingOf(opts.id).cardId).card.column).toBe("in-progress");
 				await pi.tools.get("kanban_propose").execute("p1", {
 					items: [{ title: "Minor doc nit", body: "Typo in README" }],
 				}, undefined, undefined, childCtx);
+				await session.goalRuntime.completeGoalFromTool();
 				await pi.tools.get("kanban_finish").execute("f1", {
 					status: "done",
 					report: "Implemented fix and manually verified boundary cases.",

@@ -58,11 +58,20 @@ export function createTaskRunner({
 }) {
 	let launchSeq = 0;
 
+	async function enableGoalTool(session) {
+		if (typeof session.getEnabledToolNames !== "function" || typeof session.setActiveToolsByName !== "function") return;
+		const names = session.getEnabledToolNames();
+		if (!names.includes("goal")) await session.setActiveToolsByName([...names, "goal"]);
+		if (!session.getEnabledToolNames().includes("goal")) throw new Error("OMP goal tool unavailable for DevOps session");
+	}
+
 	async function armGoal(session, objective) {
 		const goal = session?.goalRuntime;
 		if (!goal?.createGoal || !goal?.dropGoal || !goal?.buildContinuationPrompt) throw new Error("OMP task goal runtime unavailable");
 		await goal.dropGoal();
 		await goal.createGoal({ objective });
+		try { await enableGoalTool(session); }
+		catch (error) { await goal.dropGoal(); throw error; }
 		return goal;
 	}
 
@@ -122,6 +131,7 @@ export function createTaskRunner({
 		let checkpointRef;
 		let contractVerified = false;
 		let goal;
+		let goalSession;
 		let goalError;
 		let key;
 		let resumeController;
@@ -132,14 +142,27 @@ export function createTaskRunner({
 			epoch: spec.epoch,
 			subscriberId: spec.id,
 			onTerminal,
+			async beforeFinish() {
+				if (!goalSession || typeof goalSession.getGoalModeState !== "function") return "The DevOps goal is not available yet; continue working and retry when goal mode is ready.";
+				const state = goalSession.getGoalModeState();
+				const status = state?.goal?.status;
+				if (!status || status === "complete" || status === "dropped") return undefined;
+				if (status === "paused") { await goal.resumeGoal(); await enableGoalTool(goalSession); }
+				return "The DevOps goal has not ended. Finish and verify the work, then call goal({ op: \"complete\" }) before kanban_finish. If genuinely blocked, call goal({ op: \"drop\" }) before kanban_finish({ status: \"yield\", report }). A paused goal is resumed so its goal tool remains available.";
+			},
 			get preserveTools() { return spec.role === "devops" && Boolean(runtime?.AgentRegistry); },
 			get resuming() { return resuming; },
 			async onContract(tools, session) {
 				if (devops && !goal && !goalError) {
-					try { goal = await armGoal(session, resuming ? `${spec.prompt}\n\n${spec.resumePrompt}` : spec.prompt); }
+					try {
+						goal = await armGoal(session, resuming ? `${spec.prompt}\n\n${spec.resumePrompt}` : spec.prompt);
+						goalSession = session;
+					}
 					catch (error) { goalError = error; runController.abort("KANBAN_GOAL_UNAVAILABLE"); }
 				}
-				observedContract = toolFingerprint(tools);
+				const enabled = session?.getEnabledToolNames?.();
+				const inventory = enabled && session?.getAllToolInfos?.();
+				observedContract = toolFingerprint(inventory ? inventory.filter(({ name }) => enabled.includes(name)) : tools);
 				// OMP 19.4.1 reports unset effort on spawn and restores it as "off".
 				const effort = session?.configuredThinkingLevel?.() ?? "off";
 				const liveModel = session?.model;
@@ -253,6 +276,7 @@ export function createTaskRunner({
 						contractVerified = liveContractMatches(ref, registered.session);
 						if (!contractVerified) throw new Error("DevOps live session contract drifted.");
 						goal = await armGoal(registered.session, `${spec.prompt}\n\n${spec.resumePrompt}`);
+						goalSession = registered.session;
 					}
 					singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, signal: AbortSignal.any([runController.signal, resumeController.signal]), get message() {
 						// OMP reads the message after reviving the session and replaying its start hooks.
@@ -269,7 +293,7 @@ export function createTaskRunner({
 				resuming = false;
 			}
 			if (!sessionResumed && !terminalCommitted && !runController.signal.aborted) {
-				if (goal) { await goal.dropGoal(); goal = undefined; }
+				if (goal) { await goal.dropGoal(); goal = undefined; goalSession = undefined; }
 				observedContract = undefined;
 				lastUsage = undefined;
 				if (artifactsDir) {
@@ -286,14 +310,17 @@ export function createTaskRunner({
 			if (goalError) throw goalError;
 			if (devops && !goal && !terminalCommitted && !runController.signal.aborted) throw new Error("DevOps task started without an OMP goal runtime");
 			for (let n = 0; devops && goal && n < getMaxGoalNudges() && !terminalCommitted && !runController.signal.aborted && singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted; n++) {
-				let message = goal.buildContinuationPrompt();
-				if (!message) {
-					goal = await armGoal({ goalRuntime: goal }, sessionResumed ? `${spec.prompt}\n\n${spec.resumePrompt}` : spec.prompt);
-					message = goal.buildContinuationPrompt();
-				}
-				if (!message) throw new Error("OMP task goal continuation prompt unavailable");
+				const status = goalSession?.getGoalModeState?.()?.goal?.status;
+				if (status === "paused") { await goal.resumeGoal(); await enableGoalTool(goalSession); }
+				const message = status === "complete" || status === "dropped" || !status
+					? "Your goal has ended, but the card is still in progress. Call kanban_finish now with the appropriate status and evidence; if blocked, report the blocker with status yield."
+					: goal.buildContinuationPrompt() ?? "Your goal remains unfinished. Continue the work, or drop the goal if genuinely blocked, before calling kanban_finish.";
 				if (typeof runtime?.runSubagentFollowUpTurn !== "function") throw new Error("OMP task goal continuation unavailable");
 				singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, message });
+			}
+
+			if (devops && !terminalCommitted && !runController.signal.aborted && singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted) {
+				throw new Error("DevOps stopped without kanban_finish after exhausting goal continuation nudges.");
 			}
 
 			const { output: outputText, rawError } = nativeResultDetails(singleResult, terminalCommitted);

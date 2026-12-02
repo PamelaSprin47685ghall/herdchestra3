@@ -25,6 +25,7 @@ import {
 	wakeCapability,
 } from "../domain/activation-policy.mjs";
 import { formatDiagnostics, record, snapshot as diagSnapshot } from "../host/diagnostics.mjs";
+import { goalFinishError, goalToolDescription } from "../host/goal-finish-gate.mjs";
 import { createGoalNudgeGuard } from "../host/goal-nudge-guard.mjs";
 import { createKanbanEventBridge } from "../host/kanban-events.mjs";
 import { getProcessRegistry } from "../host/process-registry.mjs";
@@ -136,7 +137,10 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	for (const tool of bootEngine.tools) {
 		pi.registerTool({
 			...tool,
+			description: goalToolDescription(tool),
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
+				const blocked = await goalFinishError(tool.name, roleOf(ctx));
+				if (blocked) return blocked;
 				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
 				const liveTool = liveEngine.tools.find((t) => t.name === tool.name) ?? tool;
 				const result = await liveTool.execute(toolCallId, params, signal, onUpdate, ctx);

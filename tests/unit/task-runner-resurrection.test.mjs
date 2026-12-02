@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTaskRunner } from "../../host-omp/src/host/task-runner.mjs";
 
-const fakeGoal = () => ({ objective: undefined, async dropGoal() { this.objective = undefined; }, async createGoal({ objective }) { this.objective = objective; }, buildContinuationPrompt() {} });
+const fakeGoal = () => ({ objective: undefined, status: undefined, async dropGoal() { this.objective = undefined; this.status = undefined; }, async createGoal({ objective }) { this.objective = objective; this.status = "active"; }, complete() { this.status = "complete"; }, buildContinuationPrompt() {} });
 const dirs = [];
 afterEach(async () => { await Promise.all(dirs.splice(0).map((cwd) => rm(cwd, { force: true, recursive: true }))); });
 
@@ -72,6 +72,7 @@ test("live idle DevOps session validates contract directly on follow-up and rele
 	let liveTools = [...tools];
 	const liveSession = {
 		goalRuntime: fakeGoal(),
+		getGoalModeState() { return this.goalRuntime.status ? { goal: { status: this.goalRuntime.status } } : undefined; },
 		model: { provider: "p", id: "m" },
 		configuredThinkingLevel: () => "low",
 		getEnabledToolNames: () => liveTools.map((t) => t.name),
@@ -92,6 +93,11 @@ test("live idle DevOps session validates contract directly on follow-up and rele
 		},
 		async runSubagentFollowUpTurn(input) {
 			expect(liveSession.goalRuntime.objective).toBe("full\n\nfollow up");
+			const binding = bindings.get(input.id);
+			expect(await binding.beforeFinish()).toContain("goal has not ended");
+			expect(input.signal.aborted).toBe(false);
+			liveSession.goalRuntime.complete();
+			expect(await binding.beforeFinish()).toBeUndefined();
 			calls.push({ resume: input.message, id: input.id });
 			bindings.get(input.id).onTerminal();
 			return { exitCode: 0, output: "continued" };
