@@ -4,13 +4,14 @@
 // eagerly at startup (not deferred until first user input), then delegates all
 // wiring to the mechanical composition root in `./activation/index.mjs`.
 
+import * as omp from "@oh-my-pi/pi-coding-agent";
 import { wireExtension } from "./activation/index.mjs";
 
 export function activate(pi, env = process.env) {
 	if (typeof pi?.registerMessageRenderer === "function") {
 		pi.registerMessageRenderer("herd3/noop", () => undefined);
 	}
-	return wireExtension(pi, env, { loadOmp: () => import("@oh-my-pi/pi-coding-agent") });
+	return wireExtension(pi, env, { loadOmp: async () => omp });
 }
 
 export default activate;

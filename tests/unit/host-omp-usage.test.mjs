@@ -41,7 +41,7 @@ describe("usage helpers", () => {
 		const line = usageLine(s);
 		expect(line).toBe("Tokens: 0.5k in (60.0% cached) -> 2.0k out | $0.123");
 		expect(line).not.toMatch(/[¥𝟬-𝟵]/u);
-		expect(usageLine(s, 4000)).toContain("+4.0k worker tok");
+		expect(usageLine(s, 4000)).toContain("+4.0k task tok");
 		expect(usageLine({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 })).toBe("");
 	});
 
@@ -68,30 +68,31 @@ describe("usage helpers", () => {
 describe("status widget", () => {
 	function ui() {
 		const calls = [];
-		return { calls, hasUI: true, ui: { setWidget: (k, v) => calls.push([k, v]) } };
+		const ctx = { calls, hasUI: true, ui: { setWidget() { throw new Error("extra widget"); } } };
+		const widget = createStatusWidget({ loadOmp: async () => ({}), bind: () => ({ set: (line) => calls.push(line), dispose() {} }) });
+		return { ctx, widget, calls };
 	}
 
-	test("identical rendered line skips redraw", () => {
-		const ctx = ui();
-		const w = createStatusWidget();
-		w.attach(ctx);
+	test("identical rendered line skips redraw", async () => {
+		const { ctx, widget, calls } = ui();
+		await widget.attach(ctx);
 		const snap = { counts: { triage: 0, todo: 0, inProgress: 0, inReview: 0, done: 0, blocked: 0 } };
-		w.update(snap);
-		w.update(snap);
-		expect(ctx.calls.length).toBe(1);
-		w.updateUsage({ total: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }, extraTokens: 0 });
-		w.updateUsage({ total: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }, extraTokens: 0 });
-		expect(ctx.calls.length).toBe(2);
-		expect(ctx.calls[1][1].length).toBe(2);
+		widget.update(snap);
+		widget.update(snap);
+		widget.updateUsage({ total: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }, extraTokens: 0 });
+		widget.updateUsage({ total: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }, extraTokens: 0 });
+		expect(calls).toHaveLength(3);
+		expect(calls[2]).toContain("Kanban:");
+		expect(calls[2]).toContain("Tokens:");
+		expect(calls[2]).not.toContain("\n");
 	});
 
-	test("usage repaints through the attached UI ctx; tokens-only works without cost", () => {
-		const ctx = ui();
-		const w = createStatusWidget();
-		w.attach({ hasUI: false, ui: { setWidget() { throw new Error("must not be used"); } } });
-		w.attach(ctx);
-		w.updateUsage({ total: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }, extraTokens: 2500 });
-		expect(ctx.calls.at(-1)[1][0]).toBe("Tokens: 0.0k in (0.0% cached) -> 0.0k out | +2.5k worker tok");
+	test("usage repaints through the attached UI ctx; tokens-only works without cost", async () => {
+		const { ctx, widget, calls } = ui();
+		await widget.attach({ hasUI: false });
+		await widget.attach(ctx);
+		widget.updateUsage({ total: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }, extraTokens: 2500 });
+		expect(calls.at(-1)).toBe("Tokens: 0.0k in (0.0% cached) -> 0.0k out | +2.5k task tok");
 	});
 });
 
@@ -120,7 +121,7 @@ describe("task runner forwarding", () => {
 			onUsage,
 		});
 	}
-	const spec = { id: "a1", role: "worker", cardId: "K-1", epoch: 1, stage: "work", label: "t", prompt: "p" };
+	const spec = { id: "a1", role: "devops", cardId: "K-1", epoch: 1, stage: "devops", label: "t", prompt: "p" };
 
 	test("forwards usage/model/contextWindow when exposed and clears queues via result handles", async () => {
 		const events = [];

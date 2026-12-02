@@ -19,15 +19,15 @@ Every subsystem in `herdchestra3` follows the Ticket Station Method:
 ## 2. Herdchestra 3 Core Paradigm
 
 - **Steward = `flatMap: Triage+ -> Todo*`**:
-  - Steward (Root) has NO code/shell/spawn tools (not even `read`). Steward only talks to the user (`ask`) and mediates the board via `kanban_triage_apply`, `kanban_cancel`, `kanban_board`, `kanban_card`.
+  - Steward (Root) has no local file, shell, or spawn tools. `read`, `edit`, and `write` accept only `kanban://` virtual board documents; peer boards are read-only. Steward mediates work via `kanban_triage_apply` and `kanban_cancel`. DevOps and QA agents read Kanban documents and request revisions via `kanban_propose`.
   - No `join`, no polling, no automatic `done` push. Every finished card communicates back strictly by emitting a `side-triage` (`report` or `blocker`). Steward consumes it with `emit: []` to acknowledge/dismiss, or emits `1..N` new `todo` cards.
   - No static DAG edges (`after`/`$ref`). Fan-in happens naturally when Steward sees the arriving `side-triage` reports and manually emits the next card.
 - **Guarded Commands & AI Manual Checks**:
   - Every card declares explicit `guards` (when to finish directly, when to emit `side-triage`, when to `yield`) and `checks` (free-form AI manual verification scenarios).
 - **CSP Deadlock & Livelock Freedom**:
   - Task dependency graph is empty by construction (zero cycles, zero dangling dependencies).
-  - Resource locks: `WriteLock` (single global FIFO queue over canonical paths) + `BashLock` (global singleton FIFO queue with bounded lease timeout & `AbortSignal` dequeue), non-nested leaf tools → acyclic lock graph.
-  - Slot pool: terminal tools (`kanban_finish`, `kanban_verdict`) stop the subagent loop cleanly; `VERIFY (2) > EXECUTE (1)` drains `in-review` first.
+  - `WriteLock` serializes writes per canonical path for `edit`, `write`, `ast_edit`, `apply_patch`, and `manage_skill`. Disjoint writes can run concurrently; `bash` and `eval` are not locked.
+  - Slot pool: terminal tools (`kanban_finish`, `kanban_verdict`) stop the subagent loop cleanly; `QA (2) > DEVOPS (1)` drains `in-review` first.
   - Well-founded variant $\mu = (\text{maxCards} - N, \text{maxGen} - g, \text{maxRevisions} - r, \text{maxNudges} - k) \in \mathbb{N}^4$ strictly decreases on internal transitions → guaranteed convergence.
   - 3-state Steward wake machine (`IDLE` / `WAKING` / `ACTIVE`) + `presented` flag + atomic `onStewardEnd` check → zero lost wakeups, zero idle spin.
   - Per-card monotonic `epoch` fence rejects all stale late calls after cancel/pause/timeout.

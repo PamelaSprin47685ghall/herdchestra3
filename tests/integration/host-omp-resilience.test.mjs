@@ -8,7 +8,7 @@ import { wireHostDiagnosis } from "../../host-omp/src/activation/diagnosis.mjs";
 import { reset as resetDiag, snapshot } from "../../host-omp/src/host/diagnostics.mjs";
 import { resetProcessRegistry } from "../../host-omp/src/host/process-registry.mjs";
 import { createKanbanStorage } from "../../host-omp/src/host/storage.mjs";
-import { wrapBuiltInLockTools } from "../../host-omp/src/host/tool-gate.mjs";
+import { StatusMode, loadOmp } from "./host-status-fixture.mjs";
 
 const dirs = [];
 const tmp = () => {
@@ -35,17 +35,25 @@ function pi(extra = {}) {
 		},
 		registerTool() {},
 		registerCommand() {},
+		setActiveTools() {},
 		getAllTools: () => [],
 		...extra,
 	};
 }
 
 describe("tool-gate diagnostic", () => {
-	test("missing getAllTools/registerTool is recorded, not silent", () => {
-		expect(wrapBuiltInLockTools({}, { wrappedSet: new Set() })).toEqual([]);
+	test("missing inventory is diagnosed and local Steward reads still fail closed", async () => {
+		const host = pi({ getAllTools: undefined });
+		const cwd = tmp();
+		wireExtension(host, {}, { cwd, loadOmp });
+		const ctx = { cwd, agent: { id: "main" } };
+		await host.emit("session_start", {}, ctx);
+		const gate = host.handlers.get("tool_call")[0];
+		expect((await gate({ toolName: "read", input: { path: "local.txt" } }, ctx)).block).toBe(true);
 		const rec = snapshot().find((r) => r.domain === "tool-gate");
 		expect(rec).toBeTruthy();
 		expect(JSON.stringify(rec)).toContain("getAllTools");
+		await host.emit("session_shutdown", {}, ctx);
 	});
 });
 
@@ -139,19 +147,23 @@ describe("corrupt board quarantine", () => {
 });
 
 describe("message_end usage routing", () => {
-	test("hasUI:false context still updates the UI widget", async () => {
+	test("usage from a headless child updates the native status bar", async () => {
 		const cwd = tmp();
 		const host = pi({ sendUserMessage() {} });
-		wireExtension(host, {}, { cwd, runSubprocess: async () => ({}) });
-		const widgets = [];
-		const uiCtx = { cwd, hasUI: true, sessionManager: {}, agent: { id: "main" }, ui: { setWidget: (k, v) => widgets.push(v), notify() {} } };
+		wireExtension(host, {}, { cwd, loadOmp, runSubprocess: async () => ({}) });
+		const mode = new StatusMode();
+		const uiCtx = { cwd, hasUI: true, sessionManager: {}, agent: { id: "main" }, ui: mode.ui, session: { goalRuntime: { buildContinuationPrompt() {} } } };
 		await host.emit("session_start", {}, uiCtx);
 		await host.emit(
 			"message_end",
-			{ message: { role: "assistant", usage: { input: 2000, output: 500, cost: { total: 0.25 } } } },
+			{ message: { role: "assistant", usage: { input: 2000, output: 500, cacheRead: 800, cost: { total: 0.25 } } } },
 			{ cwd, hasUI: false, agent: { id: "child" } },
 		);
-		const last = widgets.at(-1);
-		expect(last.some((l) => l.includes("Tokens: 2.0k in") && l.includes("$0.250"))).toBe(true);
+		expect(mode.preview.leftSegments).toEqual(["model", "path", "status"]);
+		const line = mode.lines.get("herd3-kanban");
+		for (const value of ["Kanban", "Tokens: 2.8k in", "28.6% cached", "$0.250"]) expect(line).toContain(value);
+		await host.emit("session_shutdown", {}, uiCtx);
+		expect(mode.lines.size).toBe(0);
+		expect(mode.preview).toBeUndefined();
 	});
 });

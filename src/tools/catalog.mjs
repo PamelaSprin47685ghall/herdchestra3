@@ -1,56 +1,20 @@
-// Native `kanban_*` tool catalog (7 tools, strict role partitioning).
-//
-// Role breakdown:
-//   - Steward : kanban_triage_apply, kanban_cancel, kanban_board, kanban_card
-//   - Worker  : kanban_propose, kanban_finish, kanban_board, kanban_card
-//   - Verifier: kanban_verdict, kanban_propose, kanban_board, kanban_card
+// Native Kanban actions. Board and card documents use the kanban:// protocol.
 
 import { failure } from "../station/domain/primitives.mjs";
 
-export const STEWARD_KANBAN_TOOLS = Object.freeze([
-	"kanban_triage_apply",
-	"kanban_cancel",
-	"kanban_board",
-	"kanban_card",
-]);
-
-export const WORKER_KANBAN_TOOLS = Object.freeze([
-	"kanban_propose",
-	"kanban_finish",
-	"kanban_board",
-	"kanban_card",
-]);
-
-export const VERIFIER_KANBAN_TOOLS = Object.freeze([
-	"kanban_verdict",
-	"kanban_propose",
-	"kanban_board",
-	"kanban_card",
-]);
-
-export const ALL_KANBAN_TOOLS = Object.freeze([
-	"kanban_triage_apply",
-	"kanban_cancel",
-	"kanban_propose",
-	"kanban_finish",
-	"kanban_verdict",
-	"kanban_board",
-	"kanban_card",
-]);
-
-function formatResult(result, renderText) {
+function formatResult(result, renderText, details) {
 	if (!result?.ok) {
 		const code = result?.code ?? "ERROR";
 		const message = result?.message ?? "Operation failed.";
 		return {
 			content: [{ type: "text", text: `Error [${code}]: ${message}` }],
 			isError: true,
-			details: result,
+			details: { code },
 		};
 	}
 	return {
 		content: [{ type: "text", text: renderText(result) }],
-		details: result,
+		details: details?.(result),
 	};
 }
 
@@ -103,6 +67,7 @@ export function createToolCatalog({ station, host }) {
 						required: ["title", "mission", "guards", "checks"],
 						properties: {
 							title: { type: "string", description: "Short card title." },
+							estimatedMinutes: { anyOf: [{ type: "number", exclusiveMinimum: 0 }, { type: "string", pattern: "^\\d+(?:\\.\\d+)?m$" }], description: "Optional soft time estimate in minutes, e.g. 10 or 10m." },
 							mission: {
 								type: "string",
 								description: "Clear WHAT to achieve, preserving verbatim user constraints and contracts.",
@@ -126,15 +91,15 @@ export function createToolCatalog({ station, host }) {
 							},
 							review: {
 								type: "boolean",
-								description: "Whether to send to independent clean-eyes Verifier (default true).",
+								description: "Whether to send to independent clean-eyes QA (default true).",
 							},
 							model: {
 								type: "string",
-								description: "Optional model override for the Worker.",
+								description: "Optional model override for the DevOps.",
 							},
-							verifierModel: {
+							qaModel: {
 								type: "string",
-								description: "Optional model override for the Verifier.",
+								description: "Optional model override for the QA.",
 							},
 						},
 					},
@@ -150,13 +115,7 @@ export function createToolCatalog({ station, host }) {
 			const denied = requireRole(identity, ["steward"], "kanban_triage_apply");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executeTriageApply(params);
-			return formatResult(res, (out) => {
-				const emitted = out.emitted.length > 0
-					? out.emitted.map((c) => `${c.id} (${c.title})`).join(", ")
-					: "none (acknowledged/dismissed)";
-				const dispatched = out.dispatched.length > 0 ? ` | dispatched: ${out.dispatched.join(", ")}` : "";
-				return `Consumed [${out.consumed.join(", ")}] -> emitted: ${emitted}${dispatched}.`;
-			});
+			return formatResult(res, (out) => `${out.emitted.length ? `${out.consumed.join(",")}→${out.emitted.map((c) => c.id).join(",")}` : `ack:${out.consumed.join(",")}`}${out.dispatched.length ? `; run:${out.dispatched.join(",")}` : ""}`, (out) => ({ emitted: out.emitted.map(({ id }) => ({ id })) }));
 		},
 	};
 
@@ -179,7 +138,29 @@ export function createToolCatalog({ station, host }) {
 			const denied = requireRole(identity, ["steward"], "kanban_cancel");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executeCancel(params);
-			return formatResult(res, (out) => `Cancelled ${out.card.id} (${out.card.title}).`);
+			return formatResult(res, (out) => `${out.card.id}→cancelled`);
+		},
+	};
+
+	const resurrect = {
+		name: "kanban_resurrect",
+		label: "Kanban Resurrect",
+		loadMode: "essential",
+		description: "Steward: return any card to todo, resuming its DevOps session when compatible.",
+		parameters: {
+			type: "object",
+			additionalProperties: false,
+			required: ["id", "reason"],
+			properties: {
+				id: { type: "string", description: "Card ID (e.g. 'K-001')." },
+				reason: { type: "string", description: "Why the card should be resumed." },
+				instructions: { type: "string", description: "Optional DevOps follow-up instructions." },
+			},
+		},
+		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const denied = requireRole(resolveIdentity(host, ctx), ["steward"], "kanban_resurrect");
+			if (denied) return formatResult(denied, () => "");
+			return formatResult(station.executeResurrect(params), (out) => `${out.card.id}→todo${out.unchanged ? "" : `(resurrect#${out.card.resurrectCount})`}${out.dispatched.length ? `; run:${out.dispatched.join(",")}` : ""}`);
 		},
 	};
 
@@ -188,7 +169,7 @@ export function createToolCatalog({ station, host }) {
 		label: "Kanban Propose",
 		loadMode: "essential",
 		description:
-			"Worker/Verifier CPS side-triage: submit 1..N side discoveries or follow-up proposals into Steward triage without blocking.",
+			"DevOps/QA to Steward side channel: send discoveries, blockers, or requests to revise mission, guards, checks, or scope. Steward decides by editing kanban://K-xxx.",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -216,10 +197,10 @@ export function createToolCatalog({ station, host }) {
 		},
 		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const identity = resolveIdentity(host, ctx);
-			const denied = requireRole(identity, ["worker", "verifier"], "kanban_propose");
+			const denied = requireRole(identity, ["devops", "qa"], "kanban_propose");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executePropose(identity.cardId, identity.epoch, params);
-			return formatResult(res, (out) => `Queued side-triage: ${out.triageIds.join(", ")}. Continue your card.`);
+			return formatResult(res, (out) => `side:${out.triageIds.join(",")}`);
 		},
 	};
 
@@ -228,7 +209,7 @@ export function createToolCatalog({ station, host }) {
 		label: "Kanban Finish",
 		loadMode: "essential",
 		description:
-			"Worker terminal tool: finish your card (`done` -> in-review or done; `yield` -> blocked on Steward) and stop this task.",
+			"DevOps terminal tool: finish your card (`done` -> in-review or done; `yield` -> blocked on Steward) and stop this task.",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -247,13 +228,10 @@ export function createToolCatalog({ station, host }) {
 		},
 		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const identity = resolveIdentity(host, ctx);
-			const denied = requireRole(identity, ["worker"], "kanban_finish");
+			const denied = requireRole(identity, ["devops"], "kanban_finish");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executeFinish(identity.cardId, identity.epoch, params);
-			return formatResult(res, (out) => {
-				const triageNote = out.triageItem ? ` (emitted ${out.triageItem.id})` : "";
-				return `Card ${out.card.id} moved to ${out.card.column}${triageNote}. Ending task.`;
-			});
+			return formatResult(res, (out) => `${out.card.id}→${out.card.column}${out.triageItem ? `; side:${out.triageItem.id}` : ""}`, (out) => ({ stopLoop: out.stopLoop }));
 		},
 	};
 
@@ -262,7 +240,7 @@ export function createToolCatalog({ station, host }) {
 		label: "Kanban Verdict",
 		loadMode: "essential",
 		description:
-			"Verifier terminal tool: conclude independent review with APPROVE, REVISE (with exact repro), or ESCALATE, and stop this task.",
+			"QA terminal tool: conclude independent review with APPROVE, REVISE (with exact repro), or ESCALATE, and stop this task.",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -281,55 +259,12 @@ export function createToolCatalog({ station, host }) {
 		},
 		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const identity = resolveIdentity(host, ctx);
-			const denied = requireRole(identity, ["verifier"], "kanban_verdict");
+			const denied = requireRole(identity, ["qa"], "kanban_verdict");
 			if (denied) return formatResult(denied, () => "");
 			const res = station.executeVerdict(identity.cardId, identity.epoch, params);
-			return formatResult(res, (out) => {
-				const triageNote = out.triageItem ? ` (emitted ${out.triageItem.id})` : "";
-				return `Verdict ${params.decision} recorded for ${out.card.id} -> ${out.card.column}${triageNote}. Ending review.`;
-			});
+			return formatResult(res, (out) => `${out.card.id}→${out.card.column}(r${out.card.revisions})${out.triageItem ? `; side:${out.triageItem.id}` : ""}`, (out) => ({ stopLoop: out.stopLoop }));
 		},
 	};
 
-	const board = {
-		name: "kanban_board",
-		label: "Kanban Board",
-		loadMode: "essential",
-		description: "Read-only summary of all Kanban columns, active cards, limits, and pause state.",
-		parameters: {
-			type: "object",
-			additionalProperties: false,
-			properties: {
-				includeArchived: {
-					type: "boolean",
-					description: "Include yielded, blocked, and cancelled columns (default false).",
-				},
-			},
-		},
-		execute(_toolCallId, params) {
-			const res = station.boardView({ includeArchived: Boolean(params?.includeArchived) });
-			return formatResult(res, (out) => JSON.stringify(out, null, 2));
-		},
-	};
-
-	const card = {
-		name: "kanban_card",
-		label: "Kanban Card",
-		loadMode: "essential",
-		description: "Read-only full detail of a single card (K-xxx) or triage item (T-xxx).",
-		parameters: {
-			type: "object",
-			additionalProperties: false,
-			required: ["id"],
-			properties: {
-				id: { type: "string", description: "Card ID (K-xxx) or triage ID (T-xxx)." },
-			},
-		},
-		execute(_toolCallId, params) {
-			const res = station.cardView(params?.id);
-			return formatResult(res, (out) => JSON.stringify(out, null, 2));
-		},
-	};
-
-	return Object.freeze([triageApply, cancel, propose, finish, verdict, board, card]);
+	return Object.freeze([triageApply, cancel, resurrect, propose, finish, verdict]);
 }

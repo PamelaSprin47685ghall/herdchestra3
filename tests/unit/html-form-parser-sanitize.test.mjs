@@ -122,7 +122,7 @@ describe("html-form-parser — R-04 nested sanitize bypass", () => {
 	});
 
 	test("named character references cannot hide a dangerous scheme", () => {
-		// Verifier repro: `&colon;` and `&Tab;` are decoded by the browser before
+		// Regression: `&colon;` and `&Tab;` are decoded by the browser before
 		// the URL is resolved, so these attributes must be refused, not carried.
 		const repro = assertInert(
 			'<input name="a" placeholder="javascript&colon;alert(1)" value="&#x6a;avascript&colon;alert(1)"><a href="java&Tab;script:alert(1)">x</a>',

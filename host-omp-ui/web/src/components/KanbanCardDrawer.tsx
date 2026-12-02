@@ -191,7 +191,7 @@ export function KanbanCardDrawer({
                   <section>
                     <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-amber-500">
                       <ShieldAlertIcon className="size-3.5" />
-                      Verifier REVISE Feedback
+                      QA REVISE Feedback
                     </h3>
                     <pre className="whitespace-pre-wrap break-words rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 font-sans text-xs leading-relaxed">
                       {selected.card.lastFeedback}
@@ -199,13 +199,13 @@ export function KanbanCardDrawer({
                   </section>
                 )}
 
-                {(selected.card.report || selected.card.workerReport) && (
+                {(selected.card.report || selected.card.devopsReport) && (
                   <section>
                     <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">
-                      {selected.card.report ? "Final Report" : "Worker Delivery Note"}
+                      {selected.card.report ? "Final Report" : "DevOps Delivery Note"}
                     </h3>
                     <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">
-                      {selected.card.report ?? selected.card.workerReport}
+                      {selected.card.report ?? selected.card.devopsReport}
                     </pre>
                   </section>
                 )}

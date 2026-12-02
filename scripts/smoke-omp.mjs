@@ -3,7 +3,7 @@
  * Real-host smoke for host-omp seams.
  *
  * Reads an omp checkout (OMP_HOST) and verifies the APIs host-omp relies on still
- * exist: tool lock wrapping (getAllTools/registerTool), steward wake
+ * exist: tool inventory and native registry lookup, steward wake
  * (sendUserMessage), task execution (runSubprocess), and queue handles
  * (clearAllQueues/clearQueue). Then loads the extension against a fake `pi`
  * and checks tool registration, lock wrapping, and kanban commands.
@@ -68,8 +68,8 @@ if (!existsSync(SRC)) {
 const stripComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:])\/\/.*$/gm, "$1");
 const extTypes = stripComments(readIfExists("extensibility/extensions/types.ts") ?? "");
 for (const [seam, hint] of [
-	["getAllTools", "tool lock wrapping"],
-	["registerTool", "tool lock wrapping"],
+	["getAllTools", "live tool inventory"],
+	["registerTool", "Kanban action registration"],
 	["setActiveTools", "role tool gate"],
 	["sendUserMessage", "steward wake"],
 ]) {
@@ -93,9 +93,7 @@ await check("host exposes queue clear handles", () => {
 // ---- Extension load against a fake pi ---------------------------------------
 function fakePi() {
 	const tools = new Map([
-		["edit", { name: "edit", description: "e", parameters: { type: "object" } }],
-		["bash", { name: "bash", description: "b", parameters: { type: "object" } }],
-		["read", { name: "read", description: "r", parameters: { type: "object" } }],
+		...["edit", "bash", "read"].map((name) => [name, { name, description: name, execute: () => name, parameters: { type: "object" } }]),
 	]);
 	const handlers = new Map();
 	const commands = new Map();
@@ -122,14 +120,14 @@ function fakePi() {
 
 const pi = fakePi();
 let activated = null;
-await check("extension activates", async () => {
-	const { activate } = await import(join(ROOT, "host-omp/src/main.mjs"));
-	activated = activate(pi, {});
-	assert(activated, "activate returned nothing");
+await check("extension wiring activates", async () => {
+	const { wireExtension } = await import(join(ROOT, "host-omp/src/activation/index.mjs"));
+	activated = wireExtension(pi, {});
+	assert(activated, "wireExtension returned nothing");
 });
 
 await check("kanban tools register", () => {
-	for (const name of ["kanban_board", "kanban_card", "kanban_triage_apply"]) {
+	for (const name of ["kanban_triage_apply", "kanban_cancel", "kanban_propose", "kanban_finish", "kanban_verdict"]) {
 		assert(pi.tools.has(name), `${name} not registered`);
 	}
 });
@@ -146,15 +144,20 @@ await check("kanban commands register", () => {
 	}
 });
 
-await check("worker session locks built-in write/bash tools", async () => {
+await check("DevOps locks native writes and leaves bash untouched", async () => {
 	const { getProcessRegistry } = await import(join(ROOT, "host-omp/src/host/process-registry.mjs"));
-	getProcessRegistry().bindAgent("smoke-worker", { role: "worker", cardId: "K-1", epoch: 1, onTerminal: () => {} });
-	const ctx = { cwd: ROOT, hasUI: false, agent: { id: "smoke-worker" } };
+	getProcessRegistry().bindAgent("smoke-devops", { role: "devops", cardId: "K-1", epoch: 1, onTerminal: () => {} });
+	const ctx = { cwd: ROOT, hasUI: false, agent: { id: "smoke-devops" }, session: { getToolByName: (name) => pi.tools.get(name) } };
+	const originals = new Map([...pi.tools].map(([name, tool]) => [name, { tool, execute: tool.execute }]));
 	for (const fn of pi.handlers.get("session_start") ?? []) await fn({}, ctx);
-	for (const name of ["edit", "bash"]) {
-		assert(typeof pi.tools.get(name).execute === "function", `${name} was not wrapped`);
+	for (const name of ["edit", "read"]) {
+		assert(pi.tools.get(name) === originals.get(name).tool && pi.tools.get(name).execute !== originals.get(name).execute, `${name} was not wrapped in place`);
 	}
-	getProcessRegistry().unbindAgent("smoke-worker");
+	assert(pi.tools.get("bash").execute === originals.get("bash").execute, "bash was wrapped");
+	const board = await pi.tools.get("read").execute("smoke", { path: "kanban://" });
+	assert(board.content[0].text.startsWith("# Kanban"), "virtual board read failed");
+	for (const fn of pi.handlers.get("session_shutdown") ?? []) await fn({}, ctx);
+	getProcessRegistry().unbindAgent("smoke-devops");
 });
 
 report();

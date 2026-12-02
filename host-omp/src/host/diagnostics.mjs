@@ -10,6 +10,7 @@
 // (domain, message) pair therefore counts as one record with a repeat count,
 // so a flood of the same failure cannot push the earlier, rarer failures out
 // of the ring.
+import { renderYamlView } from "./yaml-view.mjs";
 
 const DEFAULT_LIMIT = 64;
 
@@ -95,11 +96,7 @@ export const total = shared.total;
 export function formatDiagnostics(entries, reports = []) {
 	const detail = (value) => {
 		if (value === undefined) return "";
-		try {
-			return ` ${JSON.stringify(value)}`;
-		} catch {
-			return ` ${String(value)}`;
-		}
+		return `\n${renderYamlView(value)}`;
 	};
 	const lines = (Array.isArray(entries) ? entries : []).map((entry) => {
 		const repeat = entry.count > 1 ? ` ×${entry.count}` : "";

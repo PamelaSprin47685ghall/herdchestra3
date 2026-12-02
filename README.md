@@ -1,13 +1,13 @@
 # Herdchestra 3
 
-A Kanban orchestrator for [OMP](https://github.com/can1357/oh-my-pi). A Steward agent turns triage items into todo cards; Worker and Verifier agents execute and check each card in isolated subprocesses. Cards carry Guarded Commands and AI Manual Checks, and a card only finishes when the Verifier confirms its checks.
+A Kanban orchestrator for [OMP](https://github.com/can1357/oh-my-pi). A Steward agent turns triage items into todo cards. DevOps owns each card’s delivery, and QA independently checks cards that require review. Both run in isolated task sessions. Cards carry Guarded Commands and AI Manual Checks.
 
 ## Packages
 
 | Package | Path | Role |
 | --- | --- | --- |
 | `herdchestra3` | `src/` | Host-free core: the engine, board station, and tickets (`createEngine`). |
-| `herdchestra3-host-omp` | `host-omp/` | OMP extension: native task runner, write and bash locks, role tool gate, `/kanban` commands. |
+| `herdchestra3-host-omp` | `host-omp/` | OMP extension: native task runner, per-path write lock, role tool gate, `/kanban` commands. |
 | `herdchestra3-host-omp-ui` | `host-omp-ui/` | OMP extension: Kanban web UI, session manager, and terminal fence. |
 
 Design rules (Ticket Station Method, package boundaries) are in `AGENTS.md`.

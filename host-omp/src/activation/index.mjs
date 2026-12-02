@@ -1,9 +1,10 @@
 // Pure mechanical composition root for herdchestra3-host-omp.
 //
 // Imports ONLY `{ createEngine }` from `"herdchestra3"` (enforced by ratchet).
-// Instantiates host adapters, wires 7 native `kanban_*` tools, hooks, and slash
-// commands with zero domain branching.
+// Instantiates host adapters and wires native Kanban tools, hooks, and commands.
 
+import { randomUUID } from "node:crypto";
+import path from "node:path";
 import { createEngine } from "herdchestra3";
 import { formatDiagnostics, record, snapshot as diagSnapshot } from "../host/diagnostics.mjs";
 import { createGoalNudgeGuard } from "../host/goal-nudge-guard.mjs";
@@ -50,8 +51,8 @@ function formatBoardCommandOutput(station) {
 	if (snap.globalPause || snap.enginePaused) {
 		lines.push(`State: ${snap.globalPause ? "STOPPED" : "SOFT-PAUSED"}${snap.pauseReason ? ` (${snap.pauseReason})` : ""}`);
 	}
-	lines.push(`Budget: ${snap.turnCardsEmitted}/${snap.limits.maxCards} cards | maxGen=${snap.limits.maxGen} | maxConcurrent=${snap.limits.maxConcurrent}`);
-	for (const col of ["triage", "todo", "in-progress", "in-review", "done", "blocked", "yielded"]) {
+	lines.push(`Budget: ${snap.turnCardsEmitted}/${snap.limits.maxCards} cards | Resurrections: ${snap.resurrectionsThisTurn}/${snap.limits.maxResurrections} | maxGen=${snap.limits.maxGen} | maxConcurrent=${snap.limits.maxConcurrent}`);
+	for (const col of ["triage", "todo", "in-progress", "in-review", "done", "blocked", "yielded", "cancelled"]) {
 		const entries = view.columns[col] ?? [];
 		if (entries.length === 0) continue;
 		lines.push(`\n${col.toUpperCase()} (${entries.length}):`);
@@ -59,7 +60,8 @@ function formatBoardCommandOutput(station) {
 			const extra = col === "triage"
 				? `[${item.kind}${item.fromCardId ? ` from ${item.fromCardId}` : ""}]`
 				: `[gen=${item.gen} rev=${item.revisions}]`;
-			lines.push(`  - ${item.id} ${extra} ${item.title}`);
+			const usage = item.contextUsage?.percent == null ? "" : ` · context ${item.contextUsage.percent}%`;
+			lines.push(`  - ${item.id} ${extra} ${item.title}${usage}`);
 		}
 	}
 	return lines.join("\n");
@@ -68,8 +70,7 @@ function formatBoardCommandOutput(station) {
 export function wireExtension(pi, env = process.env, options = {}) {
 	const registry = options.registry ?? getProcessRegistry();
 	const writeQueue = registry.writeQueue();
-	const bashQueue = registry.bashQueue();
-	const statusWidget = createStatusWidget();
+	const statusWidget = createStatusWidget({ loadOmp: options.loadOmp });
 
 	let rootCtx = null;
 	let storage = null;
@@ -77,6 +78,9 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	let engineCwd = null;
 	let restored = false;
 	let goalGuard = null;
+	const sessions = new Map();
+	const sessionKey = (ctx) => ctx?.sessionManager ?? ctx?.agent?.id ?? ctx?.agentId;
+	const sessionFor = (ctx) => sessions.get(sessionKey(ctx));
 
 	const getRootContext = () => rootCtx;
 
@@ -84,7 +88,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		const agentId = ctx?.agent?.id ?? ctx?.agentId ?? null;
 		const binding = agentId ? registry.bindingOf(agentId) : null;
 		if (binding) {
-			return { role: binding.role, cardId: binding.cardId, epoch: binding.epoch, onTerminal: binding.onTerminal };
+			return binding;
 		}
 		return { role: "steward", cardId: null, epoch: null, onTerminal: null };
 	};
@@ -106,10 +110,10 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	});
 
 	function ensureEngine(cwd) {
-		const effectiveCwd = cwd || process.cwd();
+		const effectiveCwd = path.resolve(cwd || process.cwd());
 		if (engine && engineCwd === effectiveCwd) return engine;
 		engineCwd = effectiveCwd;
-		storage = createKanbanStorage(effectiveCwd);
+		storage = createKanbanStorage(effectiveCwd, registry.ownerId, (error) => record("peer-board", error));
 		const localStorage = storage;
 		engine = registry.engineFor(effectiveCwd, () => {
 			const maxConcurrent = Number.parseInt(env?.HERD_MAX_CONCURRENT ?? "", 10);
@@ -118,6 +122,9 @@ export function wireExtension(pi, env = process.env, options = {}) {
 				: null;
 			return createEngine({
 				limits,
+				ownerId: registry.ownerId,
+				onDelta: (deliveries) => registry.broadcastDeltas(registry.peekEngine(effectiveCwd), deliveries),
+				canDeliverDelta: (subscriberId) => registry.canSteer(registry.peekEngine(effectiveCwd), subscriberId),
 				coalesceWakeMs: options.coalesceWakeMs ?? 50,
 				host: {
 					session: {
@@ -184,20 +191,43 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		hasRunner: () => hasRunSubprocess(pi, options.runSubprocess ?? null),
 	});
 
-	const toolGate = installToolGate({
+	installToolGate({
 		pi,
 		roleOf,
 		writeQueue,
-		bashQueue,
-		toolSets: bootEngine.toolSets,
+		loadOmp: options.loadOmp,
+		protocolFor(ctx) {
+			return { engine: ensureEngine(ctx?.cwd ?? initialCwd), storage, subscriberId: sessionFor(ctx)?.subscriberId };
+		},
+		onAgent(ctx, agent) {
+			registerSession(ctx, ensureEngine(ctx?.cwd ?? initialCwd)).agent = agent;
+		},
+		onDevOpsContract(ctx, tools, session) {
+			roleOf(ctx).onContract?.(tools, session);
+		},
 	});
+
+	function registerSession(ctx, engine) {
+		const key = sessionKey(ctx);
+		const previous = sessions.get(key);
+		if (previous?.engine === engine) return previous;
+		if (previous) registry.unregisterSession(previous.engine, previous.subscriberId);
+		const { role, cardId } = roleOf(ctx);
+		const subscriberId = role === "steward" ? `steward:${randomUUID()}` : roleOf(ctx).subscriberId ?? ctx?.agent?.id ?? ctx?.agentId;
+		const session = { engine, subscriberId, role, cardId, pi, agent: ctx?.session?.agent ?? ctx?.agent, pending: [] };
+		sessions.set(key, session);
+		registry.registerSession(engine, session);
+		return session;
+	}
 
 	pi.on("session_start", async (_event, ctx) => {
 		const { role } = roleOf(ctx);
 		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+		const session = registerSession(ctx, liveEngine);
+		liveEngine.markNeedsFullResync(session.subscriberId);
 		if (role === "steward") {
 			rootCtx = ctx;
-			statusWidget.attach(ctx);
+			await statusWidget.attach(ctx);
 			eventBridge.attach();
 			installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
 			if (!goalGuard) goalGuard = createGoalNudgeGuard({ ctx, station: liveEngine.station, report: record, load: options.loadOmp });
@@ -214,29 +244,44 @@ export function wireExtension(pi, env = process.env, options = {}) {
 						record("restore", error, { phase: "quarantine" });
 					}
 				}
+				await storage.publishPeer(liveEngine.station.serializedBoard());
 			}
 			statusWidget.updateUsage(bindUsageSession(ctx?.sessionManager ?? null).ledger.read(null));
 			statusWidget.update(liveEngine.station.snapshot());
 			eventBridge.publish(liveEngine.station.snapshot());
 		}
 	});
+	const resyncSession = (_event, ctx) => {
+		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+		const session = registerSession(ctx, liveEngine);
+		liveEngine.markNeedsFullResync(session.subscriberId);
+	};
+	pi.on("session_compact", resyncSession);
+	pi.on("session_switch", resyncSession);
+	for (const event of ["session_branch", "session_clear"]) {
+		try { pi.on(event, resyncSession); } catch { /* Optional host event. */ }
+	}
 
 	pi.on("message_end", (event, ctx) => {
 		// Usage can arrive from any context (hasUI:false subagents included); the
 		// widget repaints through the stored steward UI context.
 		const usage = messageUsage(event?.message);
 		if (!usage) return undefined;
+		const identity = roleOf(ctx);
+		if (event.message.stopReason !== "aborted" && event.message.stopReason !== "error") identity.onUsage?.(usage);
 		const { ledger } = sharedUsage();
-		ledger.recordUsage(null, ctx?.agent?.id ?? ctx?.agentId ?? null, usage);
+		ledger.recordUsage(null, identity.subscriberId ?? ctx?.agent?.id ?? ctx?.agentId ?? null, usage);
 		statusWidget.updateUsage(ledger.read(null));
 		return undefined;
 	});
 
 	pi.on("before_agent_start", (event, ctx) => {
-		const { role } = roleOf(ctx);
-		if (role !== "steward") return undefined;
-		rootCtx = ctx;
 		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+		const { role, subscriberId } = registerSession(ctx, liveEngine);
+		const message = registry.drainSession(liveEngine, subscriberId);
+		const identity = roleOf(ctx);
+		if (role !== "steward") return !identity.resuming && message ? { message } : undefined;
+		rootCtx = ctx;
 		installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
 		if (event?.reason !== "revive" && typeof event?.prompt === "string" && event.prompt.trim() && !isKanbanWakePrompt(event.prompt)) {
 			liveEngine.station.onUserPrompt(event.prompt);
@@ -244,6 +289,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		liveEngine.station.onStewardStart();
 		const baseSystem = Array.isArray(event?.systemPrompt) ? event.systemPrompt : [];
 		return {
+			...(message ? { message } : {}),
 			systemPrompt: [...baseSystem, liveEngine.stewardSystemPrompt],
 		};
 	});
@@ -267,15 +313,23 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		return undefined;
 	});
 
-	pi.on("session_shutdown", (_event, ctx) => {
-		const { role } = roleOf(ctx);
-		if (role !== "steward") return undefined;
+	pi.on("session_shutdown", async (_event, ctx) => {
+		const key = sessionKey(ctx);
+		const session = sessions.get(key);
+		if (session) {
+			sessions.delete(key);
+			registry.unregisterSession(session.engine, session.subscriberId);
+		}
+		if ((session?.role ?? roleOf(ctx).role) !== "steward") return;
 		goalGuard?.then((dispose) => dispose());
 		goalGuard = null;
 		runHold.release();
 		eventBridge.detach();
 		statusWidget.clear();
-		return undefined;
+		await storage?.closePeer();
+		if (engine && registry.peekEngine(engineCwd) === engine) registry.clearEngine(engineCwd);
+		engine = null;
+		restored = false;
 	});
 
 	if (typeof pi.registerCommand === "function") {
@@ -335,9 +389,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		engine: bootEngine,
 		registry,
 		writeQueue,
-		bashQueue,
 		runHold,
-		toolGate,
 		statusWidget,
 		eventBridge,
 	});

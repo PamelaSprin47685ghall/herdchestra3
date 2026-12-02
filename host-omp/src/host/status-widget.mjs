@@ -1,11 +1,8 @@
-// Single-line event-driven TUI status widget for Herdchestra 3.
-// Zero polling: repaints only when BoardStation emits a changed snapshot or
-// usage changes, and skips the host call when the rendered line is identical.
+// Event-driven native status line; no polling or extra widget row.
 
 import { record } from "./diagnostics.mjs";
+import { bindStatusLine } from "./status-line-patch.mjs";
 import { usageLine } from "./usage.mjs";
-
-const WIDGET_KEY = "herd3-kanban";
 
 export function formatKanbanStatusLine(snapshot) {
 	if (!snapshot?.counts) return "";
@@ -25,15 +22,26 @@ export function formatKanbanStatusLine(snapshot) {
 	return `[Kanban: ${parts.join(" · ")}]${suffix}`;
 }
 
-export function createStatusWidget() {
+export function createStatusWidget({ loadOmp = () => import("@oh-my-pi/pi-coding-agent"), bind = bindStatusLine } = {}) {
 	let hostCtx = null;
+	let binding = null;
+	let generation = 0;
 	let lastLine = null;
 	let lastSnapshot = null;
 	let usage = { total: null, extraTokens: 0 };
 
-	function attach(ctx) {
-		if (ctx?.hasUI && typeof ctx?.ui?.setWidget === "function") {
-			hostCtx = ctx;
+	async function attach(ctx) {
+		if (!ctx?.hasUI || hostCtx === ctx) return;
+		clear();
+		hostCtx = ctx;
+		const current = generation;
+		try {
+			const module = await loadOmp();
+			if (generation !== current) return;
+			binding = bind(ctx.ui, module.InteractiveMode);
+			repaint();
+		} catch (error) {
+			if (generation === current) record("status-line", error);
 		}
 	}
 
@@ -43,17 +51,16 @@ export function createStatusWidget() {
 		if (board) lines.push(board);
 		const spend = usage.total ? usageLine(usage.total, usage.extraTokens) : "";
 		if (spend) lines.push(spend);
-		return lines;
+		return lines.join(" · ");
 	}
 
 	function repaint() {
-		if (!hostCtx?.ui || typeof hostCtx.ui.setWidget !== "function") return;
-		const lines = render();
-		const key = lines.join("\n");
-		if (key === lastLine) return;
+		if (!binding) return;
+		const line = render();
+		if (line === lastLine) return;
 		try {
-			hostCtx.ui.setWidget(WIDGET_KEY, lines.length > 0 ? lines : undefined);
-			lastLine = key;
+			binding.set(line);
+			lastLine = line;
 		} catch (error) {
 			record("status-widget", error);
 		}
@@ -71,12 +78,14 @@ export function createStatusWidget() {
 	}
 
 	function clear() {
+		generation += 1;
 		lastLine = null;
 		try {
-			hostCtx?.ui?.setWidget?.(WIDGET_KEY, undefined);
-		} catch {
-			// Ignore teardown errors.
+			binding?.dispose();
+		} catch (error) {
+			record("status-line", error);
 		}
+		binding = null;
 		hostCtx = null;
 	}
 

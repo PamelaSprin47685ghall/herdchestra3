@@ -107,8 +107,8 @@ export function totalUsage(snapshots) {
 }
 
 /**
- * Neutral one-line rendering, e.g. `Tokens: 12.3k in (85.0% cached) -> 1.2k out | $0.123 | +4.0k worker tok`.
- * `extraTokens` is tokens-only usage from workers that reported no breakdown.
+ * Neutral one-line rendering, e.g. `Tokens: 12.3k in (85.0% cached) -> 1.2k out | $0.123 | +4.0k task tok`.
+ * `extraTokens` is tokens-only usage from subagents that reported no breakdown.
  * Returns "" when there is nothing to show.
  */
 export function usageLine(total, extraTokens = 0) {
@@ -118,7 +118,7 @@ export function usageLine(total, extraTokens = 0) {
 		`Tokens: ${kFormat(totalInput(total))} in (${cacheRate(total).toFixed(1)}% cached) -> ${kFormat(total.output)} out`,
 	];
 	if (total.cost > 0) parts.push(`$${total.cost.toFixed(3)}`);
-	if (extra > 0) parts.push(`+${kFormat(extra)} worker tok`);
+	if (extra > 0) parts.push(`+${kFormat(extra)} task tok`);
 	return parts.join(" | ");
 }
 
@@ -131,7 +131,7 @@ export function messageUsage(message) {
 
 /**
  * Per-session usage ledger. Full usage (message_end / result usage) and
- * tokens-only progress (out-of-process workers) are kept apart so an agent that
+ * tokens-only progress (out-of-process subagents) are kept apart so an agent that
  * reports both is never counted twice.
  */
 export function createUsageLedger() {
@@ -165,7 +165,7 @@ export function createUsageLedger() {
 			addFull(key, agentId, usage);
 			return true;
 		},
-		/** Record cumulative tokens-only progress for one worker. */
+		/** Record cumulative tokens-only progress for one subagent. */
 		recordProgressTokens(key, agentId, tokens) {
 			const n = usageNumber(tokens);
 			if (!agentId || n <= 0) return;

@@ -14,23 +14,29 @@ import {
 	enqueueSideProposals,
 	enqueueUserPrompt,
 	enterGlobalPause,
-	finishWorker,
+	finishDevOps,
 	reconcileAbnormalExit,
+	resurrectCard,
 	setPauseMode,
 } from "./domain/card-fsm.mjs";
 import { applyUsageSample, summarizeContextUsage } from "./domain/context-usage.mjs";
 import { deserializeBoard, serializeBoard } from "./domain/board-codec.mjs";
+import { KanbanDelta } from "./domain/kanban-delta.mjs";
+import { renderYamlView } from "./domain/yaml-view.mjs";
+import { applyKanbanEdit, parseKanbanUri, parseKanbanWrite, renderKanbanDocument } from "./domain/kanban-document.mjs";
 import {
 	cloneCard,
 	cloneTriageItem,
 	failure,
 	ok,
+	timeAppraisal,
 	trimOrNull,
 } from "./domain/primitives.mjs";
 import {
 	buildStewardWakePrompt,
-	buildVerifierPrompt,
-	buildWorkerPrompt,
+	buildQaPrompt,
+	buildDevOpsPrompt,
+	buildDevOpsResumePrompt,
 } from "./domain/prompts.mjs";
 import { commitDispatches, selectDispatches } from "./domain/scheduler.mjs";
 import {
@@ -75,15 +81,23 @@ export class BoardStation {
 	#isInteractive;
 	// Domain-level cooperative cancellation handles (AGENTS.md §2.2), keyed by `${cardId}:${epoch}`.
 	#runningSlots = new Map();
-	// Measured context usage (in-memory only): per card, and per-model density.
+	// Raw context measurements and per-model density; summaries persist on cards.
 	#cardUsage = new Map();
 	#modelDensity = new Map();
+	#delta = new KanbanDelta();
+	#deltaState;
+	#ownerId;
+	#onDelta;
+	#canDeliverDelta;
 
 	constructor({
 		tickets,
 		limits = null,
 		clock = () => Date.now(),
 		isInteractive = () => true,
+		ownerId = null,
+		onDelta = null,
+		canDeliverDelta = null,
 	} = {}) {
 		assertTickets(tickets);
 		this.#tickets = Object.freeze({ ...tickets });
@@ -91,17 +105,16 @@ export class BoardStation {
 		this.#limitsOverride = limits;
 		this.#isInteractive = typeof isInteractive === "function" ? isInteractive : () => true;
 		this.#state = createInitialBoardState(limits ?? {});
-	}
-
-	#cardUsageField(cardId) {
-		const usage = summarizeContextUsage(this.#cardUsage.get(cardId));
-		return usage ? { contextUsage: usage } : {};
+		this.#ownerId = ownerId;
+		this.#onDelta = onDelta;
+		this.#canDeliverDelta = canDeliverDelta;
+		this.#deltaState = this.#state;
+		this.#delta.subscribe("steward", "index");
 	}
 
 	#boardContextUsage() {
 		let peak = null;
-		for (const cardId of this.#cardUsage.keys()) {
-			const usage = summarizeContextUsage(this.#cardUsage.get(cardId));
+		for (const { id: cardId, contextUsage: usage } of this.#state.cards) {
 			if (usage && (!peak || usage.tokens > peak.tokens)) peak = { ...usage, cardId };
 		}
 		return peak;
@@ -112,13 +125,25 @@ export class BoardStation {
 		return usage ? { contextUsage: usage } : {};
 	}
 
-	// Update measured usage under the epoch fence: only the live (uncancelled)
-	// slot of the current epoch, or a card still at that epoch, may write usage.
-	#recordUsage(cardId, epoch, slot, rawResult) {
-		if (!rawResult || typeof rawResult !== "object" || !rawResult.usage) return;
-		if (slot?.cancelled) return;
+	// A terminal tool advances the epoch before its own stage releases the slot.
+	#recordDevOpsResult(cardId, epoch, slot, rawResult) {
+		if (slot.cancelled) return false;
 		const card = this.#state.cards.find((entry) => entry.id === cardId);
-		if (!card || (!slot && card.epoch !== epoch)) return;
+		if (!card || card.epoch !== epoch + Number(slot.terminalCommitted)) return false;
+		const contextUsage = this.#measureUsage(card, rawResult);
+		const sessionRef = rawResult?.sessionRef;
+		const invalidateRef = rawResult?.sessionResumed === false && !sessionRef && card.devopsSessionRef;
+		if (!contextUsage && !sessionRef && !invalidateRef) return false;
+		const next = { ...card, ...(contextUsage ? { contextUsage } : {}) };
+		if (sessionRef) next.devopsSessionRef = { ...sessionRef };
+		else if (invalidateRef) delete next.devopsSessionRef;
+		this.#state = { ...this.#state, revision: this.#state.revision + 1, cards: this.#state.cards.map((entry) => entry === card ? next : entry) };
+		return true;
+	}
+
+	#measureUsage(card, rawResult) {
+		if (!rawResult?.usage) return null;
+		const cardId = card.id;
 		const model =
 			typeof rawResult.model === "string" && rawResult.model ? rawResult.model : (card.model ?? null);
 		const densityKey = model ?? "default";
@@ -131,9 +156,10 @@ export class BoardStation {
 			pendingChars: rawResult.pendingChars,
 			now: this.#now(),
 		});
-		if (!result) return;
+		if (!result) return null;
 		this.#cardUsage.set(cardId, result.card);
 		this.#modelDensity.set(densityKey, result.density);
+		return summarizeContextUsage(result.card);
 	}
 
 	#now() {
@@ -162,7 +188,7 @@ export class BoardStation {
 			if (card.column === "todo") {
 				counts.todo += 1;
 				activeCards.push({
-					...this.#cardUsageField(card.id),
+					...(card.contextUsage ? { contextUsage: { ...card.contextUsage } } : {}),
 					id: card.id,
 					column: card.column,
 					title: card.title,
@@ -173,7 +199,7 @@ export class BoardStation {
 			} else if (card.column === "in-progress") {
 				counts.inProgress += 1;
 				activeCards.push({
-					...this.#cardUsageField(card.id),
+					...(card.contextUsage ? { contextUsage: { ...card.contextUsage } } : {}),
 					id: card.id,
 					column: card.column,
 					title: card.title,
@@ -184,7 +210,7 @@ export class BoardStation {
 			} else if (card.column === "in-review") {
 				counts.inReview += 1;
 				activeCards.push({
-					...this.#cardUsageField(card.id),
+					...(card.contextUsage ? { contextUsage: { ...card.contextUsage } } : {}),
 					id: card.id,
 					column: card.column,
 					title: card.title,
@@ -202,6 +228,7 @@ export class BoardStation {
 			counts,
 			activeCards,
 			turnCardsEmitted: state.turnCardsEmitted,
+			resurrectionsThisTurn: state.resurrectionsThisTurn,
 			limits: { ...state.limits },
 			enginePaused: state.enginePaused,
 			globalPause: state.globalPause,
@@ -219,7 +246,7 @@ export class BoardStation {
 	 * strictly at the tail of the caller.
 	 */
 	#commitReadyDispatches(now) {
-		const dispatches = selectDispatches(this.#state, this.#runningCardIds());
+		const dispatches = selectDispatches(this.#state, this.#runningCardIds(), this.#ownerId);
 		if (dispatches.length === 0) return [];
 		const committed = commitDispatches(this.#state, dispatches, now);
 		this.#state = committed.nextState;
@@ -237,20 +264,27 @@ export class BoardStation {
 				terminalCommitted: false,
 				cancelled: false,
 			});
-			const isVerify = launch.stage === "verify";
-			const prompt = isVerify
-				? buildVerifierPrompt(launch.card, summary)
-				: buildWorkerPrompt(launch.card, summary);
+			this.#delta.subscribe(`${launch.card.id}:${launch.stage}#${launch.epoch}`, launch.card.id);
+			const isQa = launch.stage === "qa";
+			const resume = isQa ? null : launch.pendingResume;
+			const resumePrompt = buildDevOpsResumePrompt(launch.card.id, resume, launch.pendingDevopsEdits);
+			const prompt = isQa ? buildQaPrompt(launch.card, summary) : [
+				buildDevOpsPrompt(launch.card, summary),
+				resume?.kind !== "qa-revise" && buildDevOpsResumePrompt(launch.card.id, resume, null),
+			].filter(Boolean).join("\n\n");
 			stageSpecs.push({
 				id: `${launch.card.id}:${launch.stage}#${launch.epoch}`,
 				cardId: launch.card.id,
 				stage: launch.stage,
-				role: isVerify ? "verifier" : "worker",
+				role: isQa ? "qa" : "devops",
 				epoch: launch.epoch,
-				label: `[${launch.card.id}] ${isVerify ? "Verify" : "Work"}: ${launch.card.title}`,
+				label: `[${launch.card.id}] ${isQa ? "QA" : "DevOps"}: ${launch.card.title}`,
 				prompt,
-				readOnly: isVerify,
-				model: isVerify ? (launch.card.verifierModel ?? launch.card.model) : launch.card.model,
+				resumePrompt,
+				sessionRef: isQa ? null : launch.card.devopsSessionRef ?? null,
+				allowResume: Boolean(resumePrompt && launch.card.devopsSessionRef),
+				readOnly: isQa,
+				model: isQa ? (launch.card.qaModel ?? launch.card.model) : launch.card.model,
 				signal: controller.signal,
 			});
 		}
@@ -273,6 +307,28 @@ export class BoardStation {
 		});
 		const revision = this.#state.revision;
 		const snapshot = publish ? this.snapshot() : null;
+		const previous = this.#deltaState;
+		if (previous !== this.#state) {
+			const before = new Map([...previous.cards, ...previous.triage].map((item) => [item.id, item]));
+			const after = new Map([...this.#state.cards, ...this.#state.triage].map((item) => [item.id, item]));
+			for (const id of new Set([...before.keys(), ...after.keys()])) {
+				const a = before.get(id), b = after.get(id);
+				if (a === b) continue;
+				const changes = {};
+				for (const key of new Set([...Object.keys(a ?? {}), ...Object.keys(b ?? {})])) {
+					if (key === "pendingDevopsEdits" || key === "pendingResume" || key === "devopsSessionRef" || key === "lastResurrection") continue;
+					if (JSON.stringify(a?.[key]) !== JSON.stringify(b?.[key])) {
+						const value = b?.[key];
+						changes[key] = !a || !b ? true : typeof value === "string" ? value.slice(0, 160) : Array.isArray(value) ? `${value.length} items` : value ?? null;
+					}
+				}
+				if (Object.keys(changes).length) this.#delta.append(revision, id, !a ? "created" : !b ? "removed" : "updated", changes);
+			}
+			if (previous.revision !== revision) this.#delta.append(revision, "index", "updated", { revision: true });
+			this.#deltaState = this.#state;
+		}
+		const deliveries = this.#onDelta ? this.#delta.deliveries(this.#canDeliverDelta) : [];
+		if (deliveries.length) this.#onDelta(deliveries);
 
 		for (const item of aborts) {
 			try {
@@ -298,6 +354,84 @@ export class BoardStation {
 
 	revision() {
 		return this.#state.revision;
+	}
+
+	subscribe(subscriberId, entity) { this.#delta.subscribe(subscriberId, entity); return ok({}); }
+	unsubscribe(subscriberId) { this.#delta.unsubscribe(subscriberId); return ok({}); }
+	markNeedsFullResync(subscriberId) { this.#delta.markNeedsFullResync(subscriberId); }
+	drainDeltas(subscriberId) {
+		const result = this.#delta.drain(subscriberId);
+		if (Array.isArray(result)) return result;
+		const entities = this.#delta.entities(subscriberId);
+		const items = [...this.#state.cards, ...this.#state.triage];
+		const encoder = new TextEncoder();
+		const digest = (item) => {
+			let title = "";
+			for (const char of String(item.title).replace(/\s+/g, " ")) {
+				if (encoder.encode(title + char).length > 64) break;
+				title += char;
+			}
+			return `${item.id} ${item.column ?? item.kind} — ${title}`;
+		};
+		const baseline = { revision: this.#state.revision, counts: this.#summaryProjection().counts, index: [], subscribed: [], omitted: items.length };
+		const fits = () => encoder.encode(renderYamlView(baseline)).length <= 2048;
+		for (const item of items.filter((entry) => entities.includes(entry.id)).slice(0, 6)) {
+			baseline.subscribed.push(digest(item));
+			if (!fits()) baseline.subscribed.pop();
+		}
+		for (const item of items.slice(0, 12)) {
+			baseline.index.push(`kanban://${item.id} ${digest(item)}`);
+			baseline.omitted = items.length - baseline.index.length;
+			if (!fits()) { baseline.index.pop(); baseline.omitted = items.length - baseline.index.length; break; }
+		}
+		return { ...result, baseline: renderYamlView(baseline) };
+	}
+	readKanban(uri, options = {}) {
+		const result = renderKanbanDocument(this.#state, uri, options);
+		if (result.ok && options.subscriberId) this.#delta.subscribe(options.subscriberId, result.entity);
+		return result;
+	}
+	writeKanban(uri, content, options = {}) {
+		const parsed = parseKanbanUri(uri);
+		if (!parsed.ok) return parsed;
+		if (!parsed.entity.startsWith("K-") || parsed.section) return failure("READ_ONLY", "Only whole card documents can be written.");
+		if (options.role !== "steward") return failure("ROLE_FORBIDDEN", "Use kanban_propose to request a card revision.");
+		if (options.baseRevision !== undefined && options.baseRevision !== this.#state.revision) return failure("REVISION_CONFLICT", "Board revision changed.");
+		const card = this.#state.cards.find((c) => c.id === parsed.entity);
+		if (!card) return failure("NOT_FOUND", "Card not found.");
+		if (card.ownerId && card.ownerId !== this.#ownerId) return failure("READ_ONLY", "Foreign card is read-only.");
+		const current = renderKanbanDocument(this.#state, uri);
+		const before = parseKanbanWrite(current.content), after = parseKanbanWrite(content);
+		if (!after.ok) return after;
+		for (const key of ["id", "metadata", "devopsReport", "lastFeedback", "report"]) if (before[key] !== after[key]) return failure("READ_ONLY", "Lifecycle fields are read-only.");
+		const next = { ...card, estimatedMinutes: after.estimatedMinutes, title: after.title, mission: after.mission, guards: after.guards, checks: after.checks, scope: after.scope, note: after.note || null, updatedAt: this.#now() };
+		let journal;
+		for (const key of ["title", "mission", "guards", "checks", "scope", "note", "estimatedMinutes"]) {
+			if (JSON.stringify(next[key]) === JSON.stringify(card[key])) continue;
+			const field = key === "note" ? "notes" : key;
+			journal ??= { ...card.pendingDevopsEdits };
+			const original = journal[field] ? journal[field].before : card[key];
+			if (JSON.stringify(original) === JSON.stringify(next[key])) delete journal[field];
+			else journal[field] = { before: original, after: next[key] };
+		}
+		if (journal) {
+			if (Object.keys(journal).length) next.pendingDevopsEdits = journal;
+			else delete next.pendingDevopsEdits;
+		}
+		this.#state = { ...this.#state, revision: this.#state.revision + 1, cards: this.#state.cards.map((c) => c.id === card.id ? next : c) };
+		this.#delta.subscribe(options.subscriberId ?? "steward", card.id);
+		this.#tailDispatch({ persist: true, publish: true });
+		return ok({ id: card.id, revision: this.#state.revision });
+	}
+	editKanban(uri, edit = {}) {
+		const parsed = parseKanbanUri(uri);
+		if (!parsed.ok) return parsed;
+		const whole = `kanban://${parsed.entity}`;
+		const current = this.readKanban(whole);
+		if (!current.ok) return current;
+		const changed = applyKanbanEdit(current.content, { ...edit, section: parsed.section ?? edit.section });
+		if (!changed.ok) return changed;
+		return this.writeKanban(whole, changed.content, edit);
 	}
 
 	serializedBoard() {
@@ -326,6 +460,7 @@ export class BoardStation {
 			revision: this.#state.revision,
 			limits: { ...this.#state.limits },
 			turnCardsEmitted: this.#state.turnCardsEmitted,
+			resurrectionsThisTurn: this.#state.resurrectionsThisTurn,
 			enginePaused: this.#state.enginePaused,
 			globalPause: this.#state.globalPause,
 			pauseReason: this.#state.pauseReason,
@@ -368,6 +503,7 @@ export class BoardStation {
 			bucket.push({
 				id: card.id,
 				title: card.title,
+				...(card.contextUsage ? { contextUsage: { ...card.contextUsage } } : {}),
 				column: card.column,
 				gen: card.gen,
 				revisions: card.revisions,
@@ -380,6 +516,7 @@ export class BoardStation {
 			revision: this.#state.revision,
 			counts: summary.counts,
 			turnCardsEmitted: this.#state.turnCardsEmitted,
+			resurrectionsThisTurn: this.#state.resurrectionsThisTurn,
 			limits: { ...this.#state.limits },
 			enginePaused: this.#state.enginePaused,
 			globalPause: this.#state.globalPause,
@@ -392,9 +529,9 @@ export class BoardStation {
 
 	cardView(rawId) {
 		const id = trimOrNull(rawId);
-		if (!id) return failure("INVALID_ID", "kanban_card requires a non-empty id.");
+		if (!id) return failure("INVALID_ID", "A non-empty entity ID is required.");
 		const card = this.#state.cards.find((entry) => entry.id === id);
-		if (card) return ok({ entity: "card", card: { ...cloneCard(card), ...this.#cardUsageField(card.id) } });
+		if (card) return ok({ entity: "card", card: { ...cloneCard(card), timeAppraisal: timeAppraisal(card, card.finishedAt ?? (card.column === "in-review" ? card.updatedAt : null)) } });
 		const triage = this.#state.triage.find((entry) => entry.id === id);
 		if (triage) return ok({ entity: "triage", triage: cloneTriageItem(triage) });
 		return failure("NOT_FOUND", `No card or triage item found with id "${id}".`);
@@ -550,7 +687,7 @@ export class BoardStation {
 	}
 
 	// =========================================================================
-	// Tool Commands (Steward / Worker / Verifier)
+	// Tool Commands (Steward / DevOps / QA)
 	// =========================================================================
 
 	executeTriageApply(params) {
@@ -562,7 +699,8 @@ export class BoardStation {
 			now,
 		});
 		if (!res.ok) return res;
-		this.#state = res.nextState;
+		for (const card of res.emitted) this.#delta.subscribe("steward", card.id);
+		this.#state = { ...res.nextState, cards: res.nextState.cards.map((card) => res.emitted.some((item) => item.id === card.id) && this.#ownerId ? { ...card, ownerId: this.#ownerId } : card) };
 		const stageSpecs = this.#commitReadyDispatches(now);
 		this.#tailDispatch({
 			persist: true,
@@ -578,6 +716,8 @@ export class BoardStation {
 	}
 
 	executeCancel(params) {
+		const target = this.#state.cards.find((c) => c.id === params?.id);
+		if (target?.ownerId && target.ownerId !== this.#ownerId) return failure("READ_ONLY", "Foreign card is read-only.");
 		const now = this.#now();
 		const res = cancelCard(this.#state, {
 			id: params?.id,
@@ -586,6 +726,7 @@ export class BoardStation {
 		});
 		if (!res.ok) return res;
 		this.#state = res.nextState;
+		for (const slot of this.#runningSlots.values()) if (slot.cardId === res.card.id) this.#delta.unsubscribe(`${slot.cardId}:${slot.stage}#${slot.epoch}`);
 		const aborts = [];
 		for (const slot of this.#runningSlots.values()) {
 			if (slot.cardId === res.card.id) {
@@ -601,6 +742,28 @@ export class BoardStation {
 			aborts,
 		});
 		return ok({ card: res.card, wasInFlight: res.wasInFlight });
+	}
+
+	executeResurrect(params) {
+		const id = trimOrNull(params?.id);
+		const target = this.#state.cards.find((card) => card.id === id);
+		if (target?.ownerId && target.ownerId !== this.#ownerId) return failure("READ_ONLY", "Foreign card is read-only.");
+		let slot;
+		for (const entry of this.#runningSlots.values()) if (entry.cardId === id) { slot = entry; break; }
+		const now = this.#now();
+		const res = resurrectCard(this.#state, { ...params, id, hasSlot: Boolean(slot), now });
+		if (!res.ok) return res;
+		const changed = this.#state !== res.nextState;
+		this.#state = res.nextState;
+		const aborts = [];
+		if (slot && !slot.cancelled) {
+			slot.cancelled = true;
+			this.#delta.unsubscribe(`${slot.cardId}:${slot.stage}#${slot.epoch}`);
+			aborts.push({ controller: slot.controller, reason: "KANBAN_RESURRECT" });
+		}
+		const stageSpecs = this.#commitReadyDispatches(now);
+		this.#tailDispatch({ persist: changed || stageSpecs.length > 0, publish: true, stageSpecs, aborts });
+		return ok({ card: res.card, unchanged: res.unchanged, dispatched: stageSpecs.map((s) => s.cardId) });
 	}
 
 	executePropose(cardId, epoch, params) {
@@ -628,7 +791,7 @@ export class BoardStation {
 
 	executeFinish(cardId, epoch, params) {
 		const now = this.#now();
-		const res = finishWorker(this.#state, {
+		const res = finishDevOps(this.#state, {
 			cardId,
 			epoch,
 			status: params?.status,
@@ -639,6 +802,7 @@ export class BoardStation {
 		this.#state = res.nextState;
 		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
 		if (slot) slot.terminalCommitted = true;
+		if (slot) this.#delta.unsubscribe(`${cardId}:${slot.stage}#${epoch}`);
 
 		const wakePlan = planWakeForUnpresented(this.#state);
 		this.#state = wakePlan.nextState;
@@ -667,6 +831,7 @@ export class BoardStation {
 		this.#state = res.nextState;
 		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
 		if (slot) slot.terminalCommitted = true;
+		if (slot) this.#delta.unsubscribe(`${cardId}:${slot.stage}#${epoch}`);
 
 		const wakePlan = planWakeForUnpresented(this.#state);
 		this.#state = wakePlan.nextState;
@@ -709,25 +874,38 @@ export class BoardStation {
 		return ok({ stewardState: this.#state.steward.state });
 	}
 
+	reconcileDevOpsSessionRef(cardId, epoch, ref) {
+		const slot = this.#runningSlots.get(slotKeyOf(cardId, epoch));
+		if (!slot || slot.cancelled || slot.stage !== "devops") return;
+		const card = this.#state.cards.find((entry) => entry.id === cardId && entry.epoch === epoch);
+		if (!card || (!ref && !card.devopsSessionRef)) return;
+		const next = { ...card };
+		if (ref) next.devopsSessionRef = { ...ref };
+		else delete next.devopsSessionRef;
+		this.#state = { ...this.#state, revision: this.#state.revision + 1, cards: this.#state.cards.map((entry) => entry === card ? next : entry) };
+		this.#tailDispatch({ persist: true });
+	}
+
 	reconcileStage(cardId, epoch, stage, rawResult = {}) {
 		const now = this.#now();
 		const key = slotKeyOf(cardId, epoch);
-		const slot = this.#runningSlots.get(key) ?? null;
+		const slot = this.#runningSlots.get(key);
+		if (slot?.stage !== stage) return ok({ released: false, dispatched: [] });
+		this.#delta.unsubscribe(`${cardId}:${stage}#${epoch}`);
 		this.#runningSlots.delete(key);
 
-		this.#recordUsage(cardId, epoch, slot, rawResult);
+		let persisted = stage === "devops" && this.#recordDevOpsResult(cardId, epoch, slot, rawResult);
 
 		const sessionErr = extractSessionError(rawResult);
 		// Usage-limit circuit breaker fires even if the stage exited with a swallowed error.
-		if (!slot?.cancelled && sessionErr && isUsageLimitError(sessionErr)) {
+		if (!slot.cancelled && sessionErr && isUsageLimitError(sessionErr)) {
 			return this.#triggerGlobalPause(`Provider usage limit detected: ${sessionErr}`, {
 				emitBlocker: true,
 				now,
 			});
 		}
 
-		let persisted = false;
-		if (!slot?.terminalCommitted && !slot?.cancelled) {
+		if (!slot.terminalCommitted && !slot.cancelled) {
 			const reconciled = reconcileAbnormalExit(this.#state, {
 				cardId,
 				epoch,
@@ -741,7 +919,7 @@ export class BoardStation {
 				now,
 			});
 			this.#state = reconciled.nextState;
-			persisted = !reconciled.stale;
+			persisted ||= !reconciled.stale;
 		}
 
 		const stageSpecs = this.#commitReadyDispatches(now);
@@ -755,7 +933,7 @@ export class BoardStation {
 			wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch, nudge: false } : null,
 		});
 		return ok({
-			released: Boolean(slot),
+			released: true,
 			dispatched: stageSpecs.map((s) => s.cardId),
 		});
 	}

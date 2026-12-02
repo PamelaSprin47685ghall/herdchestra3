@@ -1,7 +1,7 @@
 // `.kanban/board.json` serialization & crash recovery codec.
 //
 // On restart, any orphaned `in-progress` or `in-review` cards fall back cleanly
-// to `todo` (preserving revisions, feedback, and workerReport, bumping epoch),
+// to `todo` (preserving revisions, feedback, and devopsReport, bumping epoch),
 // and all unconsumed `triage` items reset `presented = false` so Steward wakes.
 
 import {
@@ -17,6 +17,7 @@ import {
 	isNonEmptyString,
 	isPlainObject,
 	normalizeStringList,
+	normalizeEstimate,
 	ok,
 	trimOrNull,
 } from "./primitives.mjs";
@@ -33,6 +34,7 @@ export function serializeBoard(state) {
 		nextTriageSeq: state.nextTriageSeq,
 		nextCardSeq: state.nextCardSeq,
 		turnCardsEmitted: state.turnCardsEmitted,
+		resurrectionsThisTurn: state.resurrectionsThisTurn,
 		limits: { ...state.limits },
 		enginePaused: Boolean(state.enginePaused),
 		globalPause: Boolean(state.globalPause),
@@ -117,6 +119,7 @@ export function deserializeBoard(raw, { limitsOverride = null, now = Date.now() 
 		if (isOrphan) recoveredCardIds.push(card.id.trim());
 		cards.push({
 			id: card.id.trim(),
+			...(card.ownerId ? { ownerId: card.ownerId } : {}),
 			column: isOrphan ? "todo" : card.column,
 			title: trimOrNull(card.title) ?? "(untitled)",
 			mission: trimOrNull(card.mission) ?? "",
@@ -125,12 +128,21 @@ export function deserializeBoard(raw, { limitsOverride = null, now = Date.now() 
 			scope: normalizeStringList(card.scope),
 			review: card.review === undefined ? true : Boolean(card.review),
 			model: trimOrNull(card.model),
-			verifierModel: trimOrNull(card.verifierModel),
+			qaModel: trimOrNull(card.qaModel),
+			estimatedMinutes: normalizeEstimate(card.estimatedMinutes),
 			gen: nonNegInt(card.gen, 0),
 			epoch: nonNegInt(card.epoch, 0) + (isOrphan ? 1 : 0),
 			revisions: nonNegInt(card.revisions, 0),
+			...(isPlainObject(card.devopsSessionRef) ? { devopsSessionRef: { ...card.devopsSessionRef } } : {}),
+			...(card.resurrectCount ? { resurrectCount: nonNegInt(card.resurrectCount) } : {}),
+			...(isPlainObject(card.lastResurrection) ? { lastResurrection: { ...card.lastResurrection } } : {}),
+			...(isPlainObject(card.pendingResume) ? { pendingResume: { ...card.pendingResume } }
+				: card.column === "in-progress" && isPlainObject(card.lastResurrection) && card.lastResurrection.epoch + 2 === card.epoch ? { pendingResume: { ...card.lastResurrection } }
+					: isOrphan && card.devopsSessionRef ? { pendingResume: { kind: "recovery" } } : {}),
+			...(isPlainObject(card.pendingDevopsEdits) ? { pendingDevopsEdits: structuredClone(card.pendingDevopsEdits) } : {}),
+			...(isPlainObject(card.contextUsage) ? { contextUsage: { ...card.contextUsage } } : {}),
 			lastFeedback: trimOrNull(card.lastFeedback),
-			workerReport: trimOrNull(card.workerReport),
+			devopsReport: trimOrNull(card.devopsReport),
 			report: trimOrNull(card.report),
 			sourceTriageIds: normalizeStringList(card.sourceTriageIds),
 			note: trimOrNull(card.note),
@@ -157,6 +169,7 @@ export function deserializeBoard(raw, { limitsOverride = null, now = Date.now() 
 		nextTriageSeq: Math.max(posSeq(parsed.nextTriageSeq, 1), maxTriageNum + 1),
 		nextCardSeq: Math.max(posSeq(parsed.nextCardSeq, 1), maxCardNum + 1),
 		turnCardsEmitted: nonNegInt(parsed.turnCardsEmitted, 0),
+		resurrectionsThisTurn: nonNegInt(parsed.resurrectionsThisTurn),
 		limits,
 		enginePaused: Boolean(parsed.enginePaused),
 		globalPause: Boolean(parsed.globalPause),

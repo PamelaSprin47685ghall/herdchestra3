@@ -27,6 +27,19 @@ export function normalizeStringList(value) {
 	return out;
 }
 
+export function normalizeEstimate(value) {
+	if (value === undefined || value === null || value === "") return null;
+	const n = typeof value === "string" && /^\d+(?:\.\d+)?m$/.test(value.trim()) ? Number(value.trim().slice(0, -1)) : value;
+	return typeof n === "number" && Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function timeAppraisal(card, end = card.finishedAt) {
+	if (!card.estimatedMinutes || typeof card.startedAt !== "number" || typeof end !== "number") return null;
+	const elapsed = Math.max(0, end - card.startedAt) / 60000;
+	const ratio = elapsed / card.estimatedMinutes;
+	return `elapsed: ${elapsed.toFixed(1)}m vs est: ${card.estimatedMinutes}m (${ratio.toFixed(2)}x, ${ratio <= 1 ? "on-budget" : "over-budget"})`;
+}
+
 export function ok(data = {}) {
 	return { ok: true, ...data };
 }
@@ -65,5 +78,10 @@ export function cloneCard(card) {
 		checks: Array.isArray(card.checks) ? [...card.checks] : [],
 		scope: Array.isArray(card.scope) ? [...card.scope] : [],
 		sourceTriageIds: Array.isArray(card.sourceTriageIds) ? [...card.sourceTriageIds] : [],
+		...(card.devopsSessionRef ? { devopsSessionRef: { ...card.devopsSessionRef } } : {}),
+		...(card.lastResurrection ? { lastResurrection: { ...card.lastResurrection } } : {}),
+		...(card.pendingResume ? { pendingResume: { ...card.pendingResume } } : {}),
+		...(card.pendingDevopsEdits ? { pendingDevopsEdits: structuredClone(card.pendingDevopsEdits) } : {}),
+		...(card.contextUsage ? { contextUsage: { ...card.contextUsage } } : {}),
 	};
 }

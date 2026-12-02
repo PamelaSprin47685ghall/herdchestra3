@@ -9,7 +9,7 @@ import {
 	summarizeContextUsage,
 } from "../../src/station/domain/context-usage.mjs";
 import { DEFAULT_LIMITS, normalizeLimits } from "../../src/station/domain/card-fsm.mjs";
-import { buildStewardSystemPrompt, buildWorkerPrompt } from "../../src/station/domain/prompts.mjs";
+import { buildStewardSystemPrompt, buildDevOpsPrompt } from "../../src/station/domain/prompts.mjs";
 import { createPersistTicket } from "../../src/tickets/persist-ticket.mjs";
 
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
@@ -96,7 +96,7 @@ describe("card execution without a wall-clock limit", () => {
 		const prompt = buildStewardSystemPrompt();
 		expect(prompt).toContain("one fresh context window");
 		expect(prompt).toContain("do not complain or cancel merely because it is slow");
-		expect(buildWorkerPrompt({ ...card("A"), id: "K-001", scope: [] }, null)).not.toContain("wall-clock kill");
+		expect(buildDevOpsPrompt({ ...card("A"), id: "K-001", scope: [] }, null)).not.toContain("wall-clock kill");
 	});
 });
 

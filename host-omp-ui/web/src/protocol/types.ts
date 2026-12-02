@@ -384,12 +384,12 @@ export type KanbanCard = {
   scope: string[];
   review: boolean;
   model: string | null;
-  verifierModel: string | null;
+  qaModel: string | null;
   gen: number;
   epoch: number;
   revisions: number;
   lastFeedback: string | null;
-  workerReport: string | null;
+  devopsReport: string | null;
   report: string | null;
   sourceTriageIds: string[];
   createdAt: number;

@@ -1,4 +1,4 @@
-// Pure priority slot scheduler: VERIFY (2) > EXECUTE (1).
+// Pure priority slot scheduler: QA (2) > DEVOPS (1).
 //
 // Draining `in-review` ahead of `todo` keeps WIP low and minimizes latency to
 // terminal triage emission, preventing slot-pool inversion deadlocks (CSP D2).
@@ -6,8 +6,8 @@
 import { cloneCard } from "./primitives.mjs";
 
 export const STAGE_PRIORITY = Object.freeze({
-	verify: 2,
-	execute: 1,
+	qa: 2,
+	devops: 1,
 });
 
 function fifoCompare(left, right) {
@@ -21,31 +21,32 @@ function fifoCompare(left, right) {
  *
  * @param {object} state Board state.
  * @param {Set<string>} runningCardIds Card IDs currently occupying a live slot.
- * @returns {Array<{ cardId: string, stage: "verify" | "execute", priority: number }>}
+ * @returns {Array<{ cardId: string, stage: "qa" | "devops", priority: number }>}
  */
-export function selectDispatches(state, runningCardIds) {
+export function selectDispatches(state, runningCardIds, ownerId = null) {
 	if (state.enginePaused || state.globalPause) return [];
 	const available = Math.max(0, state.limits.maxConcurrent - runningCardIds.size);
 	if (available === 0) return [];
 
-	const verifyReady = [];
-	const executeReady = [];
+	const qaReady = [];
+	const devopsReady = [];
 	for (const card of state.cards) {
+		if (card.ownerId && card.ownerId !== ownerId) continue;
 		if (runningCardIds.has(card.id)) continue;
-		if (card.column === "in-review") verifyReady.push(card);
-		else if (card.column === "todo") executeReady.push(card);
+		if (card.column === "in-review") qaReady.push(card);
+		else if (card.column === "todo") devopsReady.push(card);
 	}
-	verifyReady.sort(fifoCompare);
-	executeReady.sort(fifoCompare);
+	qaReady.sort(fifoCompare);
+	devopsReady.sort(fifoCompare);
 
 	const chosen = [];
-	for (const card of verifyReady) {
+	for (const card of qaReady) {
 		if (chosen.length >= available) break;
-		chosen.push({ cardId: card.id, stage: "verify", priority: STAGE_PRIORITY.verify });
+		chosen.push({ cardId: card.id, stage: "qa", priority: STAGE_PRIORITY.qa });
 	}
-	for (const card of executeReady) {
+	for (const card of devopsReady) {
 		if (chosen.length >= available) break;
-		chosen.push({ cardId: card.id, stage: "execute", priority: STAGE_PRIORITY.execute });
+		chosen.push({ cardId: card.id, stage: "devops", priority: STAGE_PRIORITY.devops });
 	}
 	return chosen;
 }
@@ -69,16 +70,22 @@ export function commitDispatches(state, dispatches, now = Date.now()) {
 		const nextEpoch = card.epoch + 1;
 		const nextCard = {
 			...card,
-			column: pick.stage === "execute" ? "in-progress" : "in-review",
+			column: pick.stage === "devops" ? "in-progress" : "in-review",
 			epoch: nextEpoch,
-			startedAt: pick.stage === "execute" ? (card.startedAt ?? now) : card.startedAt,
+			startedAt: pick.stage === "devops" ? (card.startedAt ?? now) : card.startedAt,
 			updatedAt: now,
 		};
+		if (pick.stage === "devops") {
+			delete nextCard.pendingResume;
+			delete nextCard.pendingDevopsEdits;
+		}
 		launches.push({
 			card: cloneCard(nextCard),
 			stage: pick.stage,
 			priority: pick.priority,
 			epoch: nextEpoch,
+			pendingResume: card.pendingResume,
+			pendingDevopsEdits: card.pendingDevopsEdits,
 		});
 		return nextCard;
 	});

@@ -6,6 +6,30 @@ import path from "node:path";
 const KANBAN_DIR = ".kanban";
 const BOARD_FILE = "board.json";
 const CARDS_DIR = "cards";
+const OWNER_ID = /^[a-zA-Z0-9-]+$/;
+
+function isLiveOwner(id) {
+	const match = /^(\d+)-[0-9a-f-]{36}$/.exec(id);
+	if (!match) return false;
+	try {
+		process.kill(Number(match[1]), 0);
+		return true;
+	} catch (error) {
+		return error.code === "EPERM";
+	}
+}
+
+async function writeAtomic(file, serialized) {
+	await fs.mkdir(path.dirname(file), { recursive: true });
+	const tmp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+	try {
+		await fs.writeFile(tmp, serialized, "utf8");
+		await fs.rename(tmp, file);
+	} catch (error) {
+		await fs.rm(tmp, { force: true }).catch(() => {});
+		throw error;
+	}
+}
 
 function safeCardFilename(cardId) {
 	const cleaned = String(cardId ?? "").replace(/[^A-Za-z0-9._-]/g, "_");
@@ -20,15 +44,75 @@ export function kanbanPaths(cwd) {
 	const dir = path.join(root, KANBAN_DIR);
 	const boardFile = path.join(dir, BOARD_FILE);
 	const cardsDir = path.join(dir, CARDS_DIR);
-	return { root, dir, boardFile, cardsDir };
+	return { root, dir, boardFile, cardsDir, peersDir: path.join(dir, "peers") };
 }
 
-export function createKanbanStorage(cwd) {
+export function createKanbanStorage(cwd, ownerId = null, reportPeerError = () => {}) {
 	const paths = kanbanPaths(cwd);
+	const peerFile = ownerId ? path.join(paths.peersDir, `${ownerId}.json`) : null;
+	let peerWrites = Promise.resolve();
+	let publishing = Boolean(peerFile);
+
+	async function loadPeer(id) {
+		if (id === ownerId || !OWNER_ID.test(id) || !isLiveOwner(id)) return null;
+		try {
+			const board = JSON.parse(await fs.readFile(path.join(paths.peersDir, `${id}.json`), "utf8"));
+			return board?.version === 1 && Array.isArray(board.cards) && Array.isArray(board.triage) ? board : null;
+		} catch (error) {
+			if (error.code !== "ENOENT") reportPeerError(error);
+			return null;
+		}
+	}
+
+	async function peers() {
+		let entries;
+		try {
+			entries = await fs.readdir(paths.peersDir);
+		} catch (error) {
+			if (error.code !== "ENOENT") reportPeerError(error);
+			return [];
+		}
+		const boards = await Promise.all(entries.filter((name) => name.endsWith(".json")).sort().map(async (name) => {
+			const id = name.slice(0, -5);
+			const board = await loadPeer(id);
+			return board && { id, board };
+		}));
+		return boards.filter(Boolean);
+	}
+
+	async function peerLines() {
+		const lines = [];
+		for (const { id, board } of await peers()) {
+			if (!lines.length) lines.push("## Peer cards (read-only)");
+			for (const card of board.cards) lines.push(`kanban://peer:${id}/${card.id} ${card.column} — ${card.title}`);
+		}
+		return lines;
+	}
+
+	function publishPeer(serialized) {
+		if (publishing) peerWrites = peerWrites.then(() => writeAtomic(peerFile, serialized)).catch(reportPeerError);
+		return peerWrites;
+	}
+
+	async function closePeer() {
+		if (!publishing) return;
+		publishing = false;
+		await peerWrites;
+		await fs.rm(peerFile, { force: true }).catch(reportPeerError);
+	}
 
 	async function loadBoard() {
 		try {
-			return await fs.readFile(paths.boardFile, "utf8");
+			const raw = await fs.readFile(paths.boardFile, "utf8");
+			if (!peerFile) return raw;
+			// With multiple live owners board.json is only a shared UI projection.
+			// Don't recover another process's running work as if it were abandoned.
+			if ((await peers()).length) return null;
+			let board;
+			try { board = JSON.parse(raw); } catch { return raw; }
+			if (!Array.isArray(board?.cards)) return board;
+			for (const card of board.cards) if (card && typeof card === "object" && card.ownerId) card.ownerId = ownerId;
+			return board;
 		} catch (error) {
 			if (error && error.code === "ENOENT") return null;
 			throw error;
@@ -62,20 +146,7 @@ export function createKanbanStorage(cwd) {
 	}
 
 	async function saveBoard(serialized) {
-		await fs.mkdir(paths.dir, { recursive: true });
-		const tmpName = `${BOARD_FILE}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
-		const tmpPath = path.join(paths.dir, tmpName);
-		try {
-			await fs.writeFile(tmpPath, serialized, "utf8");
-			await fs.rename(tmpPath, paths.boardFile);
-		} catch (error) {
-			try {
-				await fs.unlink(tmpPath);
-			} catch {
-				// Best-effort cleanup of temp file.
-			}
-			throw error;
-		}
+		await Promise.all([writeAtomic(paths.boardFile, serialized), publishPeer(serialized)]);
 	}
 
 	async function appendCardLog(cardId, entry) {
@@ -108,6 +179,10 @@ export function createKanbanStorage(cwd) {
 		paths,
 		loadBoard,
 		quarantineBoard,
+		loadPeer,
+		peerLines,
+		publishPeer,
+		closePeer,
 		saveBoard,
 		appendCardLog,
 		readCardLog,

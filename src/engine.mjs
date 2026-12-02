@@ -1,21 +1,17 @@
 // Engine composition root for Herdchestra 3 core.
 //
 // Pure mechanical wiring: validates/shapes the injected host bag against
-// HOST_CONTRACT, instantiates BoardStation and thin tickets, builds the 7
-// native kanban_* tools, and returns the engine facade.
+// HOST_CONTRACT, instantiates BoardStation and thin tickets, and exposes
+// native Kanban actions and virtual documents.
 
 import { BoardStation } from "./station/board-station.mjs";
 import { buildStewardSystemPrompt } from "./station/domain/prompts.mjs";
+import { renderKanbanDocument } from "./station/domain/kanban-document.mjs";
+import { renderYamlView } from "./station/domain/yaml-view.mjs";
 import { createCardTicket } from "./tickets/card-ticket.mjs";
 import { createPersistTicket } from "./tickets/persist-ticket.mjs";
 import { createWakeStewardTicket } from "./tickets/wake-steward-ticket.mjs";
-import {
-	ALL_KANBAN_TOOLS,
-	STEWARD_KANBAN_TOOLS,
-	VERIFIER_KANBAN_TOOLS,
-	WORKER_KANBAN_TOOLS,
-	createToolCatalog,
-} from "./tools/catalog.mjs";
+import { createToolCatalog } from "./tools/catalog.mjs";
 
 export const HOST_CONTRACT = Object.freeze({
 	session: Object.freeze(["roleOf", "isInteractive"]),
@@ -82,6 +78,9 @@ export function createEngine({
 	limits = null,
 	coalesceWakeMs = 50,
 	clock = () => Date.now(),
+	ownerId = null,
+	onDelta = null,
+	canDeliverDelta = null,
 } = {}) {
 	const host = shapeHost(rawHost);
 	let station = null;
@@ -115,6 +114,9 @@ export function createEngine({
 		tickets,
 		limits,
 		clock,
+		ownerId,
+		onDelta,
+		canDeliverDelta,
 		isInteractive: () => Boolean(host.session.isInteractive()),
 	});
 
@@ -138,14 +140,20 @@ export function createEngine({
 
 	return Object.freeze({
 		station,
+		readKanban(uri, options) {
+			return options?.peerBoard
+				? renderKanbanDocument(options.peerBoard, uri, options)
+				: station.readKanban(uri, options);
+		},
+		editKanban: (...args) => station.editKanban(...args),
+		writeKanban: (...args) => station.writeKanban(...args),
+		subscribe: (...args) => station.subscribe(...args),
+		unsubscribe: (...args) => station.unsubscribe(...args),
+		markNeedsFullResync: (...args) => station.markNeedsFullResync(...args),
+		formatYaml: renderYamlView,
+		drainDeltas: (...args) => station.drainDeltas(...args),
 		tools,
 		restoreFromDisk,
 		stewardSystemPrompt: buildStewardSystemPrompt(),
-		toolSets: Object.freeze({
-			all: ALL_KANBAN_TOOLS,
-			steward: STEWARD_KANBAN_TOOLS,
-			worker: WORKER_KANBAN_TOOLS,
-			verifier: VERIFIER_KANBAN_TOOLS,
-		}),
 	});
 }

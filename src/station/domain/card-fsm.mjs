@@ -4,7 +4,7 @@
 //   - No static dependency edges -> acyclic task graph (zero DAG deadlock/orphans).
 //   - D1 Unique Terminal Emission: a review:true card emits 0 triage on in-progress -> in-review;
 //     every card entering done/yielded/blocked emits exactly 1 terminal triage (report/blocker).
-//   - D6/D7 Well-founded variant (maxCards - N, maxGen - g, maxRevisions - r) prevents livelock.
+//   - D6/D7 Card, generation, revision and resurrection budgets bound internal work.
 //   - D9 Per-card monotonic epoch fences stale/cancelled tool calls and late completions.
 
 import {
@@ -15,6 +15,8 @@ import {
 	isNonEmptyString,
 	isPlainObject,
 	normalizeStringList,
+	normalizeEstimate,
+	timeAppraisal,
 	ok,
 	summarizeTitle,
 	trimOrNull,
@@ -32,6 +34,7 @@ export const DEFAULT_LIMITS = Object.freeze({
 	maxCards: 24,
 	maxRevisions: 2,
 	maxNudges: 2,
+	maxResurrections: 6,
 	maxConcurrent: 3,
 });
 
@@ -48,6 +51,7 @@ export function normalizeLimits(raw = {}) {
 		maxCards: positiveInt(src.maxCards, DEFAULT_LIMITS.maxCards, 1),
 		maxRevisions: positiveInt(src.maxRevisions, DEFAULT_LIMITS.maxRevisions, 0),
 		maxNudges: positiveInt(src.maxNudges, DEFAULT_LIMITS.maxNudges, 0),
+		maxResurrections: positiveInt(src.maxResurrections, DEFAULT_LIMITS.maxResurrections, 0),
 		maxConcurrent: positiveInt(src.maxConcurrent, DEFAULT_LIMITS.maxConcurrent, 1),
 	});
 }
@@ -59,6 +63,7 @@ export function createInitialBoardState(limits = {}) {
 		nextTriageSeq: 1,
 		nextCardSeq: 1,
 		turnCardsEmitted: 0,
+		resurrectionsThisTurn: 0,
 		limits: normalizeLimits(limits),
 		enginePaused: false,
 		globalPause: false,
@@ -109,6 +114,7 @@ export function enqueueUserPrompt(state, text, now = Date.now()) {
 		revision: state.revision + 1,
 		nextTriageSeq: state.nextTriageSeq + 1,
 		turnCardsEmitted: 0,
+		resurrectionsThisTurn: 0,
 		triage: [...state.triage, item],
 		steward: {
 			...state.steward,
@@ -120,7 +126,7 @@ export function enqueueUserPrompt(state, text, now = Date.now()) {
 }
 
 /**
- * Worker or Verifier side-triage proposal. Non-blocking: never changes the card's column.
+ * DevOps or QA side-triage proposal. Non-blocking: never changes the card's column.
  */
 export function enqueueSideProposals(state, { cardId, epoch, items, now = Date.now() }) {
 	const idx = findCardIndex(state.cards, cardId);
@@ -190,9 +196,11 @@ function validateEmitCard(raw, index) {
 	const review = raw.review === undefined ? true : Boolean(raw.review);
 	const scope = normalizeStringList(raw.scope);
 	const model = trimOrNull(raw.model);
-	const verifierModel = trimOrNull(raw.verifierModel);
+	const qaModel = trimOrNull(raw.qaModel);
+	const estimatedMinutes = normalizeEstimate(raw.estimatedMinutes);
+	if (raw.estimatedMinutes != null && estimatedMinutes === null) return failure("INVALID_CARD", `emit[${index}].estimatedMinutes must be positive minutes or a duration like 10m.`);
 	return ok({
-		spec: { title, mission, guards, checks, scope, review, model, verifierModel },
+		spec: { title, mission, guards, checks, scope, review, model, qaModel, estimatedMinutes },
 	});
 }
 
@@ -274,12 +282,13 @@ export function applyTriageFlatMap(state, { consume, emit = [], note = null, now
 			scope: spec.scope,
 			review: spec.review,
 			model: spec.model,
-			verifierModel: spec.verifierModel,
+			qaModel: spec.qaModel,
+			estimatedMinutes: spec.estimatedMinutes,
 			gen: nextGen,
 			epoch: 0,
 			revisions: 0,
 			lastFeedback: null,
-			workerReport: null,
+			devopsReport: null,
 			report: null,
 			sourceTriageIds: [...consumeIds],
 			note: trimOrNull(note),
@@ -313,13 +322,13 @@ export function applyTriageFlatMap(state, { consume, emit = [], note = null, now
 }
 
 /**
- * Worker terminal transition (`kanban_finish`).
+ * DevOps terminal transition (`kanban_finish`).
  *
  * - status="done" & review=true  -> in-review (emits 0 triage)
  * - status="done" & review=false -> done (emits 1 report triage)
  * - status="yield"               -> yielded (emits 1 blocker triage)
  */
-export function finishWorker(state, { cardId, epoch, status, report, now = Date.now() }) {
+export function finishDevOps(state, { cardId, epoch, status, report, now = Date.now() }) {
 	if (status !== "done" && status !== "yield") {
 		return failure("INVALID_STATUS", `kanban_finish status must be "done" or "yield", got "${status}".`);
 	}
@@ -341,7 +350,7 @@ export function finishWorker(state, { cardId, epoch, status, report, now = Date.
 		const nextCard = {
 			...card,
 			column: "in-review",
-			workerReport: cleanReport,
+			devopsReport: [cleanReport, timeAppraisal(card, now)].filter(Boolean).join("\n\n"),
 			epoch: card.epoch + 1,
 			updatedAt: now,
 		};
@@ -365,7 +374,7 @@ export function finishWorker(state, { cardId, epoch, status, report, now = Date.
 	const nextCard = {
 		...card,
 		column: nextColumn,
-		workerReport: isYield ? card.workerReport : cleanReport,
+		devopsReport: isYield ? card.devopsReport : cleanReport,
 		report: cleanReport,
 		epoch: card.epoch + 1,
 		updatedAt: now,
@@ -377,7 +386,7 @@ export function finishWorker(state, { cardId, epoch, status, report, now = Date.
 		fromCardId: card.id,
 		gen: card.gen,
 		title: `${titlePrefix} ${card.title}`,
-		body: cleanReport,
+		body: [cleanReport, timeAppraisal(card, now)].filter(Boolean).join("\n\n"),
 		scope: [...card.scope],
 		presented: false,
 		createdAt: now,
@@ -402,7 +411,7 @@ export function finishWorker(state, { cardId, epoch, status, report, now = Date.
 }
 
 /**
- * Verifier terminal transition (`kanban_verdict`).
+ * QA terminal transition (`kanban_verdict`).
  *
  * - APPROVE  -> done + 1 report triage
  * - REVISE   -> todo (revisions+1, 0 triage) when revisions < maxRevisions; else blocked + 1 blocker triage
@@ -432,6 +441,7 @@ export function applyVerdict(state, { cardId, epoch, decision, report, now = Dat
 			column: "todo",
 			revisions: card.revisions + 1,
 			lastFeedback: cleanReport,
+			pendingResume: { kind: "qa-revise", feedback: cleanReport },
 			epoch: card.epoch + 1,
 			updatedAt: now,
 		};
@@ -471,7 +481,7 @@ export function applyVerdict(state, { cardId, epoch, decision, report, now = Dat
 		fromCardId: card.id,
 		gen: card.gen,
 		title: `${titlePrefix} ${card.title}`,
-		body: cleanReport,
+		body: [cleanReport, timeAppraisal(card, now)].filter(Boolean).join("\n\n"),
 		scope: [...card.scope],
 		presented: false,
 		createdAt: now,
@@ -496,7 +506,7 @@ export function applyVerdict(state, { cardId, epoch, decision, report, now = Dat
 }
 
 /**
- * Reconcile a Worker or Verifier task that returned WITHOUT calling its terminal tool.
+ * Reconcile a DevOps or QA task that returned WITHOUT calling its terminal tool.
  * Guarantees no card ever vanishes silently.
  */
 export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, now = Date.now() }) {
@@ -506,7 +516,7 @@ export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, no
 	if (card.epoch !== epoch) {
 		return ok({ stale: true, card: cloneCard(card), triageItem: null, nextState: state });
 	}
-	const expectedColumn = stage === "verify" ? "in-review" : "in-progress";
+	const expectedColumn = stage === "qa" ? "in-review" : "in-progress";
 	if (card.column !== expectedColumn) {
 		return ok({ stale: true, card: cloneCard(card), triageItem: null, nextState: state });
 	}
@@ -515,27 +525,28 @@ export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, no
 	const errorText = trimOrNull(outcome?.error);
 	const cleanExit = Boolean(outcome?.ok) && !outcome?.aborted && !errorText;
 
-	// Worker exited normally without calling kanban_finish:
-	// - review:true  -> send to in-review so Verifier runs manual checks.
+	// DevOps exited normally without calling kanban_finish:
+	// - review:true  -> send to in-review so QA runs manual checks.
 	// - review:false -> done + report triage.
-	if (stage === "execute" && cleanExit) {
-		const report = text ?? "(Worker exited normally without an explicit kanban_finish report.)";
-		return finishWorker(state, { cardId, epoch, status: "done", report, now });
+	if (stage === "devops" && cleanExit) {
+		const report = text ?? "(DevOps exited normally without an explicit kanban_finish report.)";
+		return finishDevOps(state, { cardId, epoch, status: "done", report, now });
 	}
 
-	// Execution failed, unexpectedly aborted, or Verifier exited without verdict -> blocked + blocker triage.
+	// Execution failed, unexpectedly aborted, or QA exited without verdict -> blocked + blocker triage.
 	const reason =
 		errorText ??
 		(outcome?.aborted
 			? `Stage "${stage}" was aborted unexpectedly.`
-			: stage === "verify"
-				? `Verifier exited without calling kanban_verdict.${text ? `\n\nLast output:\n${text}` : ""}`
-				: `Worker failed without calling kanban_finish.${text ? `\n\nLast output:\n${text}` : ""}`);
+			: stage === "qa"
+				? `QA exited without calling kanban_verdict.${text ? `\n\nLast output:\n${text}` : ""}`
+				: `DevOps failed without calling kanban_finish.${text ? `\n\nLast output:\n${text}` : ""}`);
+	const terminalReport = [reason, timeAppraisal(card, now)].filter(Boolean).join("\n\n");
 
 	const nextCard = {
 		...card,
 		column: "blocked",
-		report: reason,
+		report: terminalReport,
 		epoch: card.epoch + 1,
 		updatedAt: now,
 		finishedAt: now,
@@ -546,7 +557,7 @@ export function reconcileAbnormalExit(state, { cardId, epoch, stage, outcome, no
 		fromCardId: card.id,
 		gen: card.gen,
 		title: `[Blocked: ${stage} exit] ${card.title}`,
-		body: reason,
+		body: terminalReport,
 		scope: [...card.scope],
 		presented: false,
 		createdAt: now,
@@ -597,6 +608,45 @@ export function cancelCard(state, { id, reason = null, now = Date.now() }) {
 		cards: replaceCardAt(state.cards, idx, nextCard),
 	};
 	return ok({ card: cloneCard(nextCard), wasInFlight, nextState });
+}
+
+/** Requeue any card, fencing an unreconciled stage even if it already returned to todo. */
+export function resurrectCard(state, { id, reason, instructions, hasSlot = false, now = Date.now() }) {
+	const cardId = trimOrNull(id);
+	if (!cardId) return failure("INVALID_ID", "kanban_resurrect requires a non-empty card id.");
+	const cleanReason = trimOrNull(reason);
+	if (!cleanReason) return failure("INVALID_REASON", "kanban_resurrect requires a non-empty reason.");
+	const idx = findCardIndex(state.cards, cardId);
+	if (idx === -1) return failure("CARD_NOT_FOUND", `Card "${cardId}" does not exist.`);
+	const card = state.cards[idx];
+	if (state.resurrectionsThisTurn >= state.limits.maxResurrections) {
+		return failure("RESURRECTION_LIMIT_EXCEEDED", `Resurrection budget exhausted (${state.limits.maxResurrections} per user turn).`);
+	}
+	const unchanged = card.column === "todo" && !hasSlot;
+	const steward = state.steward.awaitingUser || state.steward.wakeNudgeStreak
+		? { ...state.steward, awaitingUser: false, wakeNudgeStreak: 0 }
+		: state.steward;
+	if (unchanged) return ok({ card: cloneCard(card), unchanged, nextState: steward === state.steward ? state : {
+		...state, revision: state.revision + 1, resurrectionsThisTurn: state.resurrectionsThisTurn + 1, steward,
+	} });
+	const resurrection = { kind: "resurrection", reason: cleanReason, instructions: trimOrNull(instructions), column: card.column, epoch: card.epoch, at: now };
+	const nextCard = {
+		...card,
+		column: "todo",
+		epoch: card.epoch + 1,
+		updatedAt: now,
+		finishedAt: null,
+		resurrectCount: (card.resurrectCount ?? 0) + 1,
+		lastResurrection: resurrection,
+		pendingResume: resurrection,
+	};
+	return ok({ card: cloneCard(nextCard), unchanged, nextState: {
+		...state,
+		revision: state.revision + 1,
+		resurrectionsThisTurn: state.resurrectionsThisTurn + 1,
+		cards: replaceCardAt(state.cards, idx, nextCard),
+		steward,
+	} });
 }
 
 /**

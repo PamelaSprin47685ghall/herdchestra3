@@ -10,6 +10,9 @@ export function createCardTicket({ host, getStation }) {
 		try {
 			rawResult = await host.task.run({
 				...spec,
+				onSessionRef(ref) {
+					getStation().reconcileDevOpsSessionRef(spec.cardId, spec.epoch, ref);
+				},
 				onLog(entry) {
 					Promise.resolve()
 						.then(() => host.storage.appendCardLog(spec.cardId, entry))
