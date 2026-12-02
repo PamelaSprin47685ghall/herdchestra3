@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.1.4
+
+- Require DevOps goal completion or drop before finishing a Kanban card; recover paused goals and nudge unfinished sessions.
+
 ## 3.1.3
 
 - Enable goal-mode accountability for DevOps ticket sessions.

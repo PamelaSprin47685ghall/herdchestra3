@@ -1,6 +1,6 @@
 {
 	"name": "herdchestra3",
-	"version": "3.1.3",
+	"version": "3.1.4",
 	"description": "Herdchestra 3: pure CPS Kanban orchestrator built with the Ticket Station Method (Steward = flatMap(Triage -> Todo*), Guarded Commands, AI Manual Checks)",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",

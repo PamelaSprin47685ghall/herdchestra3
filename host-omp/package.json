@@ -1,6 +1,6 @@
 {
 	"name": "herdchestra3-host-omp",
-	"version": "3.1.3",
+	"version": "3.1.4",
 	"description": "OMP host binding for Herdchestra 3: native task runner, per-path write lock, role tool gate, and Kanban slash commands",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
