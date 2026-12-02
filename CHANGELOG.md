@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.2.0
+
+- Move Kanban cards to file-backed skills with role directories and hierarchical skill access.
+- Improve DevOps goal completion, QA recovery, chronicle ordering, and the Kanban UI.
+
 ## 3.1.4
 
 - Require DevOps goal completion or drop before finishing a Kanban card; recover paused goals and nudge unfinished sessions.
