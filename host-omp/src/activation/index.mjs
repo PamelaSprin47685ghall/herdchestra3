@@ -6,6 +6,7 @@
 
 import { createEngine } from "herdchestra3";
 import { formatDiagnostics, record, snapshot as diagSnapshot } from "../host/diagnostics.mjs";
+import { createGoalNudgeGuard } from "../host/goal-nudge-guard.mjs";
 import { createKanbanEventBridge } from "../host/kanban-events.mjs";
 import { getProcessRegistry } from "../host/process-registry.mjs";
 import { createRunHold } from "../host/run-hold.mjs";
@@ -75,6 +76,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	let engine = null;
 	let engineCwd = null;
 	let restored = false;
+	let goalGuard = null;
 
 	const getRootContext = () => rootCtx;
 
@@ -198,6 +200,8 @@ export function wireExtension(pi, env = process.env, options = {}) {
 			statusWidget.attach(ctx);
 			eventBridge.attach();
 			installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
+			if (!goalGuard) goalGuard = createGoalNudgeGuard({ ctx, station: liveEngine.station, report: record, load: options.loadOmp });
+			await goalGuard;
 			if (!restored) {
 				restored = true;
 				const res = await liveEngine.restoreFromDisk();
@@ -266,6 +270,8 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	pi.on("session_shutdown", (_event, ctx) => {
 		const { role } = roleOf(ctx);
 		if (role !== "steward") return undefined;
+		goalGuard?.then((dispose) => dispose());
+		goalGuard = null;
 		runHold.release();
 		eventBridge.detach();
 		statusWidget.clear();

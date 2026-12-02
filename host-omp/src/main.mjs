@@ -10,7 +10,7 @@ export function activate(pi, env = process.env) {
 	if (typeof pi?.registerMessageRenderer === "function") {
 		pi.registerMessageRenderer("herd3/noop", () => undefined);
 	}
-	return wireExtension(pi, env);
+	return wireExtension(pi, env, { loadOmp: () => import("@oh-my-pi/pi-coding-agent") });
 }
 
 export default activate;

@@ -155,6 +155,49 @@ function makeRootCtx(cwd, { hasUI = false } = {}) {
 }
 
 describe("host-omp integration", () => {
+	test("goal continuation follows two real card wakes without affecting worker sessions", async () => {
+		const cwd = makeTempDir();
+		const pi = createFakePi();
+		const pending = [];
+		const wired = wireExtension(pi, {}, { cwd, coalesceWakeMs: 0, runSubprocess: (opts) => new Promise((resolve) => pending.push({ opts, resolve })) });
+		const root = makeRootCtx(cwd, { hasUI: true });
+		const goal = { objective: "goal", tokenBudget: 123, status: "active", updatedAt: 1 };
+		root.session.goalRuntime = { buildContinuationPrompt: () => "continuation" };
+		const original = root.session.goalRuntime.buildContinuationPrompt;
+		await pi.emit("session_start", {}, root);
+		const wrapped = root.session.goalRuntime.buildContinuationPrompt;
+		await pi.emit("session_start", {}, root);
+		expect(root.session.goalRuntime.buildContinuationPrompt).toBe(wrapped);
+		const worker = makeRootCtx(cwd);
+		worker.agent.id = "worker";
+		worker.session.goalRuntime = { buildContinuationPrompt: original };
+		wired.registry.bindAgent("worker", { role: "worker", cardId: "K-001", epoch: 1 });
+		await pi.emit("session_start", {}, worker);
+		expect(worker.session.goalRuntime.buildContinuationPrompt).toBe(original);
+		await pi.emit("before_agent_start", { prompt: "ordinary user prompt", systemPrompt: [] }, root);
+		for (let cycle = 0; cycle < 2; cycle++) {
+			const ids = wired.engine.station.snapshot().triage.map((item) => item.id);
+			await pi.tools.get("kanban_triage_apply").execute(`apply-${cycle}`, { consume: ids, emit: [{ title: `Card ${cycle}`, mission: "Complete work", guards: ["Finish"], checks: ["Check"], review: false }] }, undefined, undefined, root);
+			await pi.emit("agent_end", { messages: [] }, root);
+			expect(root.session.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			const job = pending.shift();
+			const child = { cwd, agent: { id: job.opts.id, kind: "sub" } };
+			await pi.tools.get("kanban_finish").execute("finish", { status: "done", report: "done" }, undefined, undefined, child);
+			job.resolve({ exitCode: 0, output: "done" });
+			await Bun.sleep(30);
+			expect(pi.wakeMessages.length).toBe(cycle + 1);
+			expect(root.session.goalRuntime.buildContinuationPrompt()).toBeUndefined();
+			await pi.emit("before_agent_start", { prompt: pi.wakeMessages[cycle].prompt, systemPrompt: [] }, root);
+		}
+		await pi.tools.get("kanban_triage_apply").execute("ack", { consume: wired.engine.station.snapshot().triage.map((item) => item.id), emit: [] }, undefined, undefined, root);
+		await pi.emit("agent_end", { messages: [] }, root);
+		expect(root.session.goalRuntime.buildContinuationPrompt()).toBe("continuation");
+		expect(goal).toEqual({ objective: "goal", tokenBudget: 123, status: "active", updatedAt: 1 });
+		await pi.emit("session_shutdown", {}, root);
+		await Promise.resolve();
+		expect(root.session.goalRuntime.buildContinuationPrompt).toBe(original);
+	});
+
 	test("enforces strict 3-role tool gate and wraps write/bash tools with locks via ctx.invokeTool", async () => {
 		const cwd = makeTempDir();
 		const pi = createFakePi();
