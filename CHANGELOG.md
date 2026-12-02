@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.1.3
+
+- Enable goal-mode accountability for DevOps ticket sessions.
+
 ## 3.1.2
 
 - Render long-text Kanban card changes as unified diff patches in board deltas and resume prompts.
