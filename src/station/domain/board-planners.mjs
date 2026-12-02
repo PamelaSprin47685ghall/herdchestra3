@@ -47,8 +47,10 @@ export function planKanbanWrite(state, uri, content, options, ownerId, now) {
 	for (const key of ["id", "metadata", "devopsReport", "lastFeedback", "report"]) if (before[key] !== after[key]) return failure("READ_ONLY", "Lifecycle fields are read-only.");
 	const next = { ...card, estimatedMinutes: after.estimatedMinutes, title: after.title, mission: after.mission, guards: after.guards, checks: after.checks, scope: after.scope, note: after.note || null, updatedAt: now };
 	let journal;
+	let requeueYielded = false;
 	for (const key of ["title", "mission", "guards", "checks", "scope", "note", "estimatedMinutes"]) {
 		if (JSON.stringify(next[key]) === JSON.stringify(card[key])) continue;
+		if (card.column === "yielded" && ["mission", "guards", "checks", "scope"].includes(key)) requeueYielded = true;
 		const field = key === "note" ? "notes" : key;
 		journal ??= { ...card.pendingDevopsEdits };
 		const original = journal[field] ? journal[field].before : card[key];
@@ -63,6 +65,7 @@ export function planKanbanWrite(state, uri, content, options, ownerId, now) {
 		id: card.id,
 		epoch: card.epoch,
 		contractChanged: Boolean(journal),
+		requeueYielded,
 		nextState: { ...state, revision: state.revision + 1, cards: state.cards.map((c) => c.id === card.id ? next : c) },
 	});
 }

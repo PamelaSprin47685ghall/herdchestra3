@@ -30,8 +30,9 @@ export async function executeDocument({ engine, storage, subscriberId }, role, n
 			const details = { id: out.id, revision: out.revision };
 			// The native edit presenter treats an empty diff as “no changes”.
 			// Show only the changed revision marker, not the submitted card text.
-			if (name === "edit") details.diff = `@@ -3 +3 @@\n-@board ${out.revision - 1}\n+@board ${out.revision}`;
+			if (name === "edit") details.diff = `@@ -3 +3 @@\n-@board ${out.previousRevision ?? out.revision - 1}\n+@board ${out.revision}`;
 			else details.touchesNoFiles = true;
+			if (out.requeued) return result(`${out.id} updated (board r${out.revision}) and requeued for DevOps with the revised contract.`, { ...details, requeued: true });
 			return result(`${out.id} updated (board r${out.revision}).`, details);
 		}
 	}

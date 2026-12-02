@@ -301,8 +301,15 @@ export class BoardStation {
 		return result;
 	}
 	writeKanban(uri, content, options = {}) {
-		const plan = planKanbanWrite(this.#state, uri, content, options, this.#ownerId, this.#now());
+		const now = this.#now();
+		const plan = planKanbanWrite(this.#state, uri, content, options, this.#ownerId, now);
 		if (!plan.ok) return plan;
+		if (plan.requeueYielded) {
+			const previousRevision = this.#state.revision;
+			const reopened = this.#resurrect(plan.nextState, { id: plan.id, reason: "Steward revised the yielded card's contract." }, now, options.subscriberId ?? "steward");
+			if (!reopened.ok) return reopened;
+			return ok({ id: plan.id, previousRevision, revision: reopened.revision, requeued: true });
+		}
 		const slot = this.#runningSlots.get(slotKeyOf(plan.id, plan.epoch));
 		this.#state = plan.nextState;
 		if (slot && plan.contractChanged) slot.lastContractEdit = plan.nextState.revision;
@@ -643,13 +650,16 @@ export class BoardStation {
 	}
 
 	executeResurrect(params) {
+		return this.#resurrect(this.#state, params, this.#now());
+	}
+
+	#resurrect(state, params, now, subscriberId) {
 		const id = trimOrNull(params?.id);
-		const target = this.#state.cards.find((card) => card.id === id);
+		const target = state.cards.find((card) => card.id === id);
 		if (target?.ownerId && target.ownerId !== this.#ownerId) return failure("READ_ONLY", "Foreign card is read-only.");
 		let slot;
 		for (const entry of this.#runningSlots.values()) if (entry.cardId === id) { slot = entry; break; }
-		const now = this.#now();
-		const res = resurrectCard(this.#state, { ...params, id, hasSlot: Boolean(slot), now });
+		const res = resurrectCard(state, { ...params, id, hasSlot: Boolean(slot), now });
 		if (!res.ok) return res;
 		const changed = this.#state !== res.nextState;
 		const dispatch = this.#planReadyDispatches(res.nextState, now);
@@ -661,8 +671,9 @@ export class BoardStation {
 			aborts.push({ controller: slot.controller, reason: "KANBAN_RESURRECT" });
 		}
 		this.#commitDispatchPlan(dispatch);
+		if (subscriberId) this.#delta.subscribe(subscriberId, id);
 		this.#tailDispatch({ persist: changed || stageSpecs.length > 0, publish: true, stageSpecs, aborts });
-		return ok({ card: res.card, unchanged: res.unchanged, dispatched: stageSpecs.map((s) => s.cardId) });
+		return ok({ card: res.card, unchanged: res.unchanged, dispatched: stageSpecs.map((s) => s.cardId), revision: dispatch.nextState.revision });
 	}
 
 	executePropose(cardId, epoch, params) {
