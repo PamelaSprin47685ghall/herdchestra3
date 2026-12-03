@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.2.2
+
+- Remove duplicated DevOps final reports from QA prompts.
+
 ## 3.2.1
 
 - Integrate built-in Mainline and proactive side-channel collaboration into DevOps and Steward workflows.

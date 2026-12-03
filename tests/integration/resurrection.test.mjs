@@ -123,8 +123,8 @@ test("warm DevOps embeds only changed shared files and fresh QA gets the full sh
 	];
 	const review = qa.buildPrompt(current, qa.document);
 	expect(review.prompt).toContain("KEEP THIS");
-	expect(review.prompt).toContain("Finished work");
-	expect(review.prompt).toContain(`kanban://${id}/devops/proof.txt`);
+	expect(review.prompt).not.toContain("Finished work");
+	expect(review.prompt).not.toContain(`kanban://${id}/devops/proof.txt`);
 	station.reconcileContextManifest(id, qa.epoch, "qa", review.contextManifest);
 	station.executeVerdict(id, qa.epoch, "REVISE", { text: "  Exact feedback\n" });
 	station.reconcileStage(id, qa.epoch, "qa", { ok: true });

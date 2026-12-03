@@ -1009,7 +1009,12 @@ describe("host-omp integration", () => {
 		expect(first.message).toContain("Newest conclusion 1\nEarlier evidence 1");
 		expect(first.message).toContain("Unchanged shared material");
 		expect(second.message).toContain("Newest conclusion 2\nEarlier evidence 2");
-		for (const value of ["Updated shared material", "New shared material", "DevOps report 2", "devops/proof.txt"]) expect(second.message).toContain(value);
+		for (const value of ["Updated shared material", "New shared material"]) expect(second.message).toContain(value);
+		for (const message of [first.message, second.message]) {
+			expect(message).not.toContain("DevOps report 1");
+			expect(message).not.toContain("DevOps report 2");
+			expect(message).not.toContain("devops/proof.txt");
+		}
 		expect(second.message).not.toContain("supporting file only");
 		const prefixKept = readFileSync(qaFile, "utf8").startsWith(oldQaBytes);
 		expect(triedQaRevival).toBe(["compatible", "revival error"].includes(scenario));
@@ -1081,10 +1086,10 @@ describe("host-omp integration", () => {
 				return { exitCode: 0, output: "devops done", aborted: opts.signal?.aborted };
 			}
 			expect(opts.agent.name).toBe("kanban-qa");
-			// This stub has no transcript; the delivery and card contract still reach QA.
+			// This stub has no transcript; QA still receives the card contract without a duplicated delivery.
 			expect(opts.task).toContain("# Checks");
-			expect(opts.task).toContain("Implemented fix and checked boundaries.");
-			expect(opts.task).toContain(`kanban://${cardId}/devops/nested/log.txt`);
+			expect(opts.task).not.toContain("Implemented fix and checked boundaries.");
+			expect(opts.task).not.toContain(`kanban://${cardId}/devops/nested/log.txt`);
 			expect(opts.task).not.toContain("verbose output");
 			expect(childPi.tools.get("kanban_verdict").parameters.properties).toEqual({ decision: expect.objectContaining({ enum: ["APPROVE", "REVISE", "BLOCK"] }) });
 			for (const content of [null, " \n"]) {

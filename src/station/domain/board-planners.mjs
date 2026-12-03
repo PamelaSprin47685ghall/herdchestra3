@@ -51,7 +51,7 @@ export function planStageSpec(launch, summary, signal) {
 				const full = chronicle ? renderDevOpsChronicle(chronicle.messages) : "";
 				const incremental = chronicle?.after != null
 					? renderDevOpsChronicle(chronicle.messages, { after: chronicle.after, incremental: true }) : full;
-				const resumePrompt = sessionRef && manifest && context ? buildQaReviewContext(card, context.changes, incremental) : null;
+				const resumePrompt = sessionRef && manifest && context ? buildQaReviewContext(context.changes, incremental) : null;
 				return { prompt: buildQaPrompt(card, summary, shared, full), resumePrompt,
 					contextManifest: context?.manifest ?? {}, chronicleCursor: chronicle?.cursor ?? null, allowResume: Boolean(resumePrompt) };
 			}

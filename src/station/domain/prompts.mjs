@@ -192,14 +192,12 @@ export function buildQaPrompt(card, boardSummary, shared = `### kanban://${card.
 		`## Shared card files\n${shared}`,
 	];
 	if (card.estimatedMinutes) sections.splice(1, 0, `Soft estimate: ${card.estimatedMinutes}m (not a deadline).`);
-	const review = buildQaReviewContext(card, "", chronicle);
+	const review = buildQaReviewContext("", chronicle);
 	if (review) sections.push("", review);
 	sections.push("", `## Board Awareness (Note Concurrent Sibling Scopes)\n${formatBoardBrief(boardSummary)}`);
 	return sections.join("\n");
 }
 
-export function buildQaReviewContext(card, changes, chronicle) {
-	const delivery = formatDeliverable(card.id, "devops", card.devopsDeliverable) || card.devopsReport;
-	return [delivery && `## DevOps Delivery Note (Verify Independently)\n${delivery}`,
-		changes && `## Shared card file changes\n${changes}`, chronicle].filter(Boolean).join("\n\n");
+export function buildQaReviewContext(changes, chronicle) {
+	return [changes && `## Shared card file changes\n${changes}`, chronicle].filter(Boolean).join("\n\n");
 }

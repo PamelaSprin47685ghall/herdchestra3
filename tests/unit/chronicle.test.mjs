@@ -4,11 +4,32 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readDevOpsChronicle } from "../../host-omp/src/host/chronicle-reader.mjs";
 import { renderDevOpsChronicle } from "../../src/station/domain/chronicle.mjs";
+import { planStageSpec } from "../../src/station/domain/board-planners.mjs";
 
 const assistant = (...content) => ({ role: "assistant", content });
 const text = (value) => ({ type: "text", text: value });
 const call = (name, args) => ({ type: "toolCall", name, arguments: args });
 const message = (id, parentId, value) => ({ type: "message", id, parentId, message: typeof value === "string" ? assistant(text(value)) : value });
+
+test("QA fresh, revision revival and recovery prompts do not duplicate the DevOps delivery", () => {
+	const sentinel = "distinctive final report sentinel";
+	const card = { id: "K-001", title: "Review", revisions: 1, scope: [], devopsReport: sentinel,
+		devopsDeliverable: { text: sentinel, siblings: ["proof.txt"] }, devopsSessionRef: { sessionFile: "devops.jsonl" },
+		qaSessionRef: { agentId: "qa" }, qaContextManifest: { "SKILL.md": "old" } };
+	const qa = planStageSpec({ stage: "qa", card, epoch: 1 }, null, null);
+	const files = [{ path: "SKILL.md", text: "mission guards checks", hash: "new" }];
+	const history = { messages: [assistant(text("independent process evidence"))], after: 0, cursor: {} };
+	const freshAndRevival = qa.buildPrompt(files, "mission guards checks", null, history);
+	const recovery = qa.buildPrompt(undefined, "mission guards checks", null, history);
+	for (const prompt of [freshAndRevival.prompt, freshAndRevival.resumePrompt, recovery.prompt]) {
+		expect(prompt).not.toContain(sentinel);
+		expect(prompt).not.toContain("devops/proof.txt");
+		expect(prompt).toContain("independent process evidence");
+	}
+	expect(freshAndRevival.prompt).toContain("mission guards checks");
+	expect(freshAndRevival.prompt).toContain("kanban_verdict");
+	expect(freshAndRevival.resumePrompt).toContain("mission guards checks");
+});
 
 test("QA chronicle reverses assistant message groups and preserves lite2 Pug attributes verbatim", () => {
 	const messages = [
