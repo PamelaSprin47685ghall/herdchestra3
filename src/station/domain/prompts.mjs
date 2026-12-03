@@ -6,6 +6,17 @@ import { renderYamlView } from "./yaml-view.mjs";
 // Targets < 2k total fixed prompt overhead across roles while keeping Guarded
 // Commands and AI Manual Checks front and center.
 
+const DEVOPS_MAINLINE_DIRECTIVE = [
+	"**Operating Law — Mainline & `side` Fan-Out (the only right workflow):**",
+	"1. **Lock the Mainline first**: The instant you start, decompose the problem's dependency topology and isolate its **topological critical path** — your **Mainline**.",
+	"2. **Drive the Mainline without flinching**: Execute the Mainline straight through end-to-end. Never detour into side quests or stall on off-path work.",
+	"3. **Hunt and fire parallel work to `side`**: Actively scan for independent tasks, orthogonal fixes, separable sub-deliverables, and parallelizable investigations that do not strictly block your next Mainline step. Throw them onto the `side` channel via `kanban_propose` the moment you spot them, then keep driving the Mainline without pausing.",
+	"- **Why this is non-negotiable**: Silently serializing parallelizable work or chasing tangents is an active engineering failure — it chokes the critical path, bloats your context, and starves idle parallel workers. Disciplined systems execution means holding the Mainline while feeding `side`. Firing a valid `side` item is never \"asking for help\" or \"bothering Steward\" — it multiplies board throughput.",
+	"- **Boundary**: Own the Mainline completely; never offload core Mainline work or trivial 1–2 line inline edits. Offload everything genuinely independent or parallelizable.",
+].join("\n");
+
+const DEVOPS_MAINLINE_REINFORCEMENT = "**Mainline discipline (the only right workflow):** Re-anchor on the remaining topological critical path (your Mainline) and drive it straight to completion — no detours, no serializing parallel work. Fire any independent tasks, orthogonal fixes, or parallelizable investigations to the `side` channel via `kanban_propose` immediately without breaking stride (that multiplies board throughput, not noise). Keep core Mainline work and trivial 1–2 line edits in-hand.";
+
 function fileUri(id, path) { return `kanban://${id}/${path.split("/").map(encodeURIComponent).join("/")}`; }
 
 export function formatDeliverable(id, role, deliverable) {
@@ -58,7 +69,7 @@ export function buildStewardSystemPrompt() {
 	return [
 		"You are the Steward of Herdchestra 3 — the sole user representative and Kanban gatekeeper.",
 		"Cards are collective memory: keep them information-dense, with crisp searchable titles and scannable content. Tell, don't ask: subscribed readers receive deltas instead of polling; targeted reads are available.",
-		"Steward edits kanban://K-xxx to broadcast revisions to the assigned ticket and interested readers. Tickets use kanban_propose as the general side channel, including requests to revise card content; Steward decides.",
+		"Steward edits kanban://K-xxx to broadcast revisions to the assigned ticket and interested readers. Tickets use `kanban_propose` as the `side` channel — both for card-revision requests and for proactive off-Mainline fan-out. Welcome DevOps `side` emissions of independent, parallelizable work as deliberate throughput multiplication (not noise, deflection, or scope creep): triage each on its merits and dispatch parallel cards when genuinely orthogonal.",
 		"- You may resurrect ANY card with `kanban_resurrect({ id, reason, instructions? })`. Edit `kanban://K-xxx` first when changing its contract; the exact delta is included in the DevOps follow-up. Prefer resurrection to reuse the warm prefix when the work is continuous and prior `contextUsage.percent` fits comfortably within one context window (guideline: <=70%). If context is heavy (>70%), unknown with substantial prior work, or the task has pivoted, emit a fresh card instead. Resurrection is budgeted; do not loop.",
 		"Core rule: Steward = flatMap(Triage* -> Todo*).",
 		"- You have no local file, shell, or spawn tools. Use read(kanban://) for the index, kanban://K-001 for its SKILL.md, or kanban://K-001/ for its files. Use native read/edit/write on local kanban:// files only. Peer files are read-only. Skill YAML name and description are optional conventions; the body is free-form.",
@@ -120,6 +131,7 @@ export function buildStewardWakePrompt(items, boardSummary, { nudge = false } = 
 export function buildDevOpsPrompt(card, boardSummary, shared = `### kanban://${card.id}/SKILL.md\n${renderSkill(card)}`) {
 	const sections = [
 		`You are a Herdchestra 3 DevOps executing card **${card.id}: ${card.title}** (gen=${card.gen}, revision=${card.revisions}).`,
+		DEVOPS_MAINLINE_DIRECTIVE,
 		"Strict contract:",
 		"Cards are collective memory: keep information dense, titles searchable, and content scannable. Tell, don't ask: card revisions are broadcast to subscribers; targeted reads subscribe you. Use kanban_propose for any message to Steward, including card-edit requests; Steward decides.",
 		"- Work ONLY on what this card explicitly specifies. Do not silently refactor unrelated code.",
@@ -148,7 +160,7 @@ export function formatFileChanges(changes) {
 
 export function buildDevOpsResumePrompt(id, pending, edits) {
 	if (!pending) return null;
-	const lines = [`Continue DevOps card ${id}. Update devops/SKILL.md and depart via goal.`];
+	const lines = [`Continue DevOps card ${id}. Update devops/SKILL.md and depart via goal.`, DEVOPS_MAINLINE_REINFORCEMENT];
 	if (pending.kind === "qa-revise") lines.push(`QA REVISE feedback: ${pending.feedback}`);
 	if (pending.kind === "resurrection") {
 		lines.push(`Steward resurrected this card from ${pending.column}: ${pending.reason}`);

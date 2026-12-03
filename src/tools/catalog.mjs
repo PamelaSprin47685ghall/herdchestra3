@@ -130,7 +130,7 @@ export function createToolCatalog({ station, host, submitVerdict }) {
 		label: "Kanban Propose",
 		loadMode: "essential",
 		description:
-			"DevOps/QA to Steward side channel: send discoveries, blockers, or requests to revise mission, guards, checks, or scope. Steward decides by editing kanban://K-xxx.",
+			"DevOps/QA -> Steward fire-and-forget `side` channel. Use proactively to throw independent tasks, orthogonal fixes, separable sub-deliverables, and parallelizable investigations off the DevOps Mainline immediately without pausing — multiplying board throughput rather than serializing work. Also use for discoveries, blockers, or requests to revise mission, guards, checks, or scope. Never offload core Mainline steps or trivial 1–2 line inline edits. Steward triages and decides (editing kanban://K-xxx if revising).",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -139,6 +139,7 @@ export function createToolCatalog({ station, host, submitVerdict }) {
 				items: {
 					type: "array",
 					minItems: 1,
+					description: "One or more off-Mainline parallelizable work items, independent discoveries, blockers, or card-revision requests to fire onto the `side` channel immediately without waiting.",
 					items: {
 						type: "object",
 						additionalProperties: false,

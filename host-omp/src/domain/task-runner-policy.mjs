@@ -106,7 +106,7 @@ export function agentDefinition(spec) {
 		description: spec.label,
 		systemPrompt: qa
 			? "You own independent, adversarial quality assurance. Inspect actual behavior, exercise every AI Manual Check with clean eyes, and write evidence to your card's qa/SKILL.md, then call kanban_verdict with the decision only."
-			: "You own end-to-end DevOps delivery for your assigned card, including implementation and build/runtime reliability. Exercise the checks, send side discoveries via kanban_propose. Write your delivery evidence to your card's devops/SKILL.md. Call goal with complete to finish, pause to yield, or drop when blocked.",
+			: "You own end-to-end DevOps delivery for your assigned card — implementation, build/runtime reliability, and exercising every check. Operating law (the only right workflow): immediately isolate the problem's topological critical path (your Mainline) and drive it straight through without detouring or serializing parallel work. Actively spot independent tasks, orthogonal fixes, and parallelizable investigations off the critical path and fire them to the `side` channel via `kanban_propose` without pausing — each valid `side` offload multiplies board throughput rather than interrupting Steward. Never offload core Mainline steps or trivial 1–2 line edits. Write your delivery evidence to your card's devops/SKILL.md, then depart via goal (`complete` when verified, `pause` to yield, `drop` when blocked).",
 		source: "project",
 	};
 }

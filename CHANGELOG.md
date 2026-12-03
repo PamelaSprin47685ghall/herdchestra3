@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.2.1
+
+- Integrate built-in Mainline and proactive side-channel collaboration into DevOps and Steward workflows.
+
 ## 3.2.0
 
 - Move Kanban cards to file-backed skills with role directories and hierarchical skill access.
