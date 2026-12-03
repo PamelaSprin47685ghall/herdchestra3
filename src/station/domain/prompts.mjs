@@ -67,7 +67,7 @@ function formatBoardBrief(summary) {
 		const scope = card.scope.length > 0 ? ` [${card.scope.join(", ")}]` : "";
 		return `  - ${card.id} (${card.column}, rev=${card.revisions}): ${card.title}${scope}`;
 	});
-	const header = `Board [T:${c.triage} Todo:${c.todo} Run:${c.inProgress} Rev:${c.inReview} Done:${c.done} Blk:${c.blocked}] Budget:${summary.turnCardsEmitted}/${summary.limits.maxCards} MaxGen:${summary.limits.maxGen}${flags ? ` ${flags}` : ""}`;
+	const header = `Board [T:${c.triage} Todo:${c.todo} Run:${c.inProgress} Rev:${c.inReview} Done:${c.done} Blk:${c.blocked}] Budget:${summary.turnCardsEmitted}/${summary.limits.maxCards}${flags ? ` ${flags}` : ""}`;
 	return activeLines.length > 0 ? `${header}\nActive cards:\n${activeLines.join("\n")}` : header;
 }
 
@@ -91,6 +91,7 @@ export function buildStewardSystemPrompt() {
 		"  * Right-size each card before dispatch: one fresh context window should be enough to implement and verify it cleanly. Split when context, ownership, or verification boundaries justify it; avoid context bloat that degrades work, but do not over-split cohesive work.",
 		"  * Once dispatched, a card has no wall-clock kill. Be patient: do not complain or cancel merely because it is slow.",
 		"  * Supply a realistic estimatedMinutes for each card. Compare elapsed time with estimates only for soft calibration; never nag or cancel mid-flight.",
+		"  * Model selection travels strictly out-of-band as structured dispatch metadata (`model` for DevOps, `qaModel` for QA) on the same footing as `note`: choose them explicitly per user policy (absent values resolve to the documented global default at spawn), and NEVER write model-selection rationale into the card body, `# Notes`, `mission`, `guards`, `checks`, or `note`. Keep `note` purely as a dispatch-level rationale for the board/human reader (never injected into worker prompts).",
 		"  * Light investigation: do NOT split read-only research and editing when one card with guarded commands can solve locally or emit side-triage to fan out.",
 		"  * Fan-in (A, B -> C): emit [A, B]; when A's report arrives first while B still runs, consume A with `emit: []`; when B arrives, consume B and emit [C] with both conclusions.",
 		"- Every emitted card MUST specify:",

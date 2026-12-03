@@ -28,11 +28,15 @@ Every subsystem in `herdchestra3` follows the Ticket Station Method:
   - No static DAG edges (`after`/`$ref`). Fan-in happens naturally when Steward sees the arriving `side-triage` reports and manually emits the next card.
 - **Guarded Commands & AI Manual Checks**:
   - Every card declares explicit `guards` (when to finish directly, when to emit `side-triage`, when to `yield`) and `checks` (free-form AI manual verification scenarios).
+- **Out-of-Band Dispatch Metadata**:
+  - `kanban_triage_apply` carries `model` (DevOps) and `qaModel` (QA) per emitted card alongside `scope`, `estimatedMinutes`, and dispatch-level `note`.
+  - Model selection travels strictly out-of-band as structured metadata stored on the card record and resolved once at the spawn boundary (`card.model` / `card.qaModel` → `HERD_DEFAULT_MODEL` → Steward active `provider/id` → global fallback `anthropic/claude-sonnet-4-6`; never `undefined`, empty, or literal `"default"`). Never write model selection into card prose (`mission`, `guards`, `checks`, `# Notes`, or `note`).
+  - `note` is purely a dispatch-level rationale for the board and human reader; it is persisted on the card record and mirrored to the UI, never injected verbatim into `SKILL.md` or worker prompts.
 - **CSP Deadlock & Livelock Freedom**:
   - Task dependency graph is empty by construction (zero cycles, zero dangling dependencies).
   - `WriteLock` serializes writes per canonical path for `edit`, `write`, `ast_edit`, `apply_patch`, and `manage_skill`. Disjoint writes can run concurrently; `bash` and `eval` are not locked.
   - Slot pool: DevOps departs via `goal` (`complete` → review or done, `pause` → yielded, `drop` → blocked); QA departs via enum-only `kanban_verdict` (`APPROVE`, `REVISE`, `BLOCK`). Completion and verdict require a non-empty role `SKILL.md`. The departure snapshots supply QA and Steward with the report and links to supporting files; `QA (2) > DEVOPS (1)` drains `in-review` first.
-  - Well-founded variant $\mu = (\text{maxCards} - N, \text{maxGen} - g, \text{maxRevisions} - r, \text{maxNudges} - k) \in \mathbb{N}^4$ strictly decreases on internal transitions → guaranteed convergence.
+  - Well-founded variant $\mu = (\text{maxCards} - N, \text{maxRevisions} - r, \text{maxNudges} - k) \in \mathbb{N}^3$ strictly decreases on internal transitions → guaranteed convergence.
   - 3-state Steward wake machine (`IDLE` / `WAKING` / `ACTIVE`) + `presented` flag + atomic `onStewardEnd` check → zero lost wakeups, zero idle spin.
   - Per-card monotonic `epoch` fence rejects all stale late calls after cancel/pause/timeout.
 

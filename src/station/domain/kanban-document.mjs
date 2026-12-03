@@ -14,7 +14,7 @@ export function renderSkill(item) {
 	const body = item.id.startsWith("T-")
 		? section("Body", item.body) + section("Scope", list(item.scope))
 		: section("Mission", item.mission) + section("Guards", list(item.guards)) + section("Checks", list(item.checks))
-			+ section("Scope", list(item.scope)) + section("Notes", item.note);
+			+ section("Scope", list(item.scope));
 	return `---
 name: ${item.id}
 description: ${JSON.stringify(item.title || item.id)}

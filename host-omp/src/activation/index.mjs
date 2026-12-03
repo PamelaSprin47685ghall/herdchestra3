@@ -9,6 +9,7 @@ import { createEngine } from "herdchestra3";
 import {
 	addChineseReminder,
 	chineseEnv,
+	defaultModelEnv,
 	didTurnAskUser,
 	formatBoardCommandOutput,
 	hardStopMessage,
@@ -83,10 +84,12 @@ export function wireExtension(pi, env = process.env, options = {}) {
 
 	const runHold = createRunHold({ getRootContext });
 	const eventBridge = createKanbanEventBridge(pi, () => engine?.station ?? null);
+	const resolveDefaultModel = () => defaultModelEnv(env) ?? (rootCtx?.model ? `${rootCtx.model.provider}/${rootCtx.model.id}` : null);
 	const taskRunner = createTaskRunner({
 		pi,
 		registry,
 		getRootContext,
+		getDefaultModel: resolveDefaultModel,
 		getMaxGoalNudges: () => engine.station.snapshot().limits.maxNudges,
 		runSubprocessOverride: options.runSubprocess ?? null,
 		extensionPath: options.extensionPath,
@@ -110,6 +113,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 				: null;
 			const created = createEngine({
 				chinese: chineseEnv(env),
+				defaultModel: resolveDefaultModel,
 				limits,
 				ownerId: registry.ownerId,
 				onDelta: (deliveries) => registry.broadcastDeltas(registry.peekEngine(effectiveCwd), deliveries),

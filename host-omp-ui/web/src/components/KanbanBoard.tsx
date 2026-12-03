@@ -173,7 +173,7 @@ export function KanbanBoard({
             {board.globalPause ? "STOPPED" : board.enginePaused ? "SOFT-PAUSED" : board.active ? "ACTIVE" : "IDLE"}
           </Badge>
           <span className="text-muted-foreground font-mono text-[11px]">
-            Slots {board.runningCount}/{board.limits.maxConcurrent} · Budget {board.turnCardsEmitted}/{board.limits.maxCards} · MaxGen {board.limits.maxGen}
+            Slots {board.runningCount}/{board.limits.maxConcurrent} · Budget {board.turnCardsEmitted}/{board.limits.maxCards}
           </span>
           {board.pauseReason && (
             <span className="text-xs text-amber-500" title={board.pauseReason}>

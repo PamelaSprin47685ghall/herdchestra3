@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.4.0 - 2026-12-04
+
+- Remove the per-turn generation cap so long-horizon card chains are no longer truncated by generation count.
+- Make `model` and `qaModel` first-class out-of-band dispatch metadata on the same footing as `note`: resolve defaults once at spawn (`HERD_DEFAULT_MODEL` -> active Steward model -> `anthropic/claude-sonnet-4-6`, never `undefined` or `"default"`), keep DevOps/QA roles independent, preserve stored models across `qa-revise` and `kanban_resurrect`, stop injecting `note` into `SKILL.md`/worker prompts, and update Steward/tool guidance and UI protocol mirroring.
+
 ## 3.3.0
 
 - Add the default-on `chinese` mechanism from herdchestra-lite2, with `/herd chinese [on|off|toggle|status]`, board persistence, `HERD_CHINESE` / `HERD_DISABLE_CHINESE` and legacy reminder environment precedence, dynamic Steward policy, per-turn reminders, and DevOps/QA prompt policy.

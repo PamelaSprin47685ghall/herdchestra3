@@ -8,6 +8,20 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 
+/** Documented global fallback model when neither card metadata, HERD_DEFAULT_MODEL, nor rootCtx.model provides one. */
+export const DEFAULT_SPAWN_MODEL = "anthropic/claude-sonnet-4-6";
+
+export function normalizeSpawnModel(value) {
+	if (typeof value !== "string") return null;
+	const trimmed = value.trim();
+	return trimmed && trimmed.toLowerCase() !== "default" ? trimmed : null;
+}
+
+/** Resolve the concrete spawn model once at activation/spawn boundary; never returns undefined, empty, or "default". */
+export function resolveSpawnModel({ specModel, defaultModel, parentModel } = {}) {
+	return normalizeSpawnModel(specModel) ?? normalizeSpawnModel(defaultModel) ?? normalizeSpawnModel(parentModel) ?? DEFAULT_SPAWN_MODEL;
+}
+
 /** SHA-256 fingerprint of a JSON-serializable value. */
 export function fingerprint(value) {
 	return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -99,11 +113,13 @@ export function preferredUsage(streamed, result) {
 }
 
 /** OMP child definition for a DevOps or QA stage. */
-export function agentDefinition(spec) {
+export function agentDefinition(spec, resolvedModel = null) {
 	const qa = spec.role === "qa";
+	const model = normalizeSpawnModel(resolvedModel) ?? normalizeSpawnModel(spec.model);
 	return {
 		name: qa ? "kanban-qa" : "kanban-devops",
 		description: spec.label,
+		...(model ? { model } : {}),
 		systemPrompt: qa
 			? "You own independent, adversarial quality assurance. Inspect actual behavior, exercise every AI Manual Check with clean eyes, and write evidence to your card's qa/SKILL.md, then call kanban_verdict with the decision only."
 			: "You own end-to-end DevOps delivery for your assigned card — implementation, build/runtime reliability, and exercising every check. Operating law (the only right workflow): immediately isolate the problem's topological critical path (your Mainline) and drive it straight through without detouring or serializing ready-now parallel work. Use the `side` channel (`kanban_propose`) as a fire-and-forget expression/signal channel — NOT work dispatch; Steward alone decides whether to dispatch cards, revise `kanban://K-xxx`, or acknowledge/dismiss (`emit: []`). Voice counter-intuitive core findings, surprising invariants, or contract tensions anytime (even on Mainline topics) while continuing to own the Mainline; for parallel-work leads, surface only genuinely orthogonal, ready-now work (executable immediately against current repo state, zero dependency on unfinished output, no file races) to multiply board throughput. There is no `side` quota: emit zero `side` items when neither applies. Never abdicate own Mainline steps, deliverables, edge cases, tough subproblems, or trivial 1–2 line edits onto `side`, and never propose premature acceptance checks, parity audits, QA/verification passes, or downstream tasks ahead of landed prerequisites (built-in post-DevOps QA owns acceptance). Write your delivery evidence to your card's devops/SKILL.md, then depart via goal (`complete` when verified, `pause` to yield, `drop` when blocked).",
@@ -123,12 +139,13 @@ export function sessionLayout({ spec, cwd, parentSessionFile }) {
 }
 
 /** Cold subprocess command, environment, model, and lifecycle specification. */
-export function subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId }) {
+export function subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, defaultModel, resolvedModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId }) {
+	const model = normalizeSpawnModel(resolvedModel) ?? resolveSpawnModel({ specModel: spec.model, defaultModel, parentModel });
 	return {
 		...shared,
 		cwd,
 		task: spec.prompt,
-		modelOverride: spec.model ?? undefined,
+		modelOverride: model,
 		effort: spec.effort,
 		parentActiveModelPattern: parentModel,
 		parentActiveProvider: rootCtx?.model?.provider,

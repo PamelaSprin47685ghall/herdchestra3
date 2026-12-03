@@ -86,6 +86,7 @@ export function createEngine({
 	ownerId = null,
 	onDelta = null,
 	chinese = null,
+	defaultModel = null,
 	canDeliverDelta = null,
 } = {}) {
 	const host = shapeHost(rawHost);
@@ -107,6 +108,7 @@ export function createEngine({
 		tickets,
 		limits,
 		chinese,
+		defaultModel,
 		clock,
 		ownerId,
 		onDelta,

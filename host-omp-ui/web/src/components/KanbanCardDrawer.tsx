@@ -141,6 +141,9 @@ export function KanbanCardDrawer({
                   <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">{selected.card.content || "(empty)"}</pre>
                 </section>
                 <section className="text-muted-foreground text-xs">
+                  {selected.card.model !== null && <p>DevOps model: {selected.card.model}</p>}
+                  {selected.card.qaModel !== null && <p>QA model: {selected.card.qaModel}</p>}
+                  {selected.card.note !== null && <p>Dispatch note: {selected.card.note}</p>}
                   {selected.card.estimatedMinutes !== null && <p>Estimate: {selected.card.estimatedMinutes} minutes</p>}
                   {selected.card.appraisal != null && <p>Appraisal: {typeof selected.card.appraisal === "string" ? selected.card.appraisal : JSON.stringify(selected.card.appraisal)}</p>}
                   {selected.card.contextUsage != null && <p>Context usage: {JSON.stringify(selected.card.contextUsage)}</p>}

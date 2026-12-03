@@ -3,7 +3,7 @@ import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getProcessRegistry, resetProcessRegistry } from "../../host-omp/src/host/process-registry.mjs";
-import { compatibilityKey, agentDefinition } from "../../host-omp/src/domain/task-runner-policy.mjs";
+import { DEFAULT_SPAWN_MODEL, compatibilityKey, agentDefinition } from "../../host-omp/src/domain/task-runner-policy.mjs";
 import { createTaskRunner } from "../../host-omp/src/host/task-runner.mjs";
 
 function goalRuntime() {
@@ -82,7 +82,7 @@ test("cancelling while a parked QA session revives prevents prompt admission and
 				return { exitCode: 0 };
 			},
 		};
-		const checkpoint = { agentId: "K-001-qa", sessionFile, toolFingerprint: "tools", compatibilityKey: compatibilityKey({ runtime, agent: agentDefinition(spec), inventory }) };
+		const checkpoint = { agentId: "K-001-qa", sessionFile, toolFingerprint: "tools", compatibilityKey: compatibilityKey({ runtime, agent: agentDefinition(spec, DEFAULT_SPAWN_MODEL), inventory, selector: DEFAULT_SPAWN_MODEL }) };
 		const runner = createTaskRunner({ pi: { getAllTools: () => inventory }, registry, runtime, extensionPath: null, getRootContext: () => ({ cwd }),
 			runSubprocessOverride: () => { throw Error("must not spawn after cancel"); },
 		});

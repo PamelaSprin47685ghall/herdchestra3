@@ -4,7 +4,7 @@
 //   - No static dependency edges -> acyclic task graph (zero DAG deadlock/orphans).
 //   - D1 Unique Terminal Emission: a review:true card emits 0 triage on in-progress -> in-review;
 //     every card entering done/yielded/blocked emits exactly 1 terminal triage (report/blocker).
-//   - D6/D7 Card, generation, revision and resurrection budgets bound internal work.
+//   - D6/D7 Card, revision and resurrection budgets bound internal work.
 //   - D9 Per-card monotonic epoch fences stale/cancelled tool calls and late completions.
 
 import {
@@ -14,6 +14,7 @@ import {
 	formatId,
 	isNonEmptyString,
 	isPlainObject,
+	normalizeModel,
 	normalizeStringList,
 	normalizeEstimate,
 	timeAppraisal,
@@ -30,7 +31,6 @@ export const ALL_CARD_COLUMNS = Object.freeze([...ACTIVE_CARD_COLUMNS, ...TERMIN
 const TERMINAL_SET = new Set(TERMINAL_CARD_COLUMNS);
 
 export const DEFAULT_LIMITS = Object.freeze({
-	maxGen: 3,
 	maxCards: 24,
 	maxRevisions: 2,
 	maxNudges: 2,
@@ -47,7 +47,6 @@ function positiveInt(value, fallback, min = 1) {
 export function normalizeLimits(raw = {}) {
 	const src = isPlainObject(raw) ? raw : {};
 	return Object.freeze({
-		maxGen: positiveInt(src.maxGen, DEFAULT_LIMITS.maxGen, 0),
 		maxCards: positiveInt(src.maxCards, DEFAULT_LIMITS.maxCards, 1),
 		maxRevisions: positiveInt(src.maxRevisions, DEFAULT_LIMITS.maxRevisions, 0),
 		maxNudges: positiveInt(src.maxNudges, DEFAULT_LIMITS.maxNudges, 0),
@@ -200,8 +199,10 @@ function validateEmitCard(raw, index) {
 	}
 	const review = raw.review === undefined ? true : Boolean(raw.review);
 	const scope = normalizeStringList(raw.scope);
-	const model = trimOrNull(raw.model);
-	const qaModel = trimOrNull(raw.qaModel);
+	if (raw.model != null && typeof raw.model !== "string") return failure("INVALID_CARD", `emit[${index}].model must be a string.`);
+	if (raw.qaModel != null && typeof raw.qaModel !== "string") return failure("INVALID_CARD", `emit[${index}].qaModel must be a string.`);
+	const model = normalizeModel(raw.model);
+	const qaModel = normalizeModel(raw.qaModel);
 	const estimatedMinutes = normalizeEstimate(raw.estimatedMinutes);
 	if (raw.estimatedMinutes != null && estimatedMinutes === null) return failure("INVALID_CARD", `emit[${index}].estimatedMinutes must be positive minutes or a duration like 10m.`);
 	return ok({
@@ -254,13 +255,6 @@ export function applyTriageFlatMap(state, { consume = [], emit = [], note = null
 
 	const validatedSpecs = [];
 	if (emit.length > 0) {
-		if (nextGen > state.limits.maxGen) {
-			return failure(
-				"GEN_LIMIT_EXCEEDED",
-				`Derivation generation ${nextGen} exceeds maxGen (${state.limits.maxGen}). Consume with emit: [] to converge and report to the user.`,
-				{ nextGen, maxGen: state.limits.maxGen },
-			);
-		}
 		if (state.turnCardsEmitted + emit.length > state.limits.maxCards) {
 			return failure(
 				"CARD_LIMIT_EXCEEDED",

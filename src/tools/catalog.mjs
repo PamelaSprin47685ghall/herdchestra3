@@ -8,7 +8,7 @@ export function createToolCatalog({ station, host, submitVerdict }) {
 		label: "Kanban Triage Apply",
 		loadMode: "essential",
 		description:
-			"Steward dispatch & flatMap(Triage* -> Todo*): emit 0..N vertical todo cards directly from the user's message (omit consume or pass []), or atomically consume DevOps/QA triage IDs (use emit: [] to acknowledge or dismiss).",
+			"Steward dispatch & flatMap(Triage* -> Todo*): emit 0..N vertical todo cards directly from the user's message (omit consume or pass []), or atomically consume DevOps/QA triage IDs (use emit: [] to acknowledge or dismiss). Pass model selection out-of-band via each card's structured `model` / `qaModel` fields (same metadata tier as `note`), never in mission, guards, checks, or note.",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -56,18 +56,18 @@ export function createToolCatalog({ station, host, submitVerdict }) {
 							},
 							model: {
 								type: "string",
-								description: "Optional model override for the DevOps.",
+								description: "Optional out-of-band model metadata for DevOps (same metadata tier as note; absent resolves to the documented global default at spawn). Never write model selection into mission, guards, checks, or note.",
 							},
 							qaModel: {
 								type: "string",
-								description: "Optional model override for the QA.",
+								description: "Optional out-of-band model metadata for QA (same metadata tier as note; absent resolves to the documented global default at spawn). Never write model selection into mission, guards, checks, or note.",
 							},
 						},
 					},
 				},
 				note: {
 					type: "string",
-					description: "Optional rationale for consuming/dismissing/emitting.",
+					description: "Optional dispatch-level rationale for the board/human reader (out-of-band metadata; not injected into worker prompts and never used to carry model selection).",
 				},
 			},
 		},

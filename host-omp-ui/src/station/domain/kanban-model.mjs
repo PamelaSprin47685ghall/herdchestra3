@@ -64,6 +64,7 @@ function normalizeCards(raw) {
       review: card.review === undefined ? true : Boolean(card.review),
       model: typeof card.model === "string" ? card.model : null,
       qaModel: typeof card.qaModel === "string" ? card.qaModel : null,
+      note: typeof card.note === "string" ? card.note : null,
       gen: typeof card.gen === "number" ? card.gen : 0,
       epoch: typeof card.epoch === "number" ? card.epoch : 0,
       revisions: typeof card.revisions === "number" ? card.revisions : 0,
@@ -110,7 +111,6 @@ export function normalizeKanbanBoard(raw) {
   const counts = computeCounts(triage, cards);
   const limitsRaw = raw.limits && typeof raw.limits === "object" ? raw.limits : {};
   const limits = {
-    maxGen: typeof limitsRaw.maxGen === "number" ? limitsRaw.maxGen : 3,
     maxCards: typeof limitsRaw.maxCards === "number" ? limitsRaw.maxCards : 24,
     maxRevisions: typeof limitsRaw.maxRevisions === "number" ? limitsRaw.maxRevisions : 2,
     maxConcurrent: typeof limitsRaw.maxConcurrent === "number" ? limitsRaw.maxConcurrent : 3,

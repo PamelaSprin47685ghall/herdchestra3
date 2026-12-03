@@ -26,9 +26,11 @@ import { KanbanDelta } from "./domain/kanban-delta.mjs";
 import { formatFileChange } from "./domain/text-diff.mjs";
 import { planEffects, planStageSpec, projectSummary } from "./domain/board-planners.mjs";
 import {
+	DEFAULT_MODEL,
 	cloneCard,
 	cloneTriageItem,
 	failure,
+	normalizeModel,
 	ok,
 	timeAppraisal,
 	trimOrNull,
@@ -75,6 +77,7 @@ export class BoardStation {
 	#clock;
 	#limitsOverride;
 	#chineseOverride;
+	#defaultModel;
 	#isInteractive;
 	// Domain-level cooperative cancellation handles (AGENTS.md §2.2), keyed by `${cardId}:${epoch}`.
 	#runningSlots = new Map();
@@ -94,6 +97,7 @@ export class BoardStation {
 		tickets,
 		limits = null,
 		chinese = null,
+		defaultModel = null,
 		clock = () => Date.now(),
 		isInteractive = () => true,
 		ownerId = null,
@@ -104,6 +108,7 @@ export class BoardStation {
 		this.#tickets = Object.freeze({ ...tickets });
 		this.#clock = typeof clock === "function" ? clock : () => Date.now();
 		this.#limitsOverride = limits;
+		this.#defaultModel = defaultModel;
 		this.#isInteractive = typeof isInteractive === "function" ? isInteractive : () => true;
 		this.#state = { ...createInitialBoardState(limits ?? {}), chinese: chinese ?? true };
 		this.#chineseOverride = chinese;
@@ -173,15 +178,21 @@ export class BoardStation {
 	 * Compute + Commit ready stage dispatches, returning the StageSpecs to launch
 	 * strictly at the tail of the caller.
 	 */
+	#resolveDefaultModel() {
+		const raw = typeof this.#defaultModel === "function" ? this.#defaultModel() : this.#defaultModel;
+		return normalizeModel(raw) ?? DEFAULT_MODEL;
+	}
+
 	#planReadyDispatches(state, now, runningSlots = this.#runningSlots) {
 		const runningIds = new Set([...runningSlots.values()].map((slot) => slot.cardId));
 		const dispatches = selectDispatches(state, runningIds, this.#ownerId);
 		if (dispatches.length === 0) return { nextState: state, slots: [], stageSpecs: [] };
 		const committed = commitDispatches(state, dispatches, now);
 		const summary = projectSummary(committed.nextState, runningSlots.size, this.#boardUsageField(state));
+		const defaultModel = this.#resolveDefaultModel();
 		const slots = committed.launches.map((launch) => {
 			const controller = new AbortController();
-			return { launch, controller, spec: planStageSpec(launch, summary, controller.signal, state.chinese) };
+			return { launch, controller, spec: planStageSpec(launch, summary, controller.signal, state.chinese, defaultModel) };
 		});
 		return { nextState: committed.nextState, slots, stageSpecs: slots.map(({ spec }) => spec) };
 	}

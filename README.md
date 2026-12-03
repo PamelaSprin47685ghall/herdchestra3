@@ -12,6 +12,13 @@ A Kanban orchestrator for [OMP](https://github.com/can1357/oh-my-pi). A Steward 
 
 Design rules (Ticket Station Method, package boundaries) are in `AGENTS.md`.
 
+## Dispatch Metadata
+
+`kanban_triage_apply` accepts out-of-band dispatch metadata alongside each card's contract:
+
+- `model` / `qaModel` (per emitted card): explicit DevOps and QA models, stored on the card alongside `title`, `gen`, `scope`, `estimatedMinutes`, and `note`, and honored directly at activation/spawn (fresh dispatch, `qa-revise`, and `kanban_resurrect`). Absent values resolve once at spawn in order: `HERD_DEFAULT_MODEL` → active Steward model (`provider/id`) → `anthropic/claude-sonnet-4-6` (never `undefined`, empty, or `"default"`). Never encode model selection in card prose or `note`.
+- `note` (dispatch-level): board/human-facing rationale persisted on the card record and mirrored to the UI, never injected verbatim into worker prompts.
+
 ## Development
 
 ```sh

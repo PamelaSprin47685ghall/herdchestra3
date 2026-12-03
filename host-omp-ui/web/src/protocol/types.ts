@@ -399,6 +399,7 @@ export type KanbanCard = {
   review: boolean;
   model: string | null;
   qaModel: string | null;
+  note: string | null;
   gen: number;
   epoch: number;
   revisions: number;
@@ -416,7 +417,6 @@ export type KanbanBoardState = {
   version: number;
   revision: number;
   limits: {
-    maxGen: number;
     maxCards: number;
     maxRevisions: number;
     maxConcurrent: number;

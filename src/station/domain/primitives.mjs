@@ -1,5 +1,7 @@
 // Pure value helpers for Herdchestra 3 core domain. Zero imports.
 
+export const DEFAULT_MODEL = "anthropic/claude-sonnet-4-6";
+
 export function isPlainObject(value) {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
 	const proto = Object.getPrototypeOf(value);
@@ -14,6 +16,12 @@ export function trimOrNull(value) {
 	if (typeof value !== "string") return null;
 	const trimmed = value.trim();
 	return trimmed.length > 0 ? trimmed : null;
+}
+
+export function normalizeModel(value) {
+	const trimmed = trimOrNull(value);
+	if (!trimmed || trimmed.toLowerCase() === "default") return null;
+	return trimmed;
 }
 
 export function normalizeStringList(value) {

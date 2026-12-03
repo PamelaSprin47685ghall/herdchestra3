@@ -1,6 +1,7 @@
 import { formatTextChange } from "./text-diff.mjs";
 import { renderSkill } from "./kanban-document.mjs";
 import { renderDevOpsChronicle } from "./chronicle.mjs";
+import { DEFAULT_MODEL, normalizeModel } from "./primitives.mjs";
 import { buildDevOpsPrompt, buildDevOpsResumePrompt, buildQaPrompt, buildQaReviewContext, projectSharedFiles, withChinese } from "./prompts.mjs";
 import { isBoardActive, shouldHoldRun } from "./steward-wake.mjs";
 
@@ -32,12 +33,14 @@ export function projectSummary(state, runningCount, usageField) {
 		awaitingUser: state.steward.awaitingUser, runningCount, ...usageField, active: isBoardActive(state) };
 }
 
-export function planStageSpec(launch, summary, signal, chinese = true) {
+export function planStageSpec(launch, summary, signal, chinese = true, defaultModel = null) {
 	const isQa = launch.stage === "qa";
 	const { card } = launch;
 	const sessionRef = (isQa ? card.qaSessionRef : card.devopsSessionRef) ?? null;
 	const resume = isQa ? null : launch.pendingResume;
 	const chronicleFile = isQa && card.devopsSessionRef?.sessionFile;
+	const requestedModel = isQa ? card.qaModel : card.model;
+	const model = normalizeModel(requestedModel) ?? normalizeModel(defaultModel) ?? DEFAULT_MODEL;
 	return { id: `${launch.card.id}:${launch.stage}#${launch.epoch}`, cardId: launch.card.id, stage: launch.stage,
 		role: isQa ? "qa" : "devops", epoch: launch.epoch, label: `[${launch.card.id}] ${isQa ? "QA" : "DevOps"}: ${launch.card.title}`,
 		document: renderSkill(launch.card),
@@ -65,7 +68,7 @@ export function planStageSpec(launch, summary, signal, chinese = true) {
 		},
 		sessionRef, readOnly: isQa,
 		captureChanges: Boolean(resume),
-		model: isQa ? (launch.card.qaModel ?? launch.card.model) : launch.card.model, signal };
+		model, signal };
 }
 
 export function planDelta(previous, state) {

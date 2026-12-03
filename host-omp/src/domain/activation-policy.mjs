@@ -59,7 +59,7 @@ export function formatBoardCommandOutput(station, formatStatusLine) {
 	lines.push(
 		`Budget: ${snap.turnCardsEmitted}/${snap.limits.maxCards} cards | ` +
 		`Resurrections: ${snap.resurrectionsThisTurn}/${snap.limits.maxResurrections} | ` +
-		`maxGen=${snap.limits.maxGen} | maxConcurrent=${snap.limits.maxConcurrent}`,
+		`maxConcurrent=${snap.limits.maxConcurrent}`,
 	);
 
 	// Column summaries
@@ -131,6 +131,13 @@ export function shouldRecordUserPrompt(event) {
 /** Prompt used by a non-steward start hook is suppressed only while resuming. */
 export function resumedMessage(identity, message) {
 	return !identity.resuming && message ? { message } : undefined;
+}
+
+export function defaultModelEnv(env = {}) {
+	const raw = env?.HERD_DEFAULT_MODEL;
+	if (typeof raw !== "string") return null;
+	const trimmed = raw.trim();
+	return trimmed && trimmed.toLowerCase() !== "default" ? trimmed : null;
 }
 
 export function chineseEnv(env = {}) {

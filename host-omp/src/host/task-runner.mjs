@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { mkdir, rename, stat } from "node:fs/promises";
 import { record } from "./diagnostics.mjs";
 import { clearSessionQueues } from "./queue-clear.mjs";
-import { agentDefinition, canResumeSession, compatibilityKey, hookContractMatches, liveContractMatches, modelIdentity, nativeResultDetails, optionalNumber, preferredUsage, resultSessionRef, resultUsage, runOutcome, sessionCheckpoint, sessionLayout, subprocessSpec, toolFingerprint } from "../domain/task-runner-policy.mjs";
+import { agentDefinition, canResumeSession, compatibilityKey, hookContractMatches, liveContractMatches, modelIdentity, nativeResultDetails, optionalNumber, preferredUsage, resolveSpawnModel, resultSessionRef, resultUsage, runOutcome, sessionCheckpoint, sessionLayout, subprocessSpec, toolFingerprint } from "../domain/task-runner-policy.mjs";
 
 const MAIN_EXTENSION_PATH = fileURLToPath(new URL("../main.mjs", import.meta.url));
 
@@ -49,6 +49,7 @@ export function createTaskRunner({
 	pi,
 	registry,
 	getRootContext,
+	getDefaultModel = null,
 	getMaxGoalNudges = () => 2,
 	runSubprocessOverride = null,
 	runtime = pi?.pi,
@@ -233,8 +234,10 @@ export function createTaskRunner({
 
 		try {
 			const parentModel = rootCtx?.model ? modelIdentity(rootCtx.model) : undefined;
-			const agent = agentDefinition(spec);
-			const selector = spec.model ?? parentModel;
+			const defaultModel = typeof getDefaultModel === "function" ? getDefaultModel() : getDefaultModel;
+			const resolvedModel = resolveSpawnModel({ specModel: spec.model, defaultModel, parentModel });
+			const agent = agentDefinition(spec, resolvedModel);
+			const selector = resolvedModel;
 			const inventory = pi?.getAllTools?.();
 			const extensions = extensionPath ? [extensionPath] : undefined;
 			key = compatibilityKey({ runtime, agent, inventory, extensions, selector, effort: spec.effort });
@@ -351,7 +354,7 @@ export function createTaskRunner({
 				await archiveSession(sessionFile);
 				runController.signal.throwIfAborted();
 				nativeStarted = true;
-				singleResult = await runner(subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId }));
+				singleResult = await runner(subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, defaultModel, resolvedModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId }));
 			}
 
 			if (goalError) throw goalError;

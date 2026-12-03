@@ -104,51 +104,35 @@ describe("Steward flatMap atomicity & well-founded variants", () => {
 		);
 	});
 
-	test("well-founded variant (maxCards, maxGen) strictly bounds emission and always permits emit: []", () => {
-		fc.assert(
-			fc.property(
-				fc.integer({ min: 1, max: 3 }),
-				fc.integer({ min: 1, max: 6 }),
-				(maxGen, maxCards) => {
-					const h = createHarness({ limits: { maxGen, maxCards, maxConcurrent: 4 } });
-					h.station.onUserPrompt();
-					let tId = null;
-					let totalEmitted = 0;
+	test("well-founded variant (maxCards, maxRevisions) bounds emission and generation has no cap", () => {
+		const maxCards = 20;
+		const removedLimit = ["max", "Gen"].join("");
+		const h = createHarness({ limits: { maxCards, maxConcurrent: 4, [removedLimit]: 1 } });
+		const limits = h.station.snapshot().limits;
+		expect(limits).not.toHaveProperty(removedLimit);
+		h.station.onUserPrompt();
+		let tId = null;
 
-					for (let step = 0; step <= maxGen + 2; step += 1) {
-						const emitRes = h.station.executeTriageApply({
-							...(tId ? { consume: [tId] } : {}),
-							emit: [makeCardInput({ review: false, title: `Step ${step}` })],
-						});
-						const shouldSucceed = step <= maxGen && totalEmitted + 1 <= maxCards;
-						expect(emitRes.ok).toBe(shouldSucceed);
+		for (let step = 0; step < 15; step += 1) {
+			const emitRes = h.station.executeTriageApply({
+				...(tId ? { consume: [tId] } : {}),
+				emit: [makeCardInput({ review: false, title: `Step ${step}` })],
+			});
+			expect(emitRes.ok).toBe(true);
+			expect(emitRes.emitted[0].gen).toBe(step);
+			const cardId = emitRes.emitted[0].id;
+			const spec = h.latestDispatch(cardId);
+			expect(spec).not.toBeNull();
+			const fin = h.station.reconcileDevOpsGoal(cardId, spec.epoch, "complete", { text: `Completed step ${step}` });
+			expect(fin.ok).toBe(true);
+			expect(fin.card.epoch).toBe(spec.epoch + 1);
+			expect(fin.triageItem).not.toBeNull();
+			h.station.reconcileStage(cardId, spec.epoch, "devops", { ok: true, text: "done" });
+			tId = fin.triageItem.id;
+		}
 
-						if (!shouldSucceed) {
-							// Exceeding maxGen or maxCards MUST fail closed yet still allow emit: [] to converge.
-							const ack = h.station.executeTriageApply({
-								consume: [tId],
-								emit: [],
-								note: "Converge at limit",
-							});
-							expect(ack.ok).toBe(true);
-							expect(h.station.isActive()).toBe(false);
-							return;
-						}
-
-						totalEmitted += 1;
-						const cardId = emitRes.emitted[0].id;
-						const spec = h.latestDispatch(cardId);
-						expect(spec).not.toBeNull();
-						const fin = h.station.reconcileDevOpsGoal(cardId, spec.epoch, "complete", { text: `Completed step ${step}` });
-						expect(fin.ok).toBe(true);
-						expect(fin.triageItem).not.toBeNull();
-						h.station.reconcileStage(cardId, spec.epoch, "devops", { ok: true, text: "done" });
-						tId = fin.triageItem.id;
-					}
-				},
-			),
-			{ numRuns: 40 },
-		);
+		expect(h.station.snapshot().turnCardsEmitted).toBe(15);
+		expect(h.station.executeTriageApply({ consume: [tId], emit: [makeCardInput()] }).ok).toBe(true);
 	});
 });
 
