@@ -7,6 +7,8 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { createEngine } from "herdchestra3";
 import {
+	addChineseReminder,
+	chineseEnv,
 	didTurnAskUser,
 	formatBoardCommandOutput,
 	hardStopMessage,
@@ -107,6 +109,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 				? { maxConcurrent }
 				: null;
 			const created = createEngine({
+				chinese: chineseEnv(env),
 				limits,
 				ownerId: registry.ownerId,
 				onDelta: (deliveries) => registry.broadcastDeltas(registry.peekEngine(effectiveCwd), deliveries),
@@ -303,14 +306,17 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		const retryContext = buildRetryContext(event);
 		const message = await registry.drainSession(liveEngine, storage, subscriberId, retryContext);
 		if (!guardStage(ctx) || (role !== "steward" && roleOf(ctx) !== identity)) return undefined;
-		if (role !== "steward") return !identity.resuming && message ? { message } : undefined;
+		if (role !== "steward") {
+			const workerMessage = addChineseReminder(message, liveEngine.station.chineseReminder());
+			return !identity.resuming && workerMessage ? { message: workerMessage } : undefined;
+		}
 		rootCtx = ctx;
 		installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
 		if (shouldRecordUserPrompt(event)) {
 			liveEngine.station.onUserPrompt();
 		}
 		liveEngine.station.onStewardStart();
-		return stewardStartResponse(message, liveEngine.stewardSystemPrompt, event?.systemPrompt);
+		return stewardStartResponse(addChineseReminder(message, liveEngine.station.chineseReminder()), liveEngine.stewardSystemPrompt, event?.systemPrompt);
 	});
 
 	const commitDelivered = (_event, ctx) => {
@@ -363,6 +369,14 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	});
 
 	if (typeof pi.registerCommand === "function") {
+		pi.registerCommand("herd", {
+			description: "Show or change chinese policy: /herd chinese [on|off|toggle|status]",
+			handler: (args, ctx) => {
+				const result = ensureEngine(ctx?.cwd ?? initialCwd).station.chineseCommand(args);
+				ctx?.ui?.notify?.(result.message, result.ok ? "info" : "warning");
+				return result.message;
+			},
+		});
 		pi.registerCommand("kanban", {
 			description: "Show Herdchestra 3 Kanban board summary",
 			handler: (_args, ctx) => {

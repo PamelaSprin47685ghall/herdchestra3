@@ -244,7 +244,8 @@ describe("host-omp integration", () => {
 		await pi.emit("agent_start", {}, root);
 		// Committed turn clears staged baseline so the next turn does not repeat it.
 		const nextTurn = await pi.emit("before_agent_start", { reason: "prompt", prompt: "fix bug", systemPrompt: ["base-v2"] }, root);
-		expect(nextTurn.message).toBeUndefined();
+		expect(nextTurn.message.content).not.toContain("[Kanban baseline]");
+		expect(nextTurn.message.content).toContain("简体中文");
 		expect(wired.engine.station.snapshot().triage).toHaveLength(0);
 		// Steward dispatches directly without consuming a redundant user triage item.
 		const applied = await execute(pi, root, "kanban_triage_apply", { emit: [cardInput("Fix bug", "Patch root cause")] });
@@ -673,12 +674,12 @@ describe("host-omp integration", () => {
 		let result = await pi.emit("before_agent_start", { reason: "revive" }, ctx);
 		expect(result.message.content).toContain("[Kanban baseline]");
 		expect(result.message.content.length).toBeLessThan(2048);
-		expect((await pi.emit("before_agent_start", { reason: "revive" }, ctx)).message).toBeUndefined();
+		expect((await pi.emit("before_agent_start", { reason: "revive" }, ctx)).message.content).not.toContain("[Kanban baseline]");
 		for (const event of ["session_compact", "session_switch", "session_branch", "session_clear"]) {
 			await pi.emit(event, {}, ctx);
 			result = await pi.emit("before_agent_start", { reason: "revive" }, ctx);
 			expect(result.message.content).toContain("[Kanban baseline]");
-			expect((await pi.emit("before_agent_start", { reason: "revive" }, ctx)).message).toBeUndefined();
+			expect((await pi.emit("before_agent_start", { reason: "revive" }, ctx)).message.content).not.toContain("[Kanban baseline]");
 		}
 		await pi.emit("session_shutdown", {}, ctx);
 	});
@@ -815,7 +816,7 @@ describe("host-omp integration", () => {
 		expect(JSON.stringify(proposal)).not.toContain("amend the mission");
 		const start = await pi.emit("before_agent_start", { reason: "revive" }, root);
 		expect(start.message.content).toContain(sideId);
-		expect((await pi.emit("before_agent_start", { reason: "revive" }, root)).message).toBeUndefined();
+		expect((await pi.emit("before_agent_start", { reason: "revive" }, root)).message.content).not.toContain(sideId);
 		expect(text(await execute(pi, root, "read", { path: `kanban://${sideId}` }))).toContain("Please amend the mission.");
 		const amended = await execute(pi, root, "edit", { path: uri, old_string: "First revision", new_string: "Second revision" });
 		expect(amended.isError).toBeUndefined();
@@ -830,7 +831,7 @@ describe("host-omp integration", () => {
 		expect(one.child.wakeMessages[3].prompt).toContain(`kanban://${a}/notes.md`);
 		expect(one.child.wakeMessages[3].prompt).toContain("+Shared note");
 		expect(two.child.wakeMessages[2].prompt).toContain("+Shared note");
-		expect(await one.child.emit("before_agent_start", {}, one.ctx)).toBeUndefined();
+		expect((await one.child.emit("before_agent_start", {}, one.ctx)).message.content).not.toContain("Shared note");
 		expect((await execute(one.child, one.ctx, "goal", { op: "pause" })).details.goal.status).toBe("paused");
 		expect(wired.engine.station.cardView(a).card.column).toBe("yielded");
 		for (const { child, ctx } of children) await child.emit("session_shutdown", {}, ctx);

@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.3.0
+
+- Add the default-on `chinese` mechanism from herdchestra-lite2, with `/herd chinese [on|off|toggle|status]`, board persistence, `HERD_CHINESE` / `HERD_DISABLE_CHINESE` and legacy reminder environment precedence, dynamic Steward policy, per-turn reminders, and DevOps/QA prompt policy.
+- Harden Mainline and `side` prompts across DevOps, Steward, OMP role policy, and `kanban_propose`: `side` is an expression channel where Steward decides dispatch, welcomes counter-intuitive core findings, and rejects duty-shirking and premature acceptance, audit, or duplicate QA proposals.
+
 ## 3.2.2
 
 - Remove duplicated DevOps final reports from QA prompts.

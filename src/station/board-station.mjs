@@ -33,7 +33,7 @@ import {
 	timeAppraisal,
 	trimOrNull,
 } from "./domain/primitives.mjs";
-import { buildStewardWakePrompt } from "./domain/prompts.mjs";
+import { buildStewardSystemPrompt, buildStewardWakePrompt, CHINESE_REMINDER, withChinese } from "./domain/prompts.mjs";
 import { commitDispatches, selectDispatches } from "./domain/scheduler.mjs";
 import {
 	claimUnpresentedBatch,
@@ -74,6 +74,7 @@ export class BoardStation {
 	#tickets;
 	#clock;
 	#limitsOverride;
+	#chineseOverride;
 	#isInteractive;
 	// Domain-level cooperative cancellation handles (AGENTS.md §2.2), keyed by `${cardId}:${epoch}`.
 	#runningSlots = new Map();
@@ -92,6 +93,7 @@ export class BoardStation {
 	constructor({
 		tickets,
 		limits = null,
+		chinese = null,
 		clock = () => Date.now(),
 		isInteractive = () => true,
 		ownerId = null,
@@ -103,7 +105,8 @@ export class BoardStation {
 		this.#clock = typeof clock === "function" ? clock : () => Date.now();
 		this.#limitsOverride = limits;
 		this.#isInteractive = typeof isInteractive === "function" ? isInteractive : () => true;
-		this.#state = createInitialBoardState(limits ?? {});
+		this.#state = { ...createInitialBoardState(limits ?? {}), chinese: chinese ?? true };
+		this.#chineseOverride = chinese;
 		this.#ownerId = ownerId;
 		this.#onDelta = onDelta;
 		this.#canDeliverDelta = canDeliverDelta;
@@ -178,7 +181,7 @@ export class BoardStation {
 		const summary = projectSummary(committed.nextState, runningSlots.size, this.#boardUsageField(state));
 		const slots = committed.launches.map((launch) => {
 			const controller = new AbortController();
-			return { launch, controller, spec: planStageSpec(launch, summary, controller.signal) };
+			return { launch, controller, spec: planStageSpec(launch, summary, controller.signal, state.chinese) };
 		});
 		return { nextState: committed.nextState, slots, stageSpecs: slots.map(({ spec }) => spec) };
 	}
@@ -309,6 +312,22 @@ export class BoardStation {
 		return pendingFileChanges;
 	}
 
+	chineseCommand(args = "") {
+		const words = String(args ?? "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+		if (words[0] === "chinese") words.shift();
+		const action = words[0] ?? "status";
+		if (words.length > 1 || !["status", "on", "off", "toggle"].includes(action)) return { ok: false, message: "Usage: /herd chinese [on|off|toggle|status]" };
+		const enabled = action === "toggle" ? !this.#state.chinese : action === "status" ? this.#state.chinese : action === "on";
+		if (enabled !== this.#state.chinese) {
+			this.#state = { ...this.#state, chinese: enabled, revision: this.#state.revision + 1 };
+			this.#tailDispatch({ persist: true, publish: true });
+		}
+		return { ok: true, chinese: enabled, message: `chinese=${enabled ? "on" : "off"}` };
+	}
+
+	stewardSystemPrompt() { return withChinese(buildStewardSystemPrompt(), this.#state.chinese); }
+	chineseReminder() { return this.#state.chinese ? CHINESE_REMINDER : ""; }
+
 	serializedBoard() {
 		return serializeBoard(this.#state);
 	}
@@ -334,6 +353,7 @@ export class BoardStation {
 			version: this.#state.version,
 			revision: this.#state.revision,
 			limits: { ...this.#state.limits },
+			chinese: this.#state.chinese,
 			turnCardsEmitted: this.#state.turnCardsEmitted,
 			resurrectionsThisTurn: this.#state.resurrectionsThisTurn,
 			enginePaused: this.#state.enginePaused,
@@ -425,7 +445,7 @@ export class BoardStation {
 		if (!res.ok) return res;
 		// Compute & Commit: never auto-dispatch subagents or auto-wake Steward on
 		// startup before the user speaks; recovered work awaits explicit confirmation.
-		this.#state = res.state;
+		this.#state = { ...res.state, chinese: this.#chineseOverride ?? res.state.chinese };
 
 		// Tail-Dispatch
 		this.#tailDispatch({

@@ -65,6 +65,7 @@ export function createInitialBoardState(limits = {}) {
 		turnCardsEmitted: 0,
 		resurrectionsThisTurn: 0,
 		limits: normalizeLimits(limits),
+		chinese: true,
 		enginePaused: false,
 		globalPause: false,
 		pauseReason: null,

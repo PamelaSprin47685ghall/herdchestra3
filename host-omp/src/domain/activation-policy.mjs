@@ -133,6 +133,27 @@ export function resumedMessage(identity, message) {
 	return !identity.resuming && message ? { message } : undefined;
 }
 
+export function chineseEnv(env = {}) {
+	const value = (key) => env[key] == null ? "" : String(env[key]).trim().toLowerCase();
+	const direct = value("HERD_CHINESE");
+	if (direct) {
+		if (direct !== "on" && direct !== "off") throw new Error(`Invalid state "${direct}" for chinese. Available: off, on`);
+		return direct === "on";
+	}
+	if (["1", "true"].includes(value("HERD_DISABLE_CHINESE"))) return false;
+	const legacy = value("HERD_CHINESE_REMINDER");
+	if (legacy) {
+		if (legacy !== "on" && legacy !== "off") throw new Error(`Invalid state "${legacy}" for chinese. Available: off, on`);
+		return legacy === "on";
+	}
+	return ["1", "true"].includes(value("HERD_DISABLE_CHINESE_REMINDER")) ? false : null;
+}
+
+export function addChineseReminder(message, reminder) {
+	if (!reminder) return message;
+	return { customType: "kanban-delta", content: [message?.content, reminder].filter(Boolean).join("\n\n"), display: false, attribution: "agent" };
+}
+
 /** Steward start response preserves host prompt blocks and appends the canon. */
 export function stewardStartResponse(message, stewardSystemPrompt, systemPrompt) {
 	const base = Array.isArray(systemPrompt) ? systemPrompt : [];

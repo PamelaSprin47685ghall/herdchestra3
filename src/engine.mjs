@@ -5,7 +5,6 @@
 // native Kanban actions and file change notifications.
 
 import { BoardStation } from "./station/board-station.mjs";
-import { buildStewardSystemPrompt } from "./station/domain/prompts.mjs";
 import { createRestoreTicket } from "./tickets/restore-ticket.mjs";
 import { createHostEffects } from "./tickets/host-effects.mjs";
 import { renderYamlView } from "./station/domain/yaml-view.mjs";
@@ -86,6 +85,7 @@ export function createEngine({
 	clock = () => Date.now(),
 	ownerId = null,
 	onDelta = null,
+	chinese = null,
 	canDeliverDelta = null,
 } = {}) {
 	const host = shapeHost(rawHost);
@@ -106,6 +106,7 @@ export function createEngine({
 	station = new BoardStation({
 		tickets,
 		limits,
+		chinese,
 		clock,
 		ownerId,
 		onDelta,
@@ -129,6 +130,6 @@ export function createEngine({
 		drainDeltas: (...args) => station.drainDeltas(...args),
 		tools,
 		restoreFromDisk,
-		stewardSystemPrompt: buildStewardSystemPrompt(),
+		get stewardSystemPrompt() { return station.stewardSystemPrompt(); },
 	});
 }

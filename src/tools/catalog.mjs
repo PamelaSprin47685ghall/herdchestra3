@@ -130,7 +130,7 @@ export function createToolCatalog({ station, host, submitVerdict }) {
 		label: "Kanban Propose",
 		loadMode: "essential",
 		description:
-			"DevOps/QA -> Steward fire-and-forget `side` channel. Use proactively to throw independent tasks, orthogonal fixes, separable sub-deliverables, and parallelizable investigations off the DevOps Mainline immediately without pausing — multiplying board throughput rather than serializing work. Also use for discoveries, blockers, or requests to revise mission, guards, checks, or scope. Never offload core Mainline steps or trivial 1–2 line inline edits. Steward triages and decides (editing kanban://K-xxx if revising).",
+			"DevOps/QA -> Steward fire-and-forget `side` expression/signal channel — NOT work dispatch; Steward alone decides whether to dispatch cards, revise `kanban://K-xxx`, or acknowledge/dismiss (`emit: []`). First-class uses: (1) voice counter-intuitive core findings, surprising invariants, hidden constraints, risks, blockers, or contract-revision needs anytime — even on Mainline topics (anti-pitfall rules never chill honest core discoveries); and (2) surface genuinely orthogonal, ready-now parallel-work leads (MUST be runnable right now against current repo state, zero dependency on unfinished Mainline output, no racing on in-flight files) to multiply board throughput. No `side` quota: emit nothing when cohesive with neither discoveries nor ready-now parallel leads. NEVER use `side` to abdicate own Mainline steps, deliverables, edge cases, tough subproblems, or trivial 1–2 line inline edits, and NEVER propose premature acceptance checks, parity audits, QA/review/verification passes, or downstream work ahead of landed prerequisites (built-in post-DevOps QA owns acceptance). Steward triages and dismisses anti-pattern proposals.",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -139,7 +139,7 @@ export function createToolCatalog({ station, host, submitVerdict }) {
 				items: {
 					type: "array",
 					minItems: 1,
-					description: "One or more off-Mainline parallelizable work items, independent discoveries, blockers, or card-revision requests to fire onto the `side` channel immediately without waiting.",
+					description: "One or more `side` expressions to send to Steward without waiting (Steward decides whether to dispatch, revise, or acknowledge): counter-intuitive core findings, discoveries, blockers, or card-revision signals (welcome anytime, even on Mainline topics); or genuinely orthogonal, ready-now parallel-work leads (zero dependency on unfinished output, no file races — never Mainline abdication or premature acceptance/audit/QA tasks).",
 					items: {
 						type: "object",
 						additionalProperties: false,

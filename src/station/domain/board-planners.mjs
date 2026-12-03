@@ -1,7 +1,7 @@
 import { formatTextChange } from "./text-diff.mjs";
 import { renderSkill } from "./kanban-document.mjs";
 import { renderDevOpsChronicle } from "./chronicle.mjs";
-import { buildDevOpsPrompt, buildDevOpsResumePrompt, buildQaPrompt, buildQaReviewContext, projectSharedFiles } from "./prompts.mjs";
+import { buildDevOpsPrompt, buildDevOpsResumePrompt, buildQaPrompt, buildQaReviewContext, projectSharedFiles, withChinese } from "./prompts.mjs";
 import { isBoardActive, shouldHoldRun } from "./steward-wake.mjs";
 
 export function planEffects(state, previous, { interactive, runningCount, persist, publish, snapshot, stageSpecs, wake, aborts }) {
@@ -32,7 +32,7 @@ export function projectSummary(state, runningCount, usageField) {
 		awaitingUser: state.steward.awaitingUser, runningCount, ...usageField, active: isBoardActive(state) };
 }
 
-export function planStageSpec(launch, summary, signal) {
+export function planStageSpec(launch, summary, signal, chinese = true) {
 	const isQa = launch.stage === "qa";
 	const { card } = launch;
 	const sessionRef = (isQa ? card.qaSessionRef : card.devopsSessionRef) ?? null;
@@ -52,7 +52,7 @@ export function planStageSpec(launch, summary, signal) {
 				const incremental = chronicle?.after != null
 					? renderDevOpsChronicle(chronicle.messages, { after: chronicle.after, incremental: true }) : full;
 				const resumePrompt = sessionRef && manifest && context ? buildQaReviewContext(context.changes, incremental) : null;
-				return { prompt: buildQaPrompt(card, summary, shared, full), resumePrompt,
+				return { prompt: withChinese(buildQaPrompt(card, summary, shared, full), chinese), resumePrompt: resumePrompt && withChinese(resumePrompt, chinese),
 					contextManifest: context?.manifest ?? {}, chronicleCursor: chronicle?.cursor ?? null, allowResume: Boolean(resumePrompt) };
 			}
 			const resumeBase = buildDevOpsResumePrompt(id, resume, context ? null : changes);
@@ -61,7 +61,7 @@ export function planStageSpec(launch, summary, signal) {
 				buildDevOpsPrompt(launch.card, summary, shared),
 				resume?.kind !== "qa-revise" ? resumeBase : null,
 			].filter(Boolean).join("\n\n");
-			return { prompt, resumePrompt, contextManifest: context?.manifest ?? {}, allowResume: Boolean(resumePrompt && sessionRef) };
+			return { prompt: withChinese(prompt, chinese), resumePrompt: resumePrompt && withChinese(resumePrompt, chinese), contextManifest: context?.manifest ?? {}, allowResume: Boolean(resumePrompt && sessionRef) };
 		},
 		sessionRef, readOnly: isQa,
 		captureChanges: Boolean(resume),
