@@ -179,11 +179,6 @@ export function shouldQuarantineRestore(result) {
 	return Boolean(result && result.ok === false && CORRUPT_BOARD_CODES.has(result.code));
 }
 
-/** Restore happens once per steward lifecycle, before publishing the peer board. */
-export function shouldRestoreBoard(restored) {
-	return !restored;
-}
-
 export function softPauseMessage(enginePaused) {
 	return enginePaused
 		? "Kanban soft-paused: running cards will finish, no new cards dispatched."

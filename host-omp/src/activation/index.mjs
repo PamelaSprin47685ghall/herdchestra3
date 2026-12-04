@@ -21,7 +21,6 @@ import {
 	shouldObserveUsage,
 	shouldQuarantineRestore,
 	shouldRecordUserPrompt,
-	shouldRestoreBoard,
 	softPauseMessage,
 	stewardStartResponse,
 	wakeCapability,
@@ -54,7 +53,11 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	let storage = null;
 	let engine = null;
 	let engineCwd = null;
-	let restored = false;
+	// Per-cwd restore bookkeeping. Numbering/recovery correctness demands that a
+	// board is hydrated exactly once per engine lifetime, and RE-hydrated whenever
+	// this process attaches a different conversation (session switch / cross-cwd
+	// resume) to an engine it has never restored. Keyed by canonical cwd.
+	const restoreStateByCwd = new Map();
 	let goalGuard = null;
 	const sessions = new Map();
 	const sessionFor = (ctx) => sessions.get(sessionKey(ctx));
@@ -66,6 +69,18 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	const previousBinding = (ctx) => {
 		const key = sessionKey(ctx);
 		return key && typeof key === "object" ? bindingKeys.get(key) : sessionFor(ctx)?.binding;
+	};
+	// The effective project directory a hook context belongs to. omp records the
+	// session's ORIGINAL project directory in `getRecordedCwd()`; `getCwd()` is
+	// the live cwd, which keeps the launch directory when the cross-directory
+	// rescope fails. Board identity must follow the session's own project root,
+	// or a session resumed in the wrong directory reads/writes a foreign board.
+	// Recorded cwd wins; live cwd then ctx.cwd keep legacy contexts working.
+	const canonicalCwd = (cwd) => path.resolve(cwd || process.cwd());
+	const cwdOf = (ctx) => {
+		const manager = ctx?.sessionManager;
+		const recorded = manager?.getRecordedCwd?.() ?? manager?.getCwd?.();
+		return canonicalCwd(typeof recorded === "string" && recorded ? recorded : ctx?.cwd);
 	};
 	const isWorker = (ctx) => previousBinding(ctx) || /^K-\d+-(?:qa|devops)(?:-\d+)?$/.test(agentIdOf(ctx) ?? "");
 	const roleOf = (ctx) => {
@@ -91,6 +106,11 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		getRootContext,
 		getDefaultModel: resolveDefaultModel,
 		getMaxGoalNudges: () => engine.station.snapshot().limits.maxNudges,
+		// A stage's worker always lands in the engine's canonical project directory;
+		// the root context cwd can trail a cross-directory session switch. The cwd
+		// is captured at run() invocation time — never re-read lazily from the
+		// mutable module binding inside async windows.
+		getBoardCwd: (cwd) => cwd ?? engineCwd,
 		runSubprocessOverride: options.runSubprocess ?? null,
 		extensionPath: options.extensionPath,
 		async onUsage({ owner, agentId, usage }) {
@@ -107,7 +127,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	});
 
 	function ensureEngine(cwd) {
-		const effectiveCwd = path.resolve(cwd || process.cwd());
+		const effectiveCwd = canonicalCwd(cwd);
 		if (engine && engineCwd === effectiveCwd) return engine;
 		engineCwd = effectiveCwd;
 		engine = registry.engineFor(effectiveCwd, () => {
@@ -130,7 +150,10 @@ export function wireExtension(pi, env = process.env, options = {}) {
 						isInteractive: () => Boolean(rootCtx?.hasUI),
 					},
 					task: {
-						run: (spec) => taskRunner.run(spec),
+						// The engine's canonical project cwd is fixed at creation and
+						// captured here in the closure — later cross-cwd engine switches
+						// can never redirect this engine's workers to a foreign board.
+						run: (spec) => taskRunner.run(spec, { cwd: effectiveCwd }),
 					},
 					steward: {
 						async wake(prompt) {
@@ -148,6 +171,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 						readSharedFiles: localStorage.readSharedFiles,
 						readDevOpsChronicle,
 						appendCardLog: (cardId, entry) => localStorage.appendCardLog(cardId, entry),
+						scanNumberingFloor: () => localStorage.scanNumberingFloor(),
 					},
 					runHold: {
 						sync: (active) => runHold.sync(active),
@@ -178,13 +202,13 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		pi.registerTool({
 			...tool,
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
-				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+				const liveEngine = ensureEngine(cwdOf(ctx));
 				const identity = roleOf(ctx);
 				const liveTool = liveEngine.tools.find((t) => t.name === tool.name) ?? tool;
 				const execute = () => guardStage(ctx)
 					? liveTool.execute(toolCallId, params, signal, onUpdate, ctx)
 					: documentError("This Kanban stage is no longer active.");
-				const result = await (tool.name === "kanban_verdict" ? writeQueue.serializeWrite(tool.name, params, ctx?.cwd ?? initialCwd, execute, signal) : execute());
+				const result = await (tool.name === "kanban_verdict" ? writeQueue.serializeWrite(tool.name, params, cwdOf(ctx), execute, signal) : execute());
 				const skills = result.details?.emitted?.map(({ id }) => id) ?? result.details?.triageIds;
 				if (skills?.length) await liveEngine.prepareSkills(skills);
 				if (isTerminalResult(result)) identity.onTerminal?.(tool.name);
@@ -205,13 +229,13 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		guardStage,
 		loadOmp: options.loadOmp,
 		protocolFor(ctx) {
-			const engine = ensureEngine(ctx?.cwd ?? initialCwd);
+			const engine = ensureEngine(cwdOf(ctx));
 			const live = sessionFor(ctx);
-			return { engine, storage, subscribe: (entity) => registry.subscribeSession(live, entity) };
+			return { engine, storage: engineStorage.get(engine) ?? storage, subscribe: (entity) => registry.subscribeSession(live, entity) };
 		},
 		onAgent(ctx, agent, session) {
 			roleOf(ctx).onAgent?.(agent, session);
-			const live = registerSession(ctx, ensureEngine(ctx?.cwd ?? initialCwd));
+			const live = registerSession(ctx, ensureEngine(cwdOf(ctx)));
 			if (live) {
 				live.agent = agent;
 				if (session?.agent?.state && typeof agent?.steer === "function") live.nativeAgent = agent;
@@ -242,10 +266,73 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		return session;
 	}
 
+	// Restore bookkeeping is tracked per canonical cwd. A Herdchestra board is
+	// PROJECT-scoped (`.kanban/board.json` under the project root), not
+	// session-scoped: every session whose recorded cwd resolves to the same
+	// project shares one board and one numbering sequence. Correctness therefore
+	// reduces to two rules:
+	//   1. the engine is keyed by the session's canonical project cwd;
+	//   2. each engine hydrates its board exactly once, before any K/T allocation.
+	// `serial` chains concurrent first-starts so two simultaneous attachments
+	// cannot both hydrate (a second restore would clobber live in-memory state).
+	const restoreState = (cwd) => {
+		let entry = restoreStateByCwd.get(cwd);
+		if (!entry) {
+			entry = { restored: false, serial: Promise.resolve() };
+			restoreStateByCwd.set(cwd, entry);
+		}
+		return entry;
+	};
+
+	async function hydrateBoard(cwd, liveEngine) {
+		const state = restoreState(cwd);
+		const store = engineStorage.get(liveEngine);
+		const res = await liveEngine.restoreFromDisk();
+		if (shouldQuarantineRestore(res)) {
+			// Preserve the corrupt bytes before any persistBoard overwrites board.json.
+			try {
+				const moved = await store?.quarantineBoard();
+				record("restore", new Error(`Corrupt .kanban/board.json quarantined to ${moved}`), { code: res.code });
+			} catch (error) {
+				record("restore", error, { phase: "quarantine" });
+			}
+		}
+		// Hydration bookkeeping: a restore outcome is definitive (numbering
+		// settled) when the station actually reconciled — success, empty board,
+		// or quarantined-corrupt bytes whose high water was applied. A transient
+		// IO failure (RESTORE_ERROR with no reconciliation) must NOT latch
+		// `restored`, or every later attachment is short-circuited onto a
+		// never-hydrated board whose counters sit at 1.
+		state.restored = res.ok === true || shouldQuarantineRestore(res);
+		if (store) await store.publishPeer(liveEngine.station.serializedBoard());
+	}
+
+	/**
+	 * Numbering-critical hydration gate. Runs inside the per-cwd serial chain.
+	 * Every Steward session attachment must pass through here before any triage
+	 * or card allocation can happen, or K/T numbering restarts at 1 against a
+	 * populated board. Once an engine has hydrated, later sessions in the same
+	 * project share the live board without re-restoring.
+	 */
+	async function ensureBoardHydrated(cwd, liveEngine) {
+		const state = restoreState(cwd);
+		const run = async () => {
+			if (state.restored) return;
+			await hydrateBoard(cwd, liveEngine);
+		};
+		const chained = state.serial.then(run, run);
+		state.serial = chained.catch(() => {});
+		return chained;
+	}
+
 	pi.on("session_start", async (_event, ctx) => {
 		const { role } = roleOf(ctx);
 		if (role === "external") return;
-		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+		// Capture the canonical project cwd BEFORE the first await: reading the
+		// module-level mutable `engineCwd` after an async window races with any
+		// concurrent cross-cwd engine switch.
+		const targetCwd = cwdOf(ctx);
+		const liveEngine = ensureEngine(targetCwd);
 		const session = registerSession(ctx, liveEngine);
 		if (!session) return;
 		liveEngine.markNeedsFullResync(session.subscriberId);
@@ -256,20 +343,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 			installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
 			if (!goalGuard) goalGuard = createGoalNudgeGuard({ ctx, station: liveEngine.station, report: record, load: options.loadOmp });
 			await goalGuard;
-			if (shouldRestoreBoard(restored)) {
-				restored = true;
-				const res = await liveEngine.restoreFromDisk();
-				if (shouldQuarantineRestore(res)) {
-					// Preserve the corrupt bytes before any persistBoard overwrites board.json.
-					try {
-						const moved = await storage.quarantineBoard();
-						record("restore", new Error(`Corrupt .kanban/board.json quarantined to ${moved}`), { code: res.code });
-					} catch (error) {
-						record("restore", error, { phase: "quarantine" });
-					}
-				}
-				await storage.publishPeer(liveEngine.station.serializedBoard());
-			}
+			await ensureBoardHydrated(targetCwd, liveEngine);
 			statusWidget.updateUsage(readBranchUsage(ctx?.sessionManager));
 			statusWidget.update(liveEngine.station.snapshot());
 			eventBridge.publish(liveEngine.station.snapshot());
@@ -277,15 +351,26 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	});
 	const resyncSession = (_event, ctx) => {
 		if (roleOf(ctx).role === "external") return;
-		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+		const liveEngine = ensureEngine(cwdOf(ctx));
 		const session = registerSession(ctx, liveEngine);
 		if (session) liveEngine.markNeedsFullResync(session.subscriberId);
 	};
-	const refreshSession = (event, ctx) => {
+	// `session_switch` covers in-process conversation changes: `switch_session`,
+	// fork, and resume. A resume can attach a conversation whose canonical project
+	// cwd differs from the one this process launched in; the board for THAT cwd
+	// must be hydrated before the next turn or K/T numbering restarts from 1.
+	const refreshSession = async (event, ctx) => {
+		// Same immutable-binding rule as session_start: capture once, use the
+		// local binding across every async window below.
+		const targetCwd = cwdOf(ctx);
 		resyncSession(event, ctx);
 		if (roleOf(ctx).role === "steward") {
 			rootCtx = ctx;
+			const liveEngine = ensureEngine(targetCwd);
+			await ensureBoardHydrated(targetCwd, liveEngine);
 			statusWidget.updateUsage(readBranchUsage(ctx.sessionManager));
+			statusWidget.update(liveEngine.station.snapshot());
+			eventBridge.publish(liveEngine.station.snapshot());
 			return statusWidget.attach(ctx);
 		}
 	};
@@ -319,12 +404,12 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		if (!guardStage(ctx)) return undefined;
 		const identity = roleOf(ctx);
 		if (identity.role === "external") return undefined;
-		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+		const liveEngine = ensureEngine(cwdOf(ctx));
 		const live = registerSession(ctx, liveEngine);
 		if (!live) return undefined;
 		const { role, subscriberId } = live;
 		const retryContext = buildRetryContext(event);
-		const message = await registry.drainSession(liveEngine, storage, subscriberId, retryContext);
+		const message = await registry.drainSession(liveEngine, engineStorage.get(liveEngine) ?? storage, subscriberId, retryContext);
 		if (!guardStage(ctx) || (role !== "steward" && roleOf(ctx) !== identity)) return undefined;
 		if (role !== "steward") {
 			const workerMessage = addChineseReminder(message, liveEngine.station.chineseReminder());
@@ -352,7 +437,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		commitDelivered(event, ctx);
 		const { role } = roleOf(ctx);
 		if (role !== "steward") return undefined;
-		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+		const liveEngine = ensureEngine(cwdOf(ctx));
 		const askedUser = didTurnAskUser(event?.messages);
 		liveEngine.station.onStewardEnd({ askedUser });
 		return undefined;
@@ -361,7 +446,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	pi.on("session_stop", async (event, ctx) => {
 		const { role } = roleOf(ctx);
 		if (role !== "steward") return undefined;
-		const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+		const liveEngine = ensureEngine(cwdOf(ctx));
 		if (!ctx?.hasUI && liveEngine.station.shouldHoldRun()) {
 			await runHold.waitUntilReleased(event?.signal);
 		}
@@ -385,15 +470,18 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		rootCtx = null;
 		await storage?.closePeer();
 		if (engine && registry.peekEngine(engineCwd) === engine) registry.clearEngine(engineCwd);
+		// The next attachment in this cwd must re-hydrate: process exit can lose
+		// the newest in-memory board revision, and a fresh process never inherits
+		// this one's restore bookkeeping.
+		if (engineCwd) restoreStateByCwd.delete(engineCwd);
 		engine = null;
-		restored = false;
 	});
 
 	if (typeof pi.registerCommand === "function") {
 		pi.registerCommand("herd", {
 			description: "Show or change chinese policy: /herd chinese [on|off|toggle|status]",
 			handler: (args, ctx) => {
-				const result = ensureEngine(ctx?.cwd ?? initialCwd).station.chineseCommand(args);
+				const result = ensureEngine(cwdOf(ctx)).station.chineseCommand(args);
 				ctx?.ui?.notify?.(result.message, result.ok ? "info" : "warning");
 				return result.message;
 			},
@@ -401,7 +489,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		pi.registerCommand("kanban", {
 			description: "Show Herdchestra 3 Kanban board summary",
 			handler: (_args, ctx) => {
-				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+				const liveEngine = ensureEngine(cwdOf(ctx));
 				const text = formatBoardCommandOutput(liveEngine.station, formatKanbanStatusLine);
 				ctx?.ui?.notify?.(text, "info");
 				return text;
@@ -410,7 +498,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		pi.registerCommand("kanban-pause", {
 			description: "Toggle soft pause (stop dispatching new cards; in-flight finish naturally)",
 			handler: (_args, ctx) => {
-				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+				const liveEngine = ensureEngine(cwdOf(ctx));
 				const res = liveEngine.station.onPauseToggle("toggle-soft");
 				const msg = softPauseMessage(res.enginePaused);
 				ctx?.ui?.notify?.(msg, "info");
@@ -420,7 +508,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		pi.registerCommand("kanban-stop", {
 			description: "Hard stop: abort all in-flight cards and return them safely to todo",
 			handler: (_args, ctx) => {
-				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+				const liveEngine = ensureEngine(cwdOf(ctx));
 				const res = liveEngine.station.onPauseToggle("hard", "Stopped via /kanban-stop.");
 				const msg = hardStopMessage(res);
 				ctx?.ui?.notify?.(msg, "warning");
@@ -430,7 +518,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		pi.registerCommand("kanban-resume", {
 			description: "Resume Kanban board from soft or hard pause",
 			handler: (_args, ctx) => {
-				const liveEngine = ensureEngine(ctx?.cwd ?? initialCwd);
+				const liveEngine = ensureEngine(cwdOf(ctx));
 				const res = liveEngine.station.onPauseToggle("resume");
 				const msg = resumeMessage(res);
 				ctx?.ui?.notify?.(msg, "info");

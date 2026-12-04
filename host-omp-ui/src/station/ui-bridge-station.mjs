@@ -281,7 +281,9 @@ export function createUiBridgeStation(options) {
       id: manager?.getSessionId?.() ?? null,
       file: manager?.getSessionFile?.() ?? null,
       title: manager?.getSessionName?.() ?? null,
-      cwd: ctx?.cwd ?? state.session.cwd,
+      // Prefer the session's recorded project root; getCwd() can keep the launch
+      // directory when a cross-directory resume cannot rescope the process.
+      cwd: manager?.getRecordedCwd?.() ?? manager?.getCwd?.() ?? ctx?.cwd ?? state.session.cwd,
     };
     // The branch is the source of truth and the host already holds it, so it is
     // adopted by reference. Only its tail becomes messages; the rest is rebuilt

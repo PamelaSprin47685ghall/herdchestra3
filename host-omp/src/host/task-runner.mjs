@@ -51,6 +51,7 @@ export function createTaskRunner({
 	getRootContext,
 	getDefaultModel = null,
 	getMaxGoalNudges = () => 2,
+	getBoardCwd = null,
 	runSubprocessOverride = null,
 	runtime = pi?.pi,
 	extensionPath = MAIN_EXTENSION_PATH,
@@ -76,7 +77,12 @@ export function createTaskRunner({
 		return goal;
 	}
 
-	async function run(spec) {
+	async function run(spec, { cwd: boundCwd = null } = {}) {
+		// Capture the board's canonical cwd synchronously at invocation time —
+		// before the first await. The caller (engine binding closure) pins the
+		// immutable per-engine project cwd; resolving it lazily after async
+		// windows would race with cross-cwd engine switches.
+		const capturedCwd = getBoardCwd?.(boundCwd) ?? null;
 		const runner = runSubprocessOverride ?? (await resolveRunSubprocess(pi));
 		if (typeof runner !== "function") {
 			return {
@@ -89,7 +95,11 @@ export function createTaskRunner({
 		}
 
 		const rootCtx = getRootContext?.() ?? null;
-		const cwd = rootCtx?.cwd ?? process.cwd();
+		// The task inherits the BOARD's canonical cwd, not whatever cwd the root
+		// context happens to report. After a cross-directory resume the root
+		// context can lag the engine binding, and a worker spawned into the wrong
+		// directory would read/write a foreign `.kanban` store.
+		const cwd = capturedCwd ?? rootCtx?.cwd ?? process.cwd();
 		const parentSessionFile = rootCtx?.sessionManager?.getSessionFile?.();
 		const { devops, agentId, artifactsDir, sessionFile } = sessionLayout({ spec, cwd, parentSessionFile });
 		const parentAgentId = rootCtx?.agent?.id ?? runtime?.MAIN_AGENT_ID;

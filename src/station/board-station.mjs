@@ -21,7 +21,7 @@ import {
 	setPauseMode,
 } from "./domain/card-fsm.mjs";
 import { applyUsageSample, summarizeContextUsage } from "./domain/context-usage.mjs";
-import { deserializeBoard, serializeBoard } from "./domain/board-codec.mjs";
+import { deserializeBoard, salvageNumberingFloor, serializeBoard } from "./domain/board-codec.mjs";
 import { KanbanDelta } from "./domain/kanban-delta.mjs";
 import { formatFileChange } from "./domain/text-diff.mjs";
 import { planEffects, planStageSpec, projectSummary } from "./domain/board-planners.mjs";
@@ -265,10 +265,21 @@ export class BoardStation {
 		if (this.#latestRequestedRev > this.#lastPersistedRev) this.#requestPersist(this.#latestRequestedRev);
 	}
 
-	reconcileRestore(raw) {
-		if (raw === null || raw === undefined) return { ok: true, restored: false, recoveredCardIds: [] };
-		const result = this.restore(raw);
+	reconcileRestore(raw, { diskFloor = null } = {}) {
+		if (raw === null || raw === undefined) {
+			if (diskFloor && (diskFloor.card > 0 || diskFloor.triage > 0)) this.#applyDiskFloor(diskFloor);
+			return { ok: true, restored: false, recoveredCardIds: [] };
+		}
+		const result = this.restore(raw, { diskFloor });
 		return result.ok ? { ok: true, restored: true, ...result } : result;
+	}
+
+	// Fresh-board high water: leftover entity documents/logs outrank the empty board.
+	#applyDiskFloor({ card = 0, triage = 0 } = {}) {
+		const nextCardSeq = Math.max(this.#state.nextCardSeq, card + 1);
+		const nextTriageSeq = Math.max(this.#state.nextTriageSeq, triage + 1);
+		if (nextCardSeq === this.#state.nextCardSeq && nextTriageSeq === this.#state.nextTriageSeq) return;
+		this.#state = { ...this.#state, nextCardSeq, nextTriageSeq };
 	}
 
 	// =========================================================================
@@ -447,13 +458,27 @@ export class BoardStation {
 	// Persistence Restore
 	// =========================================================================
 
-	restore(rawBoard) {
+	restore(rawBoard, { diskFloor = null } = {}) {
 		const now = this.#now();
 		const res = deserializeBoard(rawBoard, {
 			limitsOverride: this.#limitsOverride,
 			now,
+			diskFloor,
 		});
-		if (!res.ok) return res;
+		if (!res.ok) {
+			// Numbering high-water invariant even when the bytes are unusable: the
+			// board is treated as empty (the host quarantines/resets it), so the
+			// fresh state must still inherit every observable allocation channel —
+			// disk entities/logs/quarantines via `diskFloor` plus any seq counters
+			// or entity numerals salvageable from the corrupt payload itself.
+			const salvaged = salvageNumberingFloor(rawBoard);
+			const floor = {
+				card: Math.max(diskFloor?.card ?? 0, salvaged.card),
+				triage: Math.max(diskFloor?.triage ?? 0, salvaged.triage),
+			};
+			if (floor.card > 0 || floor.triage > 0) this.#applyDiskFloor(floor);
+			return res;
+		}
 		// Compute & Commit: never auto-dispatch subagents or auto-wake Steward on
 		// startup before the user speaks; recovered work awaits explicit confirmation.
 		this.#state = { ...res.state, chinese: this.#chineseOverride ?? res.state.chinese };

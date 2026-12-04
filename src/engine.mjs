@@ -18,7 +18,7 @@ export const HOST_CONTRACT = Object.freeze({
 	session: Object.freeze(["roleOf", "isInteractive"]),
 	task: Object.freeze(["run"]),
 	steward: Object.freeze(["wake"]),
-	storage: Object.freeze(["loadBoard", "saveBoard", "appendCardLog", "prepareSkill", "readDeliverable", "readSharedFiles", "readDevOpsChronicle"]),
+	storage: Object.freeze(["loadBoard", "saveBoard", "appendCardLog", "prepareSkill", "readDeliverable", "readSharedFiles", "readDevOpsChronicle", "scanNumberingFloor"]),
 	runHold: Object.freeze(["sync"]),
 	ui: Object.freeze(["publishBoard"]),
 	report: Object.freeze(["record"]),
@@ -51,6 +51,7 @@ const DEFAULT_HOST = Object.freeze({
 		readDeliverable: () => undefined,
 		readSharedFiles: () => undefined,
 		readDevOpsChronicle: () => undefined,
+		scanNumberingFloor: () => Promise.resolve({ card: 0, triage: 0 }),
 	}),
 	runHold: Object.freeze({
 		sync: () => {},

@@ -339,4 +339,34 @@ describe("host-omp-ui Kanban integration", () => {
 		expect(mainNotes.at(-1)?.msg ?? "").not.toContain("no active main session");
 		await mainPi.emit("session_shutdown", {}, mainCtx);
 	});
+
+	test("observer follows the session canonical cwd across a cross-directory rebind", async () => {
+		const dirA = makeTempDir();
+		const dirB = makeTempDir();
+		for (const [dir, tag] of [[dirA, "board-in-a"], [dirB, "board-in-b"]]) {
+			mkdirSync(path.join(dir, ".kanban", "cards", "K-001"), { recursive: true });
+			writeFileSync(path.join(dir, ".kanban", "cards", "K-001", "SKILL.md"), `---\ndescription: ${tag}\n---\nbody`);
+			writeFileSync(path.join(dir, ".kanban", "board.json"), JSON.stringify({ revision: 1, cards: [{ id: "K-001", title: tag }], triage: [] }));
+		}
+		const events = createSharedEventBus();
+		const updates = [];
+		// The live cwd starts at dirB (the launch directory); after a resume the
+		// session's canonical directory becomes dirA. The observer must re-point.
+		let liveCwd = dirB;
+		const observer = createKanbanObserver({ pi: { events }, cwd: () => liveCwd, onBoard: (snapshot) => updates.push(snapshot) });
+		const waitFor = async (predicate) => {
+			for (let i = 0; i < 100; i++) { if (predicate()) return; await Bun.sleep(20); }
+			throw new Error("Timed out waiting for board update");
+		};
+		try {
+			await waitFor(() => updates.at(-1)?.cards[0]?.title === "board-in-b");
+			// Cross-directory resume: the session now canonically belongs to dirA.
+			liveCwd = dirA;
+			observer.refresh();
+			await waitFor(() => updates.at(-1)?.cards[0]?.title === "board-in-a");
+			// And the watcher now observes dirA's tree, not dirB's.
+			writeFileSync(path.join(dirA, ".kanban", "cards", "K-001", "SKILL.md"), "---\ndescription: a-edit\n---\nchanged");
+			await waitFor(() => updates.at(-1)?.cards[0]?.summary === "a-edit");
+		} finally { observer.dispose(); }
+	});
 });

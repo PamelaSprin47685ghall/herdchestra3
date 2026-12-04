@@ -74,7 +74,45 @@ function deliveryFields(item) {
 	}]));
 }
 
-export function deserializeBoard(raw, { limitsOverride = null, now } = {}) {
+/**
+ * Numbering high-water invariant: `nextTriageSeq`/`nextCardSeq` must never
+ * regress below any observed allocation channel. `diskFloor` is the largest
+ * `T-xxx`/`K-xxx` numeral the host already found on disk (entity document
+ * directories, execution logs, or archived boards). It is injected by the
+ * restore ticket; the pure domain never touches the filesystem itself.
+ */
+/**
+ * Salvage the numbering high water out of bytes that failed deserialization.
+ * Even a schema-invalid board can still carry `nextCardSeq`/`nextTriageSeq`
+ * and entity numerals; a quarantined corrupt board must never let allocation
+ * regress below them. Pure string/JSON inspection only — no IO, no clock.
+ */
+export function salvageNumberingFloor(raw) {
+	const floor = { card: 0, triage: 0 };
+	let parsed = isPlainObject(raw) ? raw : null;
+	if (!parsed) {
+		try {
+			parsed = JSON.parse(String(raw ?? ""));
+		} catch {
+			parsed = null;
+		}
+	}
+	if (!isPlainObject(parsed)) return floor;
+	const note = (id) => {
+		const match = /^([KT])-(\d+)$/.exec(typeof id === "string" ? id : "");
+		if (!match) return;
+		const value = Number(match[2]);
+		if (match[1] === "K") floor.card = Math.max(floor.card, value);
+		else floor.triage = Math.max(floor.triage, value);
+	};
+	if (Number.isInteger(parsed.nextCardSeq) && parsed.nextCardSeq >= 1) floor.card = Math.max(floor.card, parsed.nextCardSeq - 1);
+	if (Number.isInteger(parsed.nextTriageSeq) && parsed.nextTriageSeq >= 1) floor.triage = Math.max(floor.triage, parsed.nextTriageSeq - 1);
+	for (const card of Array.isArray(parsed.cards) ? parsed.cards : []) note(card?.id);
+	for (const item of Array.isArray(parsed.triage) ? parsed.triage : []) note(item?.id);
+	return floor;
+}
+
+export function deserializeBoard(raw, { limitsOverride = null, now, diskFloor = null } = {}) {
 	let parsed = raw;
 	if (typeof raw === "string") {
 		try {
@@ -201,13 +239,18 @@ export function deserializeBoard(raw, { limitsOverride = null, now } = {}) {
 		const m = /^K-(\d+)$/.exec(c.id);
 		return m ? Math.max(max, Number(m[1])) : max;
 	}, 0);
+	// Defensive floor: disk entities (document dirs, logs) may carry numerals
+	// higher than anything the board references (archived cards, consumed
+	// triage, or a board.json written before those entities were created).
+	const floorTriage = nonNegInt(diskFloor?.triage, 0);
+	const floorCard = nonNegInt(diskFloor?.card, 0);
 
 	const state = {
 		...base,
 		version: BOARD_SCHEMA_VERSION,
 		revision: nonNegInt(parsed.revision, 0) + (recoveredCardIds.length > 0 ? 1 : 0),
-		nextTriageSeq: Math.max(posSeq(parsed.nextTriageSeq, 1), maxTriageNum + 1),
-		nextCardSeq: Math.max(posSeq(parsed.nextCardSeq, 1), maxCardNum + 1),
+		nextTriageSeq: Math.max(posSeq(parsed.nextTriageSeq, 1), maxTriageNum + 1, floorTriage + 1),
+		nextCardSeq: Math.max(posSeq(parsed.nextCardSeq, 1), maxCardNum + 1, floorCard + 1),
 		turnCardsEmitted: nonNegInt(parsed.turnCardsEmitted, 0),
 		resurrectionsThisTurn: nonNegInt(parsed.resurrectionsThisTurn),
 		limits,

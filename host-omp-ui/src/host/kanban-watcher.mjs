@@ -222,12 +222,34 @@ function watchBoardFiles(cwd, getBoard, refresh, record) {
   return { sync, dispose() { clearTimeout(timer); for (const watcher of watchers.values()) watcher.close(); watchers.clear(); } };
 }
 
+// The observer follows the SESSION's canonical project directory, not the
+// process launch directory. `cwd` may be a string or a zero-arg getter; after a
+// cross-directory resume the recorded session cwd is the only correct board
+// root, and it can change over the observer's lifetime (session switch).
 export function createKanbanObserver({ pi, cwd, onBoard, record }) {
   let disposed = false;
   let latest = 0;
   let lastRevision = null;
   let currentBoard = null;
   let fileWatcher;
+  let watcherCwd = null;
+
+  const resolveCwd = () => (typeof cwd === "function" ? cwd() : cwd);
+
+  // A changed canonical directory invalidates both the cached board and the
+  // filesystem watcher: they describe a different project's `.kanban` tree.
+  const syncWatcher = () => {
+    const next = resolveCwd();
+    if (next === watcherCwd && fileWatcher) {
+      fileWatcher.sync();
+      return;
+    }
+    watcherCwd = next;
+    currentBoard = null;
+    lastRevision = null;
+    fileWatcher?.dispose();
+    fileWatcher = watchBoardFiles(next, () => currentBoard, refresh, record);
+  };
 
   const deliver = async (board, fromBus = false) => {
     if (disposed || !board) return;
@@ -236,16 +258,20 @@ export function createKanbanObserver({ pi, cwd, onBoard, record }) {
     if (Number.isFinite(revision)) lastRevision = revision;
     else if (fromBus) lastRevision = null;
     currentBoard = board;
-    fileWatcher?.sync();
+    syncWatcher();
     const ticket = ++latest;
     try {
-      const hydrated = await hydrateBoard(board, cwd);
+      const hydrated = await hydrateBoard(board, resolveCwd());
       if (!disposed && ticket === latest) onBoard?.(hydrated);
     } catch (error) { record?.("kanban-observer", error); }
   };
   const refresh = () => {
+    // A canonical-cwd change must drop the cached board before comparing
+    // revisions: two projects share the same low revision numbers, so the stale
+    // cache would otherwise win the comparison and mask the switch entirely.
+    syncWatcher();
     const ticket = ++latest;
-    void readKanbanBoardFile(cwd).then((board) => {
+    void readKanbanBoardFile(resolveCwd()).then((board) => {
       if (disposed || ticket !== latest) return;
       const revision = Number(board?.revision);
       if (currentBoard && (!board || (lastRevision !== null && Number.isFinite(revision) && revision <= lastRevision))) {
@@ -255,11 +281,11 @@ export function createKanbanObserver({ pi, cwd, onBoard, record }) {
   };
   const unsubscribeBus = subscribeBus(pi, (board) => { void deliver(board, true); });
   refresh();
-  fileWatcher = watchBoardFiles(cwd, () => currentBoard, refresh, record);
+  syncWatcher();
   return Object.freeze({ refresh, dispose() {
     if (disposed) return;
     disposed = true;
     try { unsubscribeBus(); } catch { /* Optional bus. */ }
-    fileWatcher.dispose();
+    fileWatcher?.dispose();
   } });
 }

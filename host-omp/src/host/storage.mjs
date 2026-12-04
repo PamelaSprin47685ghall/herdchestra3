@@ -8,6 +8,7 @@ import { ENTITY_ID, skillFrontmatter } from "../domain/tool-document-policy.mjs"
 const KANBAN_DIR = ".kanban";
 const BOARD_FILE = "board.json";
 const CARDS_DIR = "cards";
+const ENTITY_NUMERAL = /^([KT])-(\d+)$/;
 const OWNER_ID = /^[a-zA-Z0-9-]+$/;
 const OWNER_FILE = /^([1-9]\d*)\.owner$/;
 const MAX_DIFF_BYTES = 64 * 1024;
@@ -308,6 +309,57 @@ export function createKanbanStorage(cwd, ownerId = null, reportPeerError = () =>
 	}
 
 	/**
+	 * Highest `K-xxx`/`T-xxx` numerals observable on disk: entity document
+	 * directories, execution logs, quarantined board bytes, and the live board
+	 * itself. Numbering must never regress below any of them, because consumed
+	 * triage vanishes from `board.json` and archived cards can vanish from the
+	 * serialized arrays entirely while their documents still occupy the id.
+	 */
+	async function scanNumberingFloor() {
+		const floor = { card: 0, triage: 0 };
+		const note = (name) => {
+			const match = ENTITY_NUMERAL.exec(typeof name === "string" ? name : "");
+			if (!match) return;
+			const value = Number(match[2]);
+			if (match[1] === "K") floor.card = Math.max(floor.card, value);
+			else floor.triage = Math.max(floor.triage, value);
+		};
+		const scanDir = async (dir, { stripSuffix = "" } = {}) => {
+			let entries;
+			try { entries = await fs.readdir(dir); }
+			catch (error) { if (["ENOENT", "ENOTDIR"].includes(error.code)) return; throw error; }
+			for (const entry of entries) {
+				note(stripSuffix && entry.endsWith(stripSuffix) ? entry.slice(0, -stripSuffix.length) : entry);
+			}
+		};
+		// Scan THIS owner's document root. In peer mode a foreign owner's entities
+		// deliberately share numerals (namespaces are isolated); only a root that
+		// this owner would actually write into can collide with its numbering.
+		const root = await docsRoot();
+		await scanDir(path.join(root, CARDS_DIR), { stripSuffix: ".log" });
+		await scanDir(path.join(root, "triage"));
+		// Quarantined/archived board bytes at the shared root only inform an owner
+		// that actually owns the shared root; a namespaced peer must not inherit
+		// foreign numbering.
+		if (root === paths.dir) {
+			let siblings;
+			try { siblings = await fs.readdir(paths.dir); }
+			catch (error) { if (["ENOENT", "ENOTDIR"].includes(error.code)) siblings = []; else throw error; }
+			for (const name of siblings) {
+				if (!name.startsWith(`${BOARD_FILE}.`)) continue;
+				try {
+					const parsed = JSON.parse(await fs.readFile(path.join(paths.dir, name), "utf8"));
+					if (Number.isInteger(parsed?.nextCardSeq)) floor.card = Math.max(floor.card, parsed.nextCardSeq - 1);
+					if (Number.isInteger(parsed?.nextTriageSeq)) floor.triage = Math.max(floor.triage, parsed.nextTriageSeq - 1);
+					for (const card of Array.isArray(parsed?.cards) ? parsed.cards : []) note(card?.id);
+					for (const item of Array.isArray(parsed?.triage) ? parsed.triage : []) note(item?.id);
+				} catch { /* Unreadable quarantine bytes contribute nothing. */ }
+			}
+		}
+		return floor;
+	}
+
+	/**
 	 * Move an unreadable `board.json` aside as `board.json.corrupt-<timestamp>`
 	 * (with a numeric suffix on collision) so the next `saveBoard` cannot destroy
 	 * the forensic copy. Returns the quarantine path, or null if nothing to move.
@@ -375,6 +427,7 @@ export function createKanbanStorage(cwd, ownerId = null, reportPeerError = () =>
 	return Object.freeze({
 		paths,
 		loadBoard,
+		scanNumberingFloor,
 		quarantineBoard,
 		loadPeer,
 		peers,

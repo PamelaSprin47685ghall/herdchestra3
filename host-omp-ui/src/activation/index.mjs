@@ -116,9 +116,15 @@ export function wireUiExtension(pi, env = {}) {
 			runtimeRef.bridge = bridge;
 			runtimeRef.fence = initialFence(modules);
 			station.onMetaUpdate?.({ fence: runtimeRef.fence });
+			// The board root follows the live session's canonical project directory
+			// (its recorded cwd), re-evaluated on every read so a cross-directory
+			// resume or session switch re-points the observer at the right `.kanban`.
 			runtimeRef.kanbanObserver = createKanbanObserver({
 				pi,
-				cwd: ctx.cwd,
+				cwd: () => {
+					const manager = runtimeRef.ctx?.sessionManager;
+					return manager?.getRecordedCwd?.() ?? manager?.getCwd?.() ?? runtimeRef.ctx?.cwd;
+				},
 				onBoard: (board) => station.onKanbanUpdate?.(board),
 				record,
 			});
@@ -161,6 +167,9 @@ export function wireUiExtension(pi, env = {}) {
 		const next = ctx ?? current.ctx;
 		current.ctx = next;
 		current.adapter = createSessionAdapter({ ctx: next, pi });
+		// The observer re-resolves the canonical cwd on read; a session switch can
+		// move the board root, so force a fresh disk read against the new tree.
+		current.kanbanObserver?.refresh?.();
 		void hydrateStation(current.station, current.adapter, next)
 			.then(() => {
 				if (runtime === current && !current.disposed) {

@@ -19,7 +19,9 @@ export function createSessionAdapter({ ctx, pi } = {}) {
 				id: safe(() => sessionManager?.getSessionId(), null),
 				file: safe(() => sessionManager?.getSessionFile(), null),
 				title: safe(() => sessionManager?.getSessionName(), null),
-				cwd: safe(() => sessionManager?.getCwd(), ctx?.cwd ?? null),
+				// The recorded cwd is the session's own project root; getCwd() can
+				// keep the launch directory when a cross-directory rescope fails.
+				cwd: safe(() => sessionManager?.getRecordedCwd?.() ?? sessionManager?.getCwd(), ctx?.cwd ?? null),
 			};
 		},
 		branch() {
