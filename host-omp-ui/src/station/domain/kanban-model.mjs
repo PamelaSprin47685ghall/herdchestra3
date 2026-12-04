@@ -113,7 +113,8 @@ export function normalizeKanbanBoard(raw) {
   const limits = {
     maxCards: typeof limitsRaw.maxCards === "number" ? limitsRaw.maxCards : 24,
     maxRevisions: typeof limitsRaw.maxRevisions === "number" ? limitsRaw.maxRevisions : 2,
-    maxConcurrent: typeof limitsRaw.maxConcurrent === "number" ? limitsRaw.maxConcurrent : 3,
+    // Unbounded by default; persisted JSON round-trips Infinity as null.
+    maxConcurrent: typeof limitsRaw.maxConcurrent === "number" ? limitsRaw.maxConcurrent : Infinity,
   };
   const active =
     counts.triage > 0 || counts.todo > 0 || counts.inProgress > 0 || counts.inReview > 0;

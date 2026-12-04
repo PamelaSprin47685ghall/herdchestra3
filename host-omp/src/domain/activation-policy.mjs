@@ -59,7 +59,7 @@ export function formatBoardCommandOutput(station, formatStatusLine) {
 	lines.push(
 		`Budget: ${snap.turnCardsEmitted}/${snap.limits.maxCards} cards | ` +
 		`Resurrections: ${snap.resurrectionsThisTurn}/${snap.limits.maxResurrections} | ` +
-		`maxConcurrent=${snap.limits.maxConcurrent}`,
+		`maxConcurrent=${snap.limits.maxConcurrent === Infinity ? "unbounded" : snap.limits.maxConcurrent}`,
 	);
 
 	// Column summaries

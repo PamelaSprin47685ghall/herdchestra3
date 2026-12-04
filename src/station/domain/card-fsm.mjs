@@ -35,13 +35,19 @@ export const DEFAULT_LIMITS = Object.freeze({
 	maxRevisions: 2,
 	maxNudges: 2,
 	maxResurrections: 6,
-	maxConcurrent: 3,
+	// Unbounded by default: ready cards dispatch without a concurrency cap.
+	maxConcurrent: Infinity,
 });
 
 function positiveInt(value, fallback, min = 1) {
 	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
 	const n = Math.trunc(value);
 	return n >= min ? n : fallback;
+}
+
+function concurrencyLimit(value, fallback) {
+	if (value === Infinity) return Infinity;
+	return positiveInt(value, fallback, 1);
 }
 
 export function normalizeLimits(raw = {}) {
@@ -51,7 +57,7 @@ export function normalizeLimits(raw = {}) {
 		maxRevisions: positiveInt(src.maxRevisions, DEFAULT_LIMITS.maxRevisions, 0),
 		maxNudges: positiveInt(src.maxNudges, DEFAULT_LIMITS.maxNudges, 0),
 		maxResurrections: positiveInt(src.maxResurrections, DEFAULT_LIMITS.maxResurrections, 0),
-		maxConcurrent: positiveInt(src.maxConcurrent, DEFAULT_LIMITS.maxConcurrent, 1),
+		maxConcurrent: concurrencyLimit(src.maxConcurrent, DEFAULT_LIMITS.maxConcurrent),
 	});
 }
 

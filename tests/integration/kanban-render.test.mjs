@@ -21,3 +21,35 @@ test("board and drawer escape untrusted text", async () => {
   expect(drawer).toContain("&lt;img onerror=&quot;x&quot;&gt;");
   expect(drawer).not.toContain("<script>");
 });
+
+test("unbounded concurrency slots render cleanly: no '/3', '/Infinity', or 'NaN'", async () => {
+  const shell = ({ children }) => React.createElement(React.Fragment, null, children);
+  mock.module("../../host-omp-ui/web/vendor/deer-flow-src/components/ui/sheet.tsx", () => ({ Sheet: shell, SheetContent: shell, SheetHeader: shell, SheetTitle: shell, SheetDescription: shell }));
+  mock.module("../../host-omp-ui/web/vendor/deer-flow-src/components/ui/scroll-area.tsx", () => ({ ScrollArea: shell }));
+  const { KanbanBoard } = await import("../../host-omp-ui/web/src/components/KanbanBoard.tsx");
+
+  // Default normalizer is unbounded (Infinity), and persisted JSON null also means unbounded.
+  const unbounded = normalizeKanbanBoard({
+    cards: Array.from({ length: 5 }, (_, i) => ({ id: `K-00${i}`, column: "in-progress", title: `Card ${i}` })),
+    runningCount: 5,
+  });
+  expect(unbounded.limits.maxConcurrent).toBe(Infinity);
+  const html = renderToStaticMarkup(React.createElement(KanbanBoard, { board: unbounded, logsByCard: {}, onControl() {}, onRequestLog() {} }));
+  const slotsText = html.replace(/<[^>]+>/g, " ").replace(/<!-- -->/g, " ");
+  expect(slotsText).toMatch(/Slots\s+5\s/);
+  expect(slotsText).not.toMatch(/Slots\s+5\s*\/3/);
+  expect(html).not.toContain("Infinity");
+  expect(html).not.toContain("NaN");
+
+  // Persisted board.json round-trips Infinity as null; still unbounded, never NaN.
+  const persistedNull = normalizeKanbanBoard({ limits: { maxCards: 24, maxRevisions: 2, maxConcurrent: null }, runningCount: 4 });
+  expect(persistedNull.limits.maxConcurrent).toBe(Infinity);
+  const htmlNull = renderToStaticMarkup(React.createElement(KanbanBoard, { board: persistedNull, logsByCard: {}, onControl() {}, onRequestLog() {} }));
+  expect(htmlNull).not.toContain("NaN");
+  expect(htmlNull).not.toContain("Infinity");
+
+  // Explicit finite override still renders the cap.
+  const capped = normalizeKanbanBoard({ limits: { maxConcurrent: 2 }, runningCount: 2 });
+  const htmlCapped = renderToStaticMarkup(React.createElement(KanbanBoard, { board: capped, logsByCard: {}, onControl() {}, onRequestLog() {} }));
+  expect(htmlCapped.replace(/<[^>]+>/g, " ")).toMatch(/Slots\s+2\/2/);
+});

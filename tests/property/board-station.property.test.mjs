@@ -249,8 +249,30 @@ describe("Resurrection", () => {
 	});
 });
 
-describe("CSP D2 Priority Scheduler (QA > DEVOPS) & maxConcurrent Cap", () => {
-	test("never exceeds maxConcurrent and always dispatches in-review before todo", () => {
+describe("CSP D2 Priority Scheduler (QA > DEVOPS) & unbounded concurrency", () => {
+	test("defaults to unbounded dispatch: every ready card starts concurrently, no 3-slot cap", () => {
+		fc.assert(
+			fc.property(
+				fc.integer({ min: 4, max: 8 }),
+				(cardCount) => {
+					const h = createHarness({ limits: { maxCards: 32 } });
+					expect(h.station.snapshot().limits.maxConcurrent).toBe(Infinity);
+					h.station.onUserPrompt();
+					const emit = Array.from({ length: cardCount }, (_, i) =>
+						makeCardInput({ title: `Card ${i}`, review: false }),
+					);
+					const res = h.station.executeTriageApply({ emit });
+					expect(res.ok).toBe(true);
+					// No cap: all ready cards dispatch at once, even beyond 3.
+					expect(h.station.runningCount()).toBe(cardCount);
+					expect(h.dispatches.length).toBe(cardCount);
+				},
+			),
+			{ numRuns: 30 },
+		);
+	});
+
+	test("explicit finite maxConcurrent override still caps dispatch", () => {
 		fc.assert(
 			fc.property(
 				fc.integer({ min: 1, max: 4 }),
@@ -281,6 +303,72 @@ describe("CSP D2 Priority Scheduler (QA > DEVOPS) & maxConcurrent Cap", () => {
 			),
 			{ numRuns: 30 },
 		);
+	});
+
+	test("invalid maxConcurrent values fall back to unbounded; Infinity is preserved", () => {
+		const h = createHarness({ limits: { maxConcurrent: 0 } });
+		expect(h.station.snapshot().limits.maxConcurrent).toBe(Infinity);
+		const h2 = createHarness({ limits: { maxConcurrent: Infinity } });
+		expect(h2.station.snapshot().limits.maxConcurrent).toBe(Infinity);
+		const h3 = createHarness({ limits: { maxConcurrent: Number.NaN } });
+		expect(h3.station.snapshot().limits.maxConcurrent).toBe(Infinity);
+	});
+
+	test("unbounded concurrent completion, cancellation, and epoch fencing with >3 active cards", () => {
+		const h = createHarness({ limits: { maxCards: 32 } });
+		h.station.onUserPrompt();
+		const res = h.station.executeTriageApply({
+			emit: Array.from({ length: 6 }, (_, i) => makeCardInput({ title: `Card ${i}`, review: false })),
+		});
+		expect(h.station.runningCount()).toBe(6);
+		const ids = res.emitted.map((card) => card.id);
+
+		// Complete three concurrently; cancel a fourth; leave two running.
+		for (const id of ids.slice(0, 3)) {
+			const spec = h.latestDispatch(id);
+			const fin = h.station.reconcileDevOpsGoal(id, spec.epoch, "complete", { text: `done ${id}` });
+			expect(fin.ok).toBe(true);
+			h.station.reconcileStage(id, spec.epoch, "devops", { ok: true });
+		}
+		const cancelTarget = h.latestDispatch(ids[3]);
+		expect(h.station.executeCancel({ id: ids[3], reason: "no longer needed" }).ok).toBe(true);
+		expect(cancelTarget.signal.aborted).toBe(true);
+		// Stale epoch calls from the cancelled card are fenced.
+		expect(
+			h.station.reconcileDevOpsGoal(ids[3], cancelTarget.epoch, "complete", { text: "zombie" }).code,
+		).toBe("CARD_STALE");
+		h.station.reconcileStage(ids[3], cancelTarget.epoch, "devops", { ok: false, aborted: true });
+
+		expect(h.station.runningCount()).toBe(2);
+		expect(h.station.cardView(ids[0]).card.column).toBe("done");
+		expect(h.station.cardView(ids[3]).card.column).toBe("cancelled");
+		expect(h.station.cardView(ids[4]).card.column).toBe("in-progress");
+	});
+
+	test("mixed in-review QA and todo DevOps dispatch together unbounded, QA ahead of DevOps in one pass", () => {
+		const h = createHarness({ limits: { maxCards: 32 } });
+		h.station.onUserPrompt();
+		// Seed 3 review cards, complete them into in-review, but hold their QA by
+		// keeping todo emissions in the same drain: emit everything, then complete
+		// devops for half before their slots settle so QA + remaining todo coexist.
+		const res = h.station.executeTriageApply({
+			emit: Array.from({ length: 6 }, (_, i) => makeCardInput({ title: `Card ${i}`, review: true })),
+		});
+		expect(h.station.runningCount()).toBe(6);
+		// Complete all six devops stages; each enters in-review, then the next drain
+		// pass launches QA ahead of any todo. Here all six move to QA unbounded.
+		for (const card of res.emitted) {
+			const spec = h.latestDispatch(card.id);
+			h.station.reconcileDevOpsGoal(card.id, spec.epoch, "complete", { text: "ready" });
+			const beforeCount = h.dispatches.length;
+			h.station.reconcileStage(card.id, spec.epoch, "devops", { ok: true });
+			const qaSpec = h.dispatches[beforeCount];
+			expect(qaSpec.stage).toBe("qa");
+			expect(qaSpec.cardId).toBe(card.id);
+		}
+		// All 6 QA stages run concurrently — far beyond the old 3-slot cap.
+		expect(h.station.runningCount()).toBe(6);
+		expect(h.dispatches.filter((d) => d.stage === "qa").length).toBe(6);
 	});
 });
 
@@ -572,6 +660,38 @@ describe("Crash recovery & usage-limit circuit breaker", () => {
 		const resumed = h2.station.executeResurrect({ id: c1.id, reason: "User confirmed continue" });
 		expect(resumed.ok).toBe(true);
 		expect(h2.dispatches.at(-1).cardId).toBe(c1.id);
+	});
+
+	test("legacy board.json with persisted default maxConcurrent:3 migrates to unbounded on restore", () => {
+		// Pre-unbounded versions serialized their default 3 into board.json; after
+		// upgrade the board must restore unbounded (Infinity), not silently re-cap.
+		const legacyState = createInitialBoardState();
+		const legacy = JSON.parse(serializeBoard(legacyState));
+		legacy.limits.maxConcurrent = 3;
+		const parsed = deserializeBoard(JSON.stringify(legacy), { now: 100 });
+		expect(parsed.ok).toBe(true);
+		expect(parsed.state.limits.maxConcurrent).toBe(Infinity);
+
+		// A live explicit env override still wins over the migration.
+		const overridden = deserializeBoard(JSON.stringify(legacy), { limitsOverride: { maxConcurrent: 2 }, now: 100 });
+		expect(overridden.state.limits.maxConcurrent).toBe(2);
+
+		// Finite non-legacy persisted values round-trip unchanged.
+		legacy.limits.maxConcurrent = 5;
+		const five = deserializeBoard(JSON.stringify(legacy), { now: 100 });
+		expect(five.state.limits.maxConcurrent).toBe(5);
+
+		// Partial overrides that omit maxConcurrent (or set it undefined) still
+		// migrate legacy 3 -> Infinity while applying their own keys.
+		legacy.limits.maxConcurrent = 3;
+		const partial = deserializeBoard(JSON.stringify(legacy), { limitsOverride: { maxCards: 32 }, now: 100 });
+		expect(partial.state.limits.maxConcurrent).toBe(Infinity);
+		expect(partial.state.limits.maxCards).toBe(32);
+		const undef = deserializeBoard(JSON.stringify(legacy), { limitsOverride: { maxConcurrent: undefined }, now: 100 });
+		expect(undef.state.limits.maxConcurrent).toBe(Infinity);
+		// Only an explicit defined limitsOverride.maxConcurrent keeps 3.
+		const explicit = deserializeBoard(JSON.stringify(legacy), { limitsOverride: { maxConcurrent: 3 }, now: 100 });
+		expect(explicit.state.limits.maxConcurrent).toBe(3);
 	});
 
 	test("usage-limit swallowed sessionError triggers globalPause and returns all in-flight cards to todo", () => {

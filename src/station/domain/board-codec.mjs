@@ -96,8 +96,14 @@ export function deserializeBoard(raw, { limitsOverride = null, now } = {}) {
 		return failure("INVALID_BOARD", "Persisted board requires triage and cards arrays.");
 	}
 
-	const base = createInitialBoardState(limitsOverride ?? parsed.limits ?? {});
-	const limits = normalizeLimits(limitsOverride ? { ...parsed.limits, ...limitsOverride } : parsed.limits);
+	// Legacy migration: pre-unbounded versions serialized their default
+	// `maxConcurrent: 3` into board.json, indistinguishable from an explicit
+	// override. Persisted 3 is treated as the old default and migrates to
+	// unbounded; a live explicit override (limitsOverride) always wins.
+	const persistedLimits = isPlainObject(parsed.limits) ? { ...parsed.limits } : {};
+	if (persistedLimits.maxConcurrent === 3 && !(limitsOverride && limitsOverride.maxConcurrent !== undefined)) persistedLimits.maxConcurrent = Infinity;
+	const base = createInitialBoardState(limitsOverride ?? persistedLimits);
+	const limits = normalizeLimits(limitsOverride ? { ...persistedLimits, ...limitsOverride } : persistedLimits);
 
 	const triage = [];
 	const seenTriage = new Set();

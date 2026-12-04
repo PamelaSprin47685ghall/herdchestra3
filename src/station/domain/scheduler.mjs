@@ -17,7 +17,8 @@ function fifoCompare(left, right) {
 }
 
 /**
- * Select the next cards to launch into available concurrency slots.
+ * Select the next cards to launch into available concurrency slots
+ * (unbounded when `limits.maxConcurrent` is Infinity).
  *
  * @param {object} state Board state.
  * @param {Set<string>} runningCardIds Card IDs currently occupying a live slot.
