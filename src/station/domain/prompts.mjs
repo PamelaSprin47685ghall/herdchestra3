@@ -67,7 +67,8 @@ function formatBoardBrief(summary) {
 		const scope = card.scope.length > 0 ? ` [${card.scope.join(", ")}]` : "";
 		return `  - ${card.id} (${card.column}, rev=${card.revisions}): ${card.title}${scope}`;
 	});
-	const header = `Board [T:${c.triage} Todo:${c.todo} Run:${c.inProgress} Rev:${c.inReview} Done:${c.done} Blk:${c.blocked}] Budget:${summary.turnCardsEmitted}/${summary.limits.maxCards}${flags ? ` ${flags}` : ""}`;
+	const budgetLimit = Number.isFinite(summary.limits.maxCards) ? `/${summary.limits.maxCards}` : "";
+	const header = `Board [T:${c.triage} Todo:${c.todo} Run:${c.inProgress} Rev:${c.inReview} Done:${c.done} Blk:${c.blocked}] Budget:${summary.turnCardsEmitted}${budgetLimit}${flags ? ` ${flags}` : ""}`;
 	return activeLines.length > 0 ? `${header}\nActive cards:\n${activeLines.join("\n")}` : header;
 }
 

@@ -50,7 +50,10 @@ export function createTaskRunner({
 	registry,
 	getRootContext,
 	getDefaultModel = null,
-	getMaxGoalNudges = () => 2,
+	// Unbounded by default, matching core DEFAULT_LIMITS.maxNudges: callers may
+	// inject a finite getter to cap continuation nudges; terminal goal operations,
+	// aborts, errors, and non-zero exits always terminate the loop immediately.
+	getMaxGoalNudges = () => Infinity,
 	getBoardCwd = null,
 	runSubprocessOverride = null,
 	runtime = pi?.pi,

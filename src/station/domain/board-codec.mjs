@@ -134,12 +134,23 @@ export function deserializeBoard(raw, { limitsOverride = null, now, diskFloor = 
 		return failure("INVALID_BOARD", "Persisted board requires triage and cards arrays.");
 	}
 
-	// Legacy migration: pre-unbounded versions serialized their default
-	// `maxConcurrent: 3` into board.json, indistinguishable from an explicit
-	// override. Persisted 3 is treated as the old default and migrates to
-	// unbounded; a live explicit override (limitsOverride) always wins.
+	// Legacy migration: pre-unbounded versions serialized their defaults
+	// (`maxConcurrent: 3`, `maxCards: 24`, `maxRevisions: 2`, `maxNudges: 2`,
+	// `maxResurrections: 6`) into board.json, indistinguishable from an explicit
+	// override. Each persisted legacy default migrates to unbounded independently
+	// whenever limitsOverride does not provide a defined value for that key; a
+	// live explicit override (limitsOverride) always wins.
+	const LEGACY_DEFAULTS = Object.freeze({
+		maxConcurrent: 3,
+		maxCards: 24,
+		maxRevisions: 2,
+		maxNudges: 2,
+		maxResurrections: 6,
+	});
 	const persistedLimits = isPlainObject(parsed.limits) ? { ...parsed.limits } : {};
-	if (persistedLimits.maxConcurrent === 3 && !(limitsOverride && limitsOverride.maxConcurrent !== undefined)) persistedLimits.maxConcurrent = Infinity;
+	for (const [key, legacyDefault] of Object.entries(LEGACY_DEFAULTS)) {
+		if (persistedLimits[key] === legacyDefault && !(limitsOverride && limitsOverride[key] !== undefined)) persistedLimits[key] = Infinity;
+	}
 	const base = createInitialBoardState(limitsOverride ?? persistedLimits);
 	const limits = normalizeLimits(limitsOverride ? { ...persistedLimits, ...limitsOverride } : persistedLimits);
 

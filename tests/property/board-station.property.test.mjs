@@ -140,7 +140,7 @@ describe("CSP D1 Unique Terminal Emission & D7 Revision Bound", () => {
 	test("review:true emits no triage until entry into a report-producing terminal column", () => {
 		fc.assert(
 			fc.property(
-				fc.integer({ min: 0, max: 3 }),
+				fc.integer({ min: 1, max: 3 }),
 				fc.constantFrom("APPROVE", "REVISE_EXHAUST", "BLOCK", "YIELD"),
 				(maxRevisions, scenario) => {
 					const h = createHarness({ limits: { maxRevisions, maxConcurrent: 2 } });
@@ -224,7 +224,7 @@ describe("Resurrection", () => {
 	});
 
 	test("D1 counts one terminal emission per entry, with a bounded number of reentries", () => {
-		fc.assert(fc.property(fc.integer({ min: 0, max: 6 }), fc.array(fc.constantFrom("complete", "pause", "drop"), { minLength: 7, maxLength: 7 }), (budget, outcomes) => {
+		fc.assert(fc.property(fc.integer({ min: 1, max: 6 }), fc.array(fc.constantFrom("complete", "pause", "drop"), { minLength: 7, maxLength: 7 }), (budget, outcomes) => {
 			const { station, dispatches } = createHarness({ limits: { maxResurrections: budget } });
 			station.onUserPrompt();
 			const id = station.executeTriageApply({ emit: [makeCardInput({ review: false })] }).emitted[0].id;
@@ -692,6 +692,164 @@ describe("Crash recovery & usage-limit circuit breaker", () => {
 		// Only an explicit defined limitsOverride.maxConcurrent keeps 3.
 		const explicit = deserializeBoard(JSON.stringify(legacy), { limitsOverride: { maxConcurrent: 3 }, now: 100 });
 		expect(explicit.state.limits.maxConcurrent).toBe(3);
+	});
+
+	test("all four board/lifecycle limits default to unbounded Infinity and never cap", () => {
+		const h = createHarness();
+		const limits = h.station.snapshot().limits;
+		expect(limits.maxCards).toBe(Infinity);
+		expect(limits.maxRevisions).toBe(Infinity);
+		expect(limits.maxNudges).toBe(Infinity);
+		expect(limits.maxResurrections).toBe(Infinity);
+		expect(limits.maxConcurrent).toBe(Infinity);
+
+		// (a) >24 cards emit without hitting the old Budget-24 cap.
+		h.station.onUserPrompt();
+		const emit = h.station.executeTriageApply({
+			emit: Array.from({ length: 30 }, (_, i) => makeCardInput({ title: `Card ${i}`, review: false })),
+		});
+		expect(emit.ok).toBe(true);
+		expect(h.station.snapshot().turnCardsEmitted).toBe(30);
+		expect(h.station.runningCount()).toBe(30);
+
+		// (d) >6 resurrections in one turn succeed without rejection.
+		const cardId = emit.emitted[0].id;
+		const spec = h.latestDispatch(cardId);
+		h.station.executeCancel({ id: cardId, reason: "restart" });
+		h.station.reconcileStage(cardId, spec.epoch, "devops", { ok: false, aborted: true });
+		for (let i = 0; i < 8; i += 1) {
+			const res = h.station.executeResurrect({ id: cardId, reason: `again ${i}` });
+			expect(res.ok).toBe(true);
+			const latest = h.latestDispatch(cardId);
+			h.station.executeCancel({ id: cardId, reason: "restart" });
+			h.station.reconcileStage(cardId, latest.epoch, "devops", { ok: false, aborted: true });
+		}
+		expect(h.station.snapshot().resurrectionsThisTurn).toBe(8);
+	});
+
+	test("unbounded maxRevisions: >2 QA REVISE cycles keep returning to todo without blocking", () => {
+		const h = createHarness();
+		expect(h.station.snapshot().limits.maxRevisions).toBe(Infinity);
+		h.station.onUserPrompt();
+		const apply = h.station.executeTriageApply({ emit: [makeCardInput({ review: true })] });
+		const cardId = apply.emitted[0].id;
+		for (let rev = 0; rev < 4; rev += 1) {
+			const wSpec = h.latestDispatch(cardId);
+			expect(wSpec.stage).toBe("devops");
+			const fin = h.station.reconcileDevOpsGoal(cardId, wSpec.epoch, "complete", { text: `Attempt ${rev}` });
+			expect(fin.ok).toBe(true);
+			h.station.reconcileStage(cardId, wSpec.epoch, "devops", { ok: true });
+			const vSpec = h.latestDispatch(cardId);
+			expect(vSpec.stage).toBe("qa");
+			const verdict = h.station.executeVerdict(cardId, vSpec.epoch, "REVISE", { text: `Revise ${rev}` });
+			expect(verdict.ok).toBe(true);
+			// Unbounded: REVISE always returns to todo, never blocks on a cap.
+			expect(verdict.card.column).toBe("todo");
+			expect(verdict.triageItem).toBeNull();
+			h.station.reconcileStage(cardId, vSpec.epoch, "qa", { ok: true });
+		}
+		expect(h.station.cardView(cardId).card.revisions).toBe(4);
+	});
+
+	test("unbounded maxNudges: >2 unattended nudges continue; globalPause still terminates immediately", () => {
+		const h = createHarness({ interactive: false });
+		expect(h.station.snapshot().limits.maxNudges).toBe(Infinity);
+		h.station.onUserPrompt();
+		const cardId = h.station.executeTriageApply({ emit: [makeCardInput({ review: false })] }).emitted[0].id;
+		const spec = h.latestDispatch(cardId);
+		h.station.reconcileDevOpsGoal(cardId, spec.epoch, "complete", { text: "Finished" });
+		h.station.reconcileStage(cardId, spec.epoch, "devops", { ok: true });
+		h.station.claimWakeBatch(h.wakes[0].wakeEpoch);
+		h.station.onStewardStart();
+
+		// Steward ignores presented triage 4 times — every nudge still fires (no 2-nudge cap).
+		for (let i = 0; i < 4; i += 1) {
+			const end = h.station.onStewardEnd({ askedUser: false });
+			expect(end.woke).toBe(true);
+			expect(end.nudge).toBe(true);
+			h.station.claimWakeBatch(h.wakes.at(-1).wakeEpoch, { nudge: true });
+			h.station.onStewardStart();
+		}
+		expect(h.station.snapshot().steward.wakeNudgeStreak).toBe(4);
+
+		// Explicit pause terminates the loop immediately even with unbounded nudges.
+		h.station.onPauseToggle("hard", "operator stop");
+		const endPaused = h.station.onStewardEnd({ askedUser: false });
+		expect(endPaused.woke).toBe(false);
+		expect(h.station.shouldHoldRun()).toBe(false);
+	});
+
+	test("invalid limit values fall back to Infinity; finite positive integers truncate and are preserved", () => {
+		for (const bad of [undefined, null, 0, -3, Number.NaN, "5", 0.4]) {
+			const h = createHarness({ limits: { maxCards: bad, maxRevisions: bad, maxNudges: bad, maxResurrections: bad, maxConcurrent: bad } });
+			const limits = h.station.snapshot().limits;
+			expect(limits.maxCards).toBe(Infinity);
+			expect(limits.maxRevisions).toBe(Infinity);
+			expect(limits.maxNudges).toBe(Infinity);
+			expect(limits.maxResurrections).toBe(Infinity);
+			expect(limits.maxConcurrent).toBe(Infinity);
+		}
+		const finite = createHarness({ limits: { maxCards: 5.7, maxRevisions: 2, maxNudges: 3, maxResurrections: 4, maxConcurrent: Infinity } });
+		const limits = finite.station.snapshot().limits;
+		expect(limits.maxCards).toBe(5);
+		expect(limits.maxRevisions).toBe(2);
+		expect(limits.maxNudges).toBe(3);
+		expect(limits.maxResurrections).toBe(4);
+		expect(limits.maxConcurrent).toBe(Infinity);
+	});
+
+	test("Infinity serializes to JSON null and round-trips back to Infinity idempotently for all limit fields", () => {
+		const state = createInitialBoardState();
+		expect(state.limits.maxCards).toBe(Infinity);
+		const serialized = serializeBoard(state);
+		const raw = JSON.parse(serialized);
+		expect(raw.limits.maxCards).toBeNull();
+		expect(raw.limits.maxRevisions).toBeNull();
+		expect(raw.limits.maxNudges).toBeNull();
+		expect(raw.limits.maxResurrections).toBeNull();
+		expect(raw.limits.maxConcurrent).toBeNull();
+		const parsed = deserializeBoard(serialized, { now: 100 });
+		expect(parsed.ok).toBe(true);
+		for (const key of ["maxCards", "maxRevisions", "maxNudges", "maxResurrections", "maxConcurrent"]) {
+			expect(parsed.state.limits[key]).toBe(Infinity);
+		}
+		// Round-trip is idempotent: serializing the restored state yields identical bytes.
+		expect(serializeBoard(parsed.state)).toBe(serializeBoard(state));
+	});
+
+	test("legacy board.json per-field migration of all persisted legacy defaults", () => {
+		const base = JSON.parse(serializeBoard(createInitialBoardState()));
+		base.limits = { maxConcurrent: 3, maxCards: 24, maxRevisions: 2, maxNudges: 2, maxResurrections: 6 };
+
+		// (b) No override: every legacy default migrates to Infinity.
+		const migrated = deserializeBoard(JSON.stringify(base), { now: 100 });
+		expect(migrated.ok).toBe(true);
+		for (const key of ["maxConcurrent", "maxCards", "maxRevisions", "maxNudges", "maxResurrections"]) {
+			expect(migrated.state.limits[key]).toBe(Infinity);
+		}
+
+		// (b) Partial override keeps its key while migrating the other four.
+		const partial = deserializeBoard(JSON.stringify(base), { limitsOverride: { maxCards: 10 }, now: 100 });
+		expect(partial.state.limits.maxCards).toBe(10);
+		expect(partial.state.limits.maxRevisions).toBe(Infinity);
+		expect(partial.state.limits.maxNudges).toBe(Infinity);
+		expect(partial.state.limits.maxResurrections).toBe(Infinity);
+		expect(partial.state.limits.maxConcurrent).toBe(Infinity);
+
+		// (b) Explicit undefined override migrates like an omitted key.
+		const undef = deserializeBoard(JSON.stringify(base), { limitsOverride: { maxCards: undefined }, now: 100 });
+		expect(undef.state.limits.maxCards).toBe(Infinity);
+
+		// (c) Explicit override matching an old default is preserved.
+		const explicit = deserializeBoard(JSON.stringify(base), { limitsOverride: { maxCards: 24 }, now: 100 });
+		expect(explicit.state.limits.maxCards).toBe(24);
+
+		// (c) Non-default persisted finite values are preserved.
+		base.limits.maxCards = 50;
+		base.limits.maxRevisions = 7;
+		const finite = deserializeBoard(JSON.stringify(base), { now: 100 });
+		expect(finite.state.limits.maxCards).toBe(50);
+		expect(finite.state.limits.maxRevisions).toBe(7);
 	});
 
 	test("usage-limit swallowed sessionError triggers globalPause and returns all in-flight cards to todo", () => {

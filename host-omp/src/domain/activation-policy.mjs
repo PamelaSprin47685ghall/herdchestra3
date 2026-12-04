@@ -55,10 +55,11 @@ export function formatBoardCommandOutput(station, formatStatusLine) {
 		lines.push(`State: ${state}${reason}`);
 	}
 
-	// Budget line: cards/resurrections/limits
+	// Budget line: cards/resurrections/limits — unbounded limits render without "/Infinity".
+	const fmtLimit = (value) => (Number.isFinite(value) ? `/${value}` : "");
 	lines.push(
-		`Budget: ${snap.turnCardsEmitted}/${snap.limits.maxCards} cards | ` +
-		`Resurrections: ${snap.resurrectionsThisTurn}/${snap.limits.maxResurrections} | ` +
+		`Budget: ${snap.turnCardsEmitted}${fmtLimit(snap.limits.maxCards)} cards | ` +
+		`Resurrections: ${snap.resurrectionsThisTurn}${fmtLimit(snap.limits.maxResurrections)} | ` +
 		`maxConcurrent=${snap.limits.maxConcurrent === Infinity ? "unbounded" : snap.limits.maxConcurrent}`,
 	);
 

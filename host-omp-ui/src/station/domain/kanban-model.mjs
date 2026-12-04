@@ -111,9 +111,9 @@ export function normalizeKanbanBoard(raw) {
   const counts = computeCounts(triage, cards);
   const limitsRaw = raw.limits && typeof raw.limits === "object" ? raw.limits : {};
   const limits = {
-    maxCards: typeof limitsRaw.maxCards === "number" ? limitsRaw.maxCards : 24,
-    maxRevisions: typeof limitsRaw.maxRevisions === "number" ? limitsRaw.maxRevisions : 2,
     // Unbounded by default; persisted JSON round-trips Infinity as null.
+    maxCards: typeof limitsRaw.maxCards === "number" ? limitsRaw.maxCards : Infinity,
+    maxRevisions: typeof limitsRaw.maxRevisions === "number" ? limitsRaw.maxRevisions : Infinity,
     maxConcurrent: typeof limitsRaw.maxConcurrent === "number" ? limitsRaw.maxConcurrent : Infinity,
   };
   const active =

@@ -31,33 +31,33 @@ export const ALL_CARD_COLUMNS = Object.freeze([...ACTIVE_CARD_COLUMNS, ...TERMIN
 const TERMINAL_SET = new Set(TERMINAL_CARD_COLUMNS);
 
 export const DEFAULT_LIMITS = Object.freeze({
-	maxCards: 24,
-	maxRevisions: 2,
-	maxNudges: 2,
-	maxResurrections: 6,
-	// Unbounded by default: ready cards dispatch without a concurrency cap.
+	// Unbounded by default: no board/lifecycle budget caps unless explicitly
+	// configured with finite positive integers.
+	maxCards: Infinity,
+	maxRevisions: Infinity,
+	maxNudges: Infinity,
+	maxResurrections: Infinity,
 	maxConcurrent: Infinity,
 });
 
-function positiveInt(value, fallback, min = 1) {
+// Limit normalizer: Infinity passes through; finite positive integers truncate
+// and are preserved; undefined/null/0/negative/NaN/non-number fall back to the
+// unbounded fallback (Infinity).
+function limitValue(value, fallback) {
+	if (value === Infinity) return Infinity;
 	if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
 	const n = Math.trunc(value);
-	return n >= min ? n : fallback;
-}
-
-function concurrencyLimit(value, fallback) {
-	if (value === Infinity) return Infinity;
-	return positiveInt(value, fallback, 1);
+	return n >= 1 ? n : fallback;
 }
 
 export function normalizeLimits(raw = {}) {
 	const src = isPlainObject(raw) ? raw : {};
 	return Object.freeze({
-		maxCards: positiveInt(src.maxCards, DEFAULT_LIMITS.maxCards, 1),
-		maxRevisions: positiveInt(src.maxRevisions, DEFAULT_LIMITS.maxRevisions, 0),
-		maxNudges: positiveInt(src.maxNudges, DEFAULT_LIMITS.maxNudges, 0),
-		maxResurrections: positiveInt(src.maxResurrections, DEFAULT_LIMITS.maxResurrections, 0),
-		maxConcurrent: concurrencyLimit(src.maxConcurrent, DEFAULT_LIMITS.maxConcurrent),
+		maxCards: limitValue(src.maxCards, DEFAULT_LIMITS.maxCards),
+		maxRevisions: limitValue(src.maxRevisions, DEFAULT_LIMITS.maxRevisions),
+		maxNudges: limitValue(src.maxNudges, DEFAULT_LIMITS.maxNudges),
+		maxResurrections: limitValue(src.maxResurrections, DEFAULT_LIMITS.maxResurrections),
+		maxConcurrent: limitValue(src.maxConcurrent, DEFAULT_LIMITS.maxConcurrent),
 	});
 }
 

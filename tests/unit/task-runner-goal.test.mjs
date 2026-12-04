@@ -102,6 +102,36 @@ test("cancelling while a parked QA session revives prevents prompt admission and
 	}
 });
 
+test("omitted getMaxGoalNudges defaults to unbounded: continuations run past 2 until external abort terminates the loop", async () => {
+	const cwd = await mkdtemp(join(tmpdir(), "herd-goal-unbounded-"));
+	try {
+		let binding;
+		let calls = 0;
+		const goal = goalRuntime();
+		const controller = new AbortController();
+		const runner = createTaskRunner({ pi: {}, getRootContext: () => ({ cwd }),
+			registry: { bindAgent(_id, next) { binding = next; }, unbindAgent() {} },
+			runtime: { async runSubagentFollowUpTurn(input) {
+				calls++;
+				if (calls >= 4) controller.abort();
+				input.signal.throwIfAborted();
+				return { exitCode: 0 };
+			} },
+			runSubprocessOverride: async () => {
+				await binding.onContract([], { goalRuntime: goal, getGoalModeState: () => ({ goal: { status: goal.status } }) });
+				return { exitCode: 0 };
+			},
+		});
+		const result = await runner.run({ id: "A", cardId: "A", role: "devops", prompt: "unfinished", signal: controller.signal });
+		// No 2-nudge cap: the 4th continuation fires and the external abort — not
+		// nudge exhaustion — terminates the loop.
+		expect(calls).toBe(4);
+		expect(result.aborted).toBe(true);
+		expect(result.error ?? "").not.toContain("without a terminal goal operation");
+		expect(goal.status).toBeUndefined();
+	} finally { await rm(cwd, { force: true, recursive: true }); }
+});
+
 test("exhausted goal nudges fail closed instead of silently completing the card", async () => {
 	const cwd = await mkdtemp(join(tmpdir(), "herd-goal-limit-"));
 	try {
