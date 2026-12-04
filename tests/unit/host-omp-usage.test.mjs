@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
 	accumulateUsage,
 	cacheRate,
-	createUsageLedger,
+	persistTaskUsage,
+	readBranchUsage,
 	kFormat,
 	messageUsage,
 	totalUsage,
@@ -38,11 +39,8 @@ describe("usage helpers", () => {
 		const t = totalUsage([s, s]);
 		expect(t.input).toBe(200);
 		expect(accumulateUsage({ ...t }, s).output).toBe(6000);
-		const line = usageLine(s);
-		expect(line).toBe("Tokens: 0.5k in (60.0% cached) -> 2.0k out | $0.123");
-		expect(line).not.toMatch(/[¥𝟬-𝟵]/u);
-		expect(usageLine(s, 4000)).toContain("+4.0k task tok");
-		expect(usageLine({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 })).toBe("");
+		const line = usageLine(s, t);
+		expect(line).toBe("Δ: 0.5k × 60.0% → 2.0k [¥𝟬.𝟭𝟮𝟯]; Σ: 1.0k × 60.0% → 4.0k [¥𝟬.𝟮𝟰𝟳];");
 	});
 
 	test("only assistant message usage counts", () => {
@@ -50,26 +48,30 @@ describe("usage helpers", () => {
 		expect(messageUsage({ role: "assistant", usage: { input: 5 } })).toEqual({ input: 5 });
 	});
 
-	test("ledger: progress tokens fall back; full usage wins; result not double counted", () => {
-		const ledger = createUsageLedger();
-		ledger.recordProgressTokens(null, "w1", 1000);
-		ledger.recordProgressTokens(null, "w1", 4000);
-		ledger.recordProgressTokens(null, "w1", 3000); // cumulative: max wins
-		expect(ledger.read(null).extraTokens).toBe(4000);
-		ledger.recordUsage(null, "w2", { input: 10, output: 5, cost: 0.2 });
-		ledger.recordProgressTokens(null, "w2", 999);
-		expect(ledger.read(null).extraTokens).toBe(4000);
-		expect(ledger.recordResultUsage(null, "w2", { input: 10 })).toBe(false);
-		expect(ledger.recordResultUsage(null, "w3", { input: 7 })).toBe(true);
-		expect(ledger.read(null).total.input).toBe(17);
+	test("fresh and resumed turns on the same agent accumulate exactly once", async () => {
+		const entries = [{ type: "message", message: { role: "assistant", usage: { input: 10 } } }];
+		const manager = {
+			getSessionId: () => "root",
+			getLeafId: () => "leaf",
+			getBranch: () => entries,
+			appendModelUsage(payload) { entries.push({ type: "model_usage", ...payload }); return "entry"; },
+		};
+		const owner = { manager, sessionId: "root" };
+		await persistTaskUsage(owner, "K-1-devops", { input: 100, cacheRead: 30, output: 4, cost: { total: 0.1 } });
+		await persistTaskUsage(owner, "K-1-devops", { input: 13, cacheWrite: 5, output: 2 });
+		const restored = readBranchUsage({ getBranch: () => structuredClone(entries) });
+		expect(restored).toEqual({
+			total: { input: 123, output: 6, cacheRead: 30, cacheWrite: 5, cost: 0.1 },
+			last: { input: 13, output: 2, cacheRead: 0, cacheWrite: 5, cost: 0 },
+		});
 	});
 });
 
 describe("status widget", () => {
 	function ui() {
 		const calls = [];
-		const ctx = { calls, hasUI: true, ui: { setWidget() { throw new Error("extra widget"); } } };
-		const widget = createStatusWidget({ loadOmp: async () => ({}), bind: () => ({ set: (line) => calls.push(line), dispose() {} }) });
+		const ctx = { calls, hasUI: true, ui: { setWidget(_key, lines) { calls.push(lines?.join("\n")); } } };
+		const widget = createStatusWidget();
 		return { ctx, widget, calls };
 	}
 
@@ -83,8 +85,8 @@ describe("status widget", () => {
 		widget.updateUsage({ total: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }, extraTokens: 0 });
 		expect(calls).toHaveLength(3);
 		expect(calls[2]).toContain("Kanban:");
-		expect(calls[2]).toContain("Tokens:");
-		expect(calls[2]).not.toContain("\n");
+		expect(calls[2]).toContain("Σ:");
+		expect(calls[2]).toContain("\n");
 	});
 
 	test("usage repaints through the attached UI ctx; tokens-only works without cost", async () => {
@@ -92,7 +94,7 @@ describe("status widget", () => {
 		await widget.attach({ hasUI: false });
 		await widget.attach(ctx);
 		widget.updateUsage({ total: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }, extraTokens: 2500 });
-		expect(calls.at(-1)).toBe("Tokens: 0.0k in (0.0% cached) -> 0.0k out | +2.5k task tok");
+		expect(calls.at(-1)).toContain("Δ: 0.0k × 0.0% → 0.0k [¥𝟬.𝟬𝟬𝟬]");
 	});
 });
 
@@ -142,10 +144,7 @@ describe("task runner forwarding", () => {
 		expect(r.model).toBe("p/m");
 		expect(r.contextWindow).toBe(200000);
 		expect(order).toEqual(["agent", "session"]);
-		expect(events).toEqual([
-			{ agentId: "a1", kind: "progress", tokens: 1234 },
-			{ agentId: "a1", kind: "result", usage: { input: 5 } },
-		]);
+		expect(events.map((event) => event.usage)).toEqual([{ input: 5 }]);
 	});
 
 	test("maps resolvedModel (real OMP) or model, and never forwards timeoutMs", async () => {

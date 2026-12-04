@@ -8,7 +8,7 @@ import { createUiBridge } from "../host/interaction-bridge.mjs";
 import { mountTuiFence } from "../host/tickets/fence-ticket.mjs";
 import { createSessionAdapter } from "../host/session-adapter.mjs";
 import { createStartRuntimeTicket } from "../host/session-launch.mjs";
-import { hydrateStation, sessionEnvelope } from "../host/session-snapshot.mjs";
+import { hydrateStation, sessionEnvelope, updateStationUsage } from "../host/session-snapshot.mjs";
 import { ensureSurfaceWatcher } from "../host/surface-watcher.mjs";
 import {
 	createCaptureHub,
@@ -65,7 +65,7 @@ export function wireUiExtension(pi, env = {}) {
 	const onSessionStart = async (_event, ctx) => {
 		try {
 			if (!isMainSession(ctx)) {
-				runtime = { reason: "session is not a main session", url: null };
+				if (!runtime) runtime = { reason: "session is not a main session", url: null };
 				return;
 			}
 			if (runtime?.station || runtime?.server) {
@@ -128,6 +128,11 @@ export function wireUiExtension(pi, env = {}) {
 				onResult: (event, result) => station.reconcileTicketResult(event, result),
 			}).dispatch;
 			runtime = runtimeRef;
+			runtimeRef.unsubscribeUsage = pi.events?.on?.("session:usage-changed", ({ sessionId }) => {
+				if (runtime === runtimeRef && !runtimeRef.disposed && runtimeRef.adapter.sessionInfo().id === sessionId) {
+					updateStationUsage(station, runtimeRef.adapter);
+				}
+			});
 			if (isTui) mountTuiFence({
 				ctx,
 				modules,
@@ -146,12 +151,16 @@ export function wireUiExtension(pi, env = {}) {
 		}
 	};
 
-	const onSessionShutdown = () => shutdownRuntime(runtime, { onClear: clearIfCurrent });
+	const onSessionShutdown = (_event, ctx) => {
+		if (isMainSession(ctx)) return shutdownRuntime(runtime, { onClear: clearIfCurrent });
+	};
 
 	const onSessionChange = (ctx) => {
 		const current = runtime;
 		if (!current?.adapter) return;
 		const next = ctx ?? current.ctx;
+		current.ctx = next;
+		current.adapter = createSessionAdapter({ ctx: next, pi });
 		void hydrateStation(current.station, current.adapter, next)
 			.then(() => {
 				if (runtime === current && !current.disposed) {
@@ -168,6 +177,9 @@ export function wireUiExtension(pi, env = {}) {
 		onSessionStart,
 		onSessionShutdown,
 		onSessionChange,
+		onUsageChange: (ctx) => {
+			if (isMainSession(ctx) && runtime?.station && runtime?.adapter) updateStationUsage(runtime.station, runtime.adapter);
+		},
 	});
 	wireCommands({
 		pi,

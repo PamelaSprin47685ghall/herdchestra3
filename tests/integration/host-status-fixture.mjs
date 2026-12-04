@@ -13,7 +13,7 @@ export class StatusMode {
 		};
 		this.ui = {
 			getToolsExpanded: () => this.toolOutputExpanded,
-			setWidget() { throw new Error("Unexpected status widget row"); },
+			setWidget: (key, lines) => { if (lines) this.lines.set(key, lines.join("\n")); else this.lines.delete(key); },
 		};
 	}
 

@@ -4,9 +4,25 @@
 // what `station.on*` and the bootstrap snapshot expect. Keeping them here means
 // the composition root only binds, and no frame shape is invented at a call site.
 
+export function updateStationUsage(station, adapter) {
+	const usage = adapter.usage();
+	const context = adapter.contextUsage();
+	station.onUsageUpdate?.({
+		tokens: {
+			input: usage?.input ?? 0,
+			output: usage?.output ?? 0,
+			cacheRead: usage?.cacheRead ?? 0,
+			cacheWrite: usage?.cacheWrite ?? 0,
+			total: usage?.totalTokens ?? 0,
+		},
+		cost: { total: usage?.cost ?? 0 },
+		context,
+	});
+}
+
 export async function hydrateStation(station, adapter, ctx) {
 	station.onSessionHydrate?.(adapter.sessionInfo(), adapter.branch());
-	station.onUsageUpdate?.(adapter.contextUsage() ?? adapter.usage());
+	updateStationUsage(station, adapter);
 	station.onMetaUpdate?.({
 		model: adapter.currentModel(),
 		thinkingLevel: adapter.thinkingLevel(),

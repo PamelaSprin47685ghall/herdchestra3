@@ -12,6 +12,7 @@ function safe(fn, fallback = undefined) {
 
 export function createSessionAdapter({ ctx, pi } = {}) {
 	const sessionManager = ctx?.sessionManager;
+	const branch = () => safe(() => sessionManager?.getBranchView?.() ?? sessionManager?.getBranch(), []);
 	return {
 		sessionInfo() {
 			return {
@@ -22,13 +23,28 @@ export function createSessionAdapter({ ctx, pi } = {}) {
 			};
 		},
 		branch() {
-			return safe(() => sessionManager?.getBranch(), []);
+			return branch();
 		},
 		entries() {
 			return safe(() => sessionManager?.getEntries(), []);
 		},
 		usage() {
-			return safe(() => sessionManager?.getUsageStatistics(), {});
+			const statistics = safe(() => sessionManager?.getUsageStatistics());
+			if (statistics) return statistics;
+			const total = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 };
+			const number = (value) => Number.isFinite(value) ? value : 0;
+			for (const entry of branch()) {
+				const usage = entry.type === "model_usage" ? entry.usage : entry.type === "message" && entry.message?.role === "assistant" ? entry.message.usage : null;
+				if (!usage) continue;
+				const { input, output, cacheRead, cacheWrite, totalTokens, cost } = usage;
+				total.input += number(input);
+				total.output += number(output);
+				total.cacheRead += number(cacheRead);
+				total.cacheWrite += number(cacheWrite);
+				total.totalTokens += Number.isFinite(totalTokens) ? totalTokens : number(input) + number(output) + number(cacheRead) + number(cacheWrite);
+				total.cost += number(cost?.total ?? cost);
+			}
+			return total;
 		},
 		models() {
 			return safe(() => ctx?.models?.list?.(), []);

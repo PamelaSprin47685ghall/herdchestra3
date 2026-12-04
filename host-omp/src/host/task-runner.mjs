@@ -54,7 +54,7 @@ export function createTaskRunner({
 	runSubprocessOverride = null,
 	runtime = pi?.pi,
 	extensionPath = MAIN_EXTENSION_PATH,
-	// Optional usage sink: ({ agentId, kind: "progress"|"result", tokens?, usage? }) => void.
+	// Each native invocation reports its own full usage, including follow-up turns.
 	onUsage = null,
 }) {
 	let launchSeq = 0;
@@ -94,6 +94,16 @@ export function createTaskRunner({
 		const { devops, agentId, artifactsDir, sessionFile } = sessionLayout({ spec, cwd, parentSessionFile });
 		const parentAgentId = rootCtx?.agent?.id ?? runtime?.MAIN_AGENT_ID;
 		const rootSessionId = rootCtx?.sessionManager?.getSessionId?.();
+		const manager = rootCtx?.sessionManager;
+		const owner = { manager, sessionId: rootSessionId, file: parentSessionFile };
+		const reportTurn = async (result) => {
+			const usage = resultUsage(result);
+			if (usage) {
+				try { await onUsage?.({ owner, agentId, usage }); }
+				catch (error) { record("task-runner", error, { phase: "usage-result", agentId }); }
+			}
+			return result;
+		};
 		let sessionResumed = false;
 		const runController = new AbortController();
 		let terminalTool;
@@ -261,11 +271,6 @@ export function createTaskRunner({
 						currentTool: progress?.currentTool ?? null,
 						tokens,
 					});
-					try {
-						onUsage?.({ agentId: spec.id, kind: "progress", tokens });
-					} catch (error) {
-						record("task-runner", error, { phase: "usage-progress" });
-					}
 				},
 				onToolResult(toolResult) {
 					const name = toolResult?.tool ?? toolResult?.toolName;
@@ -322,14 +327,14 @@ export function createTaskRunner({
 						if (devops) goal = await armGoal(registered.session, spec.resumePrompt);
 					}
 					runController.signal.throwIfAborted();
-					singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, signal: AbortSignal.any([runController.signal, resumeController.signal]), get message() {
+					singleResult = await reportTurn(await runtime.runSubagentFollowUpTurn({ ...shared, signal: AbortSignal.any([runController.signal, resumeController.signal]), get message() {
 						// OMP reads the message after reviving the session and replaying its start hooks.
 						runController.signal.throwIfAborted();
 						if (ompRegistry && !contractVerified) throw new Error("Task revival did not validate the saved contract.");
 						resumeController.signal.throwIfAborted();
 						followUpReady = true;
 						return spec.resumePrompt;
-					} });
+					} }));
 					sessionResumed = !resumeController.signal.aborted && (terminalCommitted || (singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted));
 				} catch (error) {
 					record("task-runner", error, { cardId: spec.cardId, phase: "revive" });
@@ -354,7 +359,7 @@ export function createTaskRunner({
 				await archiveSession(sessionFile);
 				runController.signal.throwIfAborted();
 				nativeStarted = true;
-				singleResult = await runner(subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, defaultModel, resolvedModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId }));
+				singleResult = await reportTurn(await runner(subprocessSpec({ shared, spec, cwd, rootCtx, parentModel, defaultModel, resolvedModel, extensions, rootSession, parentSessionFile, parentAgentId, rootSessionId })));
 			}
 
 			if (goalError) throw goalError;
@@ -362,10 +367,10 @@ export function createTaskRunner({
 			for (let n = 0; devops && goal && n < getMaxGoalNudges() && !terminalCommitted && !runController.signal.aborted && singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted; n++) {
 				const message = goal.buildContinuationPrompt() ?? "Continue the assigned card and depart using goal(complete), goal(pause), or goal(drop).";
 				if (typeof runtime?.runSubagentFollowUpTurn !== "function") throw new Error("OMP task goal continuation unavailable");
-				singleResult = await runtime.runSubagentFollowUpTurn({ ...shared, get message() {
+				singleResult = await reportTurn(await runtime.runSubagentFollowUpTurn({ ...shared, get message() {
 					runController.signal.throwIfAborted();
 					return message;
-				} });
+				} }));
 			}
 
 			if (devops && !terminalCommitted && !runController.signal.aborted && singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted) {
@@ -391,13 +396,6 @@ export function createTaskRunner({
 			}
 
 			const usage = resultUsage(singleResult);
-			if (usage) {
-				try {
-					onUsage?.({ agentId: spec.id, kind: "result", usage });
-				} catch (error) {
-					record("task-runner", error, { phase: "usage-result" });
-				}
-			}
 			const reportedModel = singleResult?.resolvedModel ?? singleResult?.model;
 			const model = typeof reportedModel === "string" && reportedModel ? reportedModel : undefined;
 			const contextWindow = optionalNumber(singleResult?.contextWindow);

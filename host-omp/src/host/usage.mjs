@@ -1,9 +1,5 @@
-// Usage accounting for the TUI status line.
-//
-// Pure helpers: deterministic, no I/O, no host access. The ledger holds
-// mutable totals per session key (WeakMap, so a dropped session releases its
-// totals). Cost is only ever read from the provider payload, never derived
-// from tokens and a rate; usageLine renders a neutral "$" symbol (provider currency is not known).
+// Provider usage normalization, native display, and root-session journal.
+const BOLD_DIGITS = [..."𝟬𝟭𝟮𝟯𝟰𝟱𝟲𝟳𝟴𝟵"];
 
 /** Coerce a token or cost value to a finite number; nil and junk are zero. */
 export function usageNumber(value) {
@@ -106,20 +102,10 @@ export function totalUsage(snapshots) {
 	return total;
 }
 
-/**
- * Neutral one-line rendering, e.g. `Tokens: 12.3k in (85.0% cached) -> 1.2k out | $0.123 | +4.0k task tok`.
- * `extraTokens` is tokens-only usage from subagents that reported no breakdown.
- * Returns "" when there is nothing to show.
- */
-export function usageLine(total, extraTokens = 0) {
-	const extra = usageNumber(extraTokens);
-	if (totalInput(total) + total.output + total.cost + extra <= 0) return "";
-	const parts = [
-		`Tokens: ${kFormat(totalInput(total))} in (${cacheRate(total).toFixed(1)}% cached) -> ${kFormat(total.output)} out`,
-	];
-	if (total.cost > 0) parts.push(`$${total.cost.toFixed(3)}`);
-	if (extra > 0) parts.push(`+${kFormat(extra)} task tok`);
-	return parts.join(" | ");
+export function usageLine(current, total) {
+	const bold = (value) => value.replace(/[0-9]/g, (digit) => BOLD_DIGITS[Number(digit)]);
+	const format = (value) => `${kFormat(totalInput(value))} × ${cacheRate(value).toFixed(1)}% → ${kFormat(value.output)} [¥${bold(value.cost.toFixed(3))}]`;
+	return `Δ: ${format(current)}; Σ: ${format(total)};`;
 }
 
 /** The usage payload of an assistant `message_end` event, or undefined. */
@@ -129,83 +115,40 @@ export function messageUsage(message) {
 	return message.usage && typeof message.usage === "object" ? message.usage : undefined;
 }
 
-/**
- * Per-session usage ledger. Full usage (message_end / result usage) and
- * tokens-only progress (out-of-process subagents) are kept apart so an agent that
- * reports both is never counted twice.
- */
-export function createUsageLedger() {
-	const sessions = new WeakMap();
-	const fallbackKey = {};
-
-	function stateOf(key) {
-		const k = key && typeof key === "object" ? key : fallbackKey;
-		let state = sessions.get(k);
-		if (!state) {
-			state = { total: zeroUsage(), full: new Set(), progress: new Map() };
-			sessions.set(k, state);
-		}
-		return state;
+export function readBranchUsage(manager) {
+	const total = zeroUsage();
+	let last = zeroUsage();
+	for (const entry of manager?.getBranchView?.() ?? manager?.getBranch?.() ?? []) {
+		const usage = entry.type === "model_usage" ? entry.usage : entry.type === "message" ? messageUsage(entry.message) : null;
+		if (!usage) continue;
+		last = usageSnapshot(usage);
+		accumulateUsage(total, last);
 	}
-
-	function addFull(key, agentId, usage) {
-		const state = stateOf(key);
-		accumulateUsage(state.total, usageSnapshot(usage));
-		if (agentId) state.full.add(agentId);
-	}
-
-	return Object.freeze({
-		/** Record one full usage payload. */
-		recordUsage: addFull,
-		/** Record a final result usage only when the agent never streamed message usage. */
-		recordResultUsage(key, agentId, usage) {
-			if (!usage || typeof usage !== "object") return false;
-			const state = stateOf(key);
-			if (agentId && state.full.has(agentId)) return false;
-			addFull(key, agentId, usage);
-			return true;
-		},
-		/** Record cumulative tokens-only progress for one subagent. */
-		recordProgressTokens(key, agentId, tokens) {
-			const n = usageNumber(tokens);
-			if (!agentId || n <= 0) return;
-			const state = stateOf(key);
-			state.progress.set(agentId, Math.max(state.progress.get(agentId) ?? 0, n));
-		},
-		/** Snapshot: full totals plus tokens-only sum for agents with no full usage. */
-		read(key) {
-			const state = stateOf(key);
-			let extraTokens = 0;
-			for (const [id, tokens] of state.progress) {
-				if (!state.full.has(id)) extraTokens += tokens;
-			}
-			return { total: { ...state.total }, extraTokens };
-		},
-	});
+	return { total, last };
 }
 
-const SHARED_KEY = Symbol.for("herdchestra3.usage-ledger.v1");
-
-/**
- * Process-wide ledger shared by the steward and in-process subagents (which
- * load their own extension instance). `key` is the steward sessionManager;
- * a new steward session starts a fresh ledger.
- */
-export function sharedUsage() {
-	let shared = globalThis[SHARED_KEY];
-	if (!shared) {
-		shared = { ledger: createUsageLedger(), key: null };
-		Object.defineProperty(globalThis, SHARED_KEY, { value: shared, enumerable: false, configurable: true });
+// A fresh monitor backs every OMP native invocation. Resume and goal nudges
+// deliver their own delta, not the previously persisted child transcript.
+export async function persistTaskUsage({ manager, sessionId, file }, agentId, usage) {
+	if (!manager?.appendModelUsage) return false;
+	let target = manager;
+	if (manager.getSessionId() !== sessionId) {
+		if (!file) return false;
+		target = await manager.constructor.open(file, undefined, undefined, { throwIfMissing: true, suppressBreadcrumb: true });
 	}
-	return shared;
-}
-
-/** Bind the ledger to a steward session; a different session gets a fresh ledger. */
-export function bindUsageSession(sessionKey) {
-	const shared = sharedUsage();
-	if (sessionKey && shared.key !== sessionKey) {
-		shared.ledger = createUsageLedger();
-		shared.key = sessionKey;
+	try {
+		const owner = { sessionId, parentId: target.getLeafId() };
+		const snapshot = usageSnapshot(usage);
+		const payload = {
+			kind: "subagent",
+			agentId,
+			usage: { ...usage, ...snapshot, totalTokens: usage.totalTokens ?? totalInput(snapshot) + snapshot.output,
+				cost: { ...(typeof usage.cost === "object" ? usage.cost : {}), total: snapshot.cost } },
+		};
+		if (!target.appendModelUsage(payload, owner)) return false;
+		target.flushSync?.();
+		return true;
+	} finally {
+		if (target !== manager) await target.close();
 	}
-	return shared;
 }

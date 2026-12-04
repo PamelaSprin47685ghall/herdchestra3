@@ -13,11 +13,26 @@ import { wireExtension } from "../../host-omp/src/activation/index.mjs";
 import { resetProcessRegistry } from "../../host-omp/src/host/process-registry.mjs";
 import { createKanbanStorage } from "../../host-omp/src/host/storage.mjs";
 import { wireUiExtension } from "../../host-omp-ui/src/activation/index.mjs";
+import { createSessionAdapter } from "../../host-omp-ui/src/host/session-adapter.mjs";
+import { updateStationUsage } from "../../host-omp-ui/src/host/session-snapshot.mjs";
 import { createKanbanObserver } from "../../host-omp-ui/src/host/kanban-watcher.mjs";
 import { createHostTickets } from "../../host-omp-ui/src/host/tickets/host-tickets.mjs";
 import { buildBridgeCapabilities } from "../../host-omp-ui/src/activation/tickets.mjs";
 import { createUiBridgeStation } from "../../host-omp-ui/src/station/ui-bridge-station.mjs";
 import { createInitialWebState, reduceWebState } from "../../host-omp-ui/web/src/protocol/store.ts";
+
+test("Web usage keeps branch-backed worker spend separate from context", () => {
+	const entries = [
+		{ type: "message", message: { role: "assistant", usage: { input: 10, output: 5 } } },
+		{ type: "model_usage", usage: { input: 20, cacheRead: 10, cacheWrite: 5, cost: { total: 0.125 } } },
+		{ type: "custom", tokens: 9000 },
+	];
+	const context = { tokens: 300, percent: 3 };
+	const adapter = createSessionAdapter({ ctx: { sessionManager: { getBranch: () => entries }, getContextUsage: () => context } });
+	const station = createUiBridgeStation();
+	updateStationUsage(station, adapter);
+	expect(station.snapshot().usage).toEqual({ tokens: { input: 30, output: 5, cacheRead: 10, cacheWrite: 5, total: 50 }, cost: { total: 0.125 }, context });
+});
 
 const tempDirs = [];
 

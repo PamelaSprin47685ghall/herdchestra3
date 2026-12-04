@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.4.1 - 2026-12-04
+
+- Replicate the herdchestra-lite2 token statistics display 1:1: the native TUI now shows per-turn delta and session-total token counts in an always-visible widget above the editor, and the web UI shows live usage statistics in the top header.
+- Fix token statistics silently disappearing: persist per-subsession usage increments via OMP 19.4.2 `model_usage`, isolate counters when switching sessions, and stop hiding the web usage container entirely on narrow screens.
+
 ## 3.4.0 - 2026-12-04
 
 - Remove the per-turn generation cap so long-horizon card chains are no longer truncated by generation count.

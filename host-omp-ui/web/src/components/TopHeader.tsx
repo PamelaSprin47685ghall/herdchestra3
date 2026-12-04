@@ -152,11 +152,11 @@ export function TopHeader({
 
       <Tooltip>
         <TooltipTrigger asChild>
-          <div className="hidden cursor-default items-center gap-2 sm:flex">
-            <span className="text-muted-foreground shrink-0 text-[10px]">
+          <div className="flex shrink-0 cursor-default items-center gap-2" tabIndex={0}>
+            <span className="text-muted-foreground hidden shrink-0 text-[10px] md:inline">
               上下文
             </span>
-            <div className="bg-muted relative h-4 w-24 overflow-hidden rounded-full md:w-28">
+            <div className="bg-muted relative h-4 w-10 overflow-hidden rounded-full sm:w-24 md:w-28">
               <div
                 className={`h-full rounded-full transition-all ${
                   usage.percent > 85

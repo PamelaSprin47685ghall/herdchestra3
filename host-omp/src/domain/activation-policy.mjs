@@ -172,11 +172,6 @@ export function shouldObserveUsage(stopReason) {
 	return stopReason !== "aborted" && stopReason !== "error";
 }
 
-/** Subscriber identity recorded for full provider usage. */
-export function usageSubscriberId(identity, ctx) {
-	return identity.subscriberId ?? ctx?.agent?.id ?? ctx?.agentId ?? null;
-}
-
 const CORRUPT_BOARD_CODES = new Set(["INVALID_JSON", "INVALID_BOARD", "UNSUPPORTED_VERSION"]);
 
 /** Corrupt bytes must be quarantined before the first persist overwrites them. */

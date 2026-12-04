@@ -24,7 +24,6 @@ import {
 	shouldRestoreBoard,
 	softPauseMessage,
 	stewardStartResponse,
-	usageSubscriberId,
 	wakeCapability,
 } from "../domain/activation-policy.mjs";
 import { readDevOpsChronicle } from "../host/chronicle-reader.mjs";
@@ -39,7 +38,7 @@ import { createKanbanStorage } from "../host/storage.mjs";
 import { createTaskRunner, hasRunSubprocess } from "../host/task-runner.mjs";
 import { installToolGate } from "../host/tool-gate.mjs";
 import { installUserAbortCapture } from "../host/user-abort.mjs";
-import { bindUsageSession, messageUsage, sharedUsage } from "../host/usage.mjs";
+import { messageUsage, persistTaskUsage, readBranchUsage } from "../host/usage.mjs";
 import { wireHostDiagnosis } from "./diagnosis.mjs";
 
 
@@ -49,7 +48,7 @@ const externalWorker = Object.freeze({ role: "external" });
 export function wireExtension(pi, env = process.env, options = {}) {
 	const registry = options.registry ?? getProcessRegistry();
 	const writeQueue = registry.writeQueue();
-	const statusWidget = createStatusWidget({ loadOmp: options.loadOmp });
+	const statusWidget = createStatusWidget();
 
 	let rootCtx = null;
 	let storage = null;
@@ -83,6 +82,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	};
 
 	const runHold = createRunHold({ getRootContext });
+	let usageWrites = Promise.resolve();
 	const eventBridge = createKanbanEventBridge(pi, () => engine?.station ?? null);
 	const resolveDefaultModel = () => defaultModelEnv(env) ?? (rootCtx?.model ? `${rootCtx.model.provider}/${rootCtx.model.id}` : null);
 	const taskRunner = createTaskRunner({
@@ -93,11 +93,16 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		getMaxGoalNudges: () => engine.station.snapshot().limits.maxNudges,
 		runSubprocessOverride: options.runSubprocess ?? null,
 		extensionPath: options.extensionPath,
-		onUsage(event) {
-			const { ledger } = sharedUsage();
-			if (event.kind === "progress") ledger.recordProgressTokens(null, event.agentId, event.tokens);
-			else ledger.recordResultUsage(null, event.agentId, event.usage);
-			statusWidget.updateUsage(ledger.read(null));
+		async onUsage({ owner, agentId, usage }) {
+			// Serialize off-screen writes so independent managers cannot open the same
+			// transcript at the same time. Recheck ownership inside the queue.
+			const pending = usageWrites.then(() => persistTaskUsage(owner, agentId, usage));
+			usageWrites = pending.catch(() => {});
+			if (!await pending) return;
+			if (rootCtx?.sessionManager?.getSessionId?.() === owner.sessionId) {
+				statusWidget.updateUsage(readBranchUsage(rootCtx.sessionManager));
+			}
+			pi.events?.emit?.("session:usage-changed", { sessionId: owner.sessionId });
 		},
 	});
 
@@ -265,7 +270,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 				}
 				await storage.publishPeer(liveEngine.station.serializedBoard());
 			}
-			statusWidget.updateUsage(bindUsageSession(ctx?.sessionManager ?? null).ledger.read(null));
+			statusWidget.updateUsage(readBranchUsage(ctx?.sessionManager));
 			statusWidget.update(liveEngine.station.snapshot());
 			eventBridge.publish(liveEngine.station.snapshot());
 		}
@@ -276,10 +281,18 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		const session = registerSession(ctx, liveEngine);
 		if (session) liveEngine.markNeedsFullResync(session.subscriberId);
 	};
-	pi.on("session_compact", resyncSession);
-	pi.on("session_switch", resyncSession);
+	const refreshSession = (event, ctx) => {
+		resyncSession(event, ctx);
+		if (roleOf(ctx).role === "steward") {
+			rootCtx = ctx;
+			statusWidget.updateUsage(readBranchUsage(ctx.sessionManager));
+			return statusWidget.attach(ctx);
+		}
+	};
+	pi.on("session_compact", refreshSession);
+	pi.on("session_switch", refreshSession);
 	for (const event of ["session_branch", "session_clear"]) {
-		try { pi.on(event, resyncSession); } catch { /* Optional host event. */ }
+		try { pi.on(event, refreshSession); } catch { /* Optional host event. */ }
 	}
 
 	pi.on("tool_execution_end", (event, ctx) => {
@@ -287,17 +300,20 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	});
 
 	pi.on("message_end", (event, ctx) => {
-		// Usage can arrive from any context (hasUI:false subagents included); the
-		// widget repaints through the stored steward UI context.
 		const usage = messageUsage(event?.message);
 		if (!usage) return undefined;
 		const identity = roleOf(ctx);
 		if (shouldObserveUsage(event.message.stopReason)) identity.onUsage?.(usage);
-		const { ledger } = sharedUsage();
-		ledger.recordUsage(null, usageSubscriberId(identity, ctx), usage);
-		statusWidget.updateUsage(ledger.read(null));
+		if (identity.role === "steward") statusWidget.updateUsage(readBranchUsage(ctx.sessionManager));
 		return undefined;
 	});
+
+	const refreshCommittedUsage = (_event, ctx) => {
+		if (roleOf(ctx).role === "steward") statusWidget.updateUsage(readBranchUsage(ctx.sessionManager));
+	};
+	// OMP can emit message_end before appending the message to the journal.
+	pi.on("turn_end", refreshCommittedUsage);
+	pi.on("agent_end", refreshCommittedUsage);
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (!guardStage(ctx)) return undefined;
@@ -366,6 +382,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		runHold.release();
 		eventBridge.detach();
 		statusWidget.clear();
+		rootCtx = null;
 		await storage?.closePeer();
 		if (engine && registry.peekEngine(engineCwd) === engine) registry.clearEngine(engineCwd);
 		engine = null;

@@ -27,6 +27,7 @@ const event = (station, method, payload) => station[method]?.(payload);
 
 const EVENT_MAP = {
 	agent_start: (payload, _ctx, station) => event(station, "onAgentEvent", payload),
+	turn_end: () => undefined,
 	agent_end: (payload, _ctx, station) => event(station, "onAgentEvent", payload),
 	message_start: (payload, _ctx, station) => event(station, "onAgentEvent", payload),
 	message_update: (payload, _ctx, station) => event(station, "onAgentEvent", payload),
@@ -57,7 +58,7 @@ const EVENT_MAP = {
 };
 
 // Switching or branching a session changes what the browser should see.
-const SESSION_CHANGED = new Set(["session_switch", "session_branch"]);
+const SESSION_CHANGED = new Set(["session_switch", "session_branch", "session_clear"]);
 
 export function wireHooks({
 	pi,
@@ -66,6 +67,7 @@ export function wireHooks({
 	onSessionStart,
 	onSessionShutdown,
 	onSessionChange,
+	onUsageChange,
 } = {}) {
 	const guard = (name, handler) => async (...args) => {
 		try {
@@ -86,6 +88,7 @@ export function wireHooks({
 				const station = getStation?.();
 				if (!station) return undefined;
 				const result = forward(payload, ctx, station);
+				if (name === "message_end" || name === "turn_end" || name === "agent_end") onUsageChange?.(ctx);
 				if (SESSION_CHANGED.has(name)) onSessionChange?.(ctx);
 				return result;
 			}),

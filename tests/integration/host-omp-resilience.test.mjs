@@ -147,23 +147,23 @@ describe("corrupt board quarantine", () => {
 });
 
 describe("message_end usage routing", () => {
-	test("usage from a headless child updates the native status bar", async () => {
+	test("committed root usage updates the native widget and switching resets it", async () => {
 		const cwd = tmp();
 		const host = pi({ sendUserMessage() {} });
 		wireExtension(host, {}, { cwd, loadOmp, runSubprocess: async () => ({}) });
 		const mode = new StatusMode();
-		const uiCtx = { cwd, hasUI: true, sessionManager: {}, agent: { id: "main" }, ui: mode.ui, session: { goalRuntime: { buildContinuationPrompt() {} } } };
+		let branch = [];
+		const uiCtx = { cwd, hasUI: true, sessionManager: { getBranch: () => branch }, agent: { id: "main" }, ui: mode.ui, session: { goalRuntime: { buildContinuationPrompt() {} } } };
 		await host.emit("session_start", {}, uiCtx);
-		await host.emit(
-			"message_end",
-			{ message: { role: "assistant", usage: { input: 2000, output: 500, cacheRead: 800, cost: { total: 0.25 } } } },
-			{ cwd, hasUI: false, agent: { id: "child" } },
-		);
-		expect(mode.preview.leftSegments).toEqual(["model", "path", "status"]);
-		const line = mode.lines.get("herd3-kanban");
-		for (const value of ["Kanban", "Tokens: 2.8k in", "28.6% cached", "$0.250"]) expect(line).toContain(value);
+		const message = { role: "assistant", usage: { input: 2000, output: 500, cacheRead: 800, cost: { total: 0.25 } } };
+		branch.push({ type: "message", message });
+		await host.emit("message_end", { message }, uiCtx);
+		const line = mode.lines.get("herd");
+		for (const value of ["Kanban", "Δ: 2.8k", "28.6%", "¥𝟬.𝟮𝟱𝟬"]) expect(line).toContain(value);
+		branch = [];
+		await host.emit("session_switch", {}, uiCtx);
+		expect(mode.lines.get("herd")).toContain("Σ: 0.0k");
 		await host.emit("session_shutdown", {}, uiCtx);
 		expect(mode.lines.size).toBe(0);
-		expect(mode.preview).toBeUndefined();
 	});
 });

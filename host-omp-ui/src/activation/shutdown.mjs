@@ -48,6 +48,7 @@ export async function shutdownRuntime(current, { deadlineMs = 2000, onClear = nu
 	await settleBoot(current.bootPromise, deadlineMs);
 	current.station?.flushDeltas?.();
 	onClear?.(current);
+	disposeQuietly("unsubscribe-usage", () => current.unsubscribeUsage?.());
 	disposeQuietly("unsubscribe-capture", () => current.unsubscribeCapture?.());
 	disposeQuietly("capture-hub-dispose", () => current.captureHub?.dispose?.());
 	disposeQuietly("editor-binding-dispose", () => current.editorBinding?.dispose?.());

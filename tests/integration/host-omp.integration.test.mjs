@@ -1219,7 +1219,7 @@ describe("host-omp integration", () => {
 			],
 		});
 		expect(wired.engine.station.runningCount()).toBe(1);
-		expect(rootCtx.mode.lines.get("herd3-kanban")).toContain("Run:1");
+		expect(rootCtx.mode.lines.get("herd")).toContain("Run:1");
 		await untilStageReady(() => startedInChild);
 
 		// Native Esc triggers ctx.abort() -> hard stop!
