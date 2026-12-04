@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.5.0 - 2026-12-04
+
+- Remove the 3-concurrency limit: running cards are now unbounded across the scheduler, activation policy, and card FSM, with legacy `board.json` entries (including partial `limitsOverride`) migrated off `maxConcurrent: 3`.
+- Render unbounded slot counts in the Kanban board UI and status displays, and add property/integration regression tests for the removal.
+
 ## 3.4.1 - 2026-12-04
 
 - Replicate the herdchestra-lite2 token statistics display 1:1: the native TUI now shows per-turn delta and session-total token counts in an always-visible widget above the editor, and the web UI shows live usage statistics in the top header.
