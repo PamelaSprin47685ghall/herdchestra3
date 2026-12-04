@@ -1,5 +1,10 @@
 # Changelog
 
+## 3.6.0 - 2026-12-04
+
+- Remove default caps on `maxCards`, `maxRevisions`, `maxNudges`, and `maxResurrections`: card FSM, board codec, activation policy, and task runner (including `getMaxGoalNudges`) now default to unbounded, with per-field migration of legacy `board.json` entries off their old numeric caps.
+- Render unbounded counts in the Kanban board UI, triage prompts, and status displays, and update AGENTS.md plus property/integration/unit regression tests for the removal.
+
 ## 3.5.1 - 2026-12-04
 
 - Fix the cross-directory session resume numbering defect: engine, board storage, and K/T high-water counters now bind to the session's canonical project cwd instead of the process launch directory, ending K/T renumbering conflicts when omp is restarted in a different directory.
