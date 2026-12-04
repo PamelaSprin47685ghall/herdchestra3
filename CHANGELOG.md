@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.5.1 - 2026-12-04
+
+- Fix the cross-directory session resume numbering defect: engine, board storage, and K/T high-water counters now bind to the session's canonical project cwd instead of the process launch directory, ending K/T renumbering conflicts when omp is restarted in a different directory.
+- Preserve numbering high-water marks when restoring damaged boards, tolerate restore edge cases (holes, on-disk residue), and close the async cross-cwd binding race in host activation and the UI kanban watcher/session adapter.
+- Add cross-directory restore integration regression tests and extend host-omp-ui kanban tests.
+
 ## 3.5.0 - 2026-12-04
 
 - Remove the 3-concurrency limit: running cards are now unbounded across the scheduler, activation policy, and card FSM, with legacy `board.json` entries (including partial `limitsOverride`) migrated off `maxConcurrent: 3`.
