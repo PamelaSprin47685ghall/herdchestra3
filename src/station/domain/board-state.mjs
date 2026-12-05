@@ -542,7 +542,7 @@ function validateWorkerTodosBatch(state, rawTodos, { excludeWorkerId = null } = 
 			);
 		}
 	}
-	return ok({ ids: parsed.ids, closureNodes: closure.nodes });
+	return ok({ ids: parsed.ids });
 }
 
 export function dispatchWorker(state, { todos, model = null, ownerId = null, now }) {
@@ -576,7 +576,7 @@ export function dispatchWorker(state, { todos, model = null, ownerId = null, now
 			wakeNudgeStreak: 0,
 		},
 	};
-	return ok({ worker: cloneWorker(worker), closureNodes: validated.closureNodes, nextState });
+	return ok({ worker: cloneWorker(worker), nextState });
 }
 
 export function resurrectWorker(state, { id, todos, model = undefined, hasSlot = false, now }) {

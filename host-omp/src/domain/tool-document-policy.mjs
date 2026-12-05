@@ -39,17 +39,15 @@ export function isTodoPath(value) {
 
 export function documentDescription(role, name) {
 	if (!FILE_TOOLS.has(name)) return undefined;
-	const shared =
-		"todo:// is the shared whiteboard (no directory listing; YAML is read-only): read todo://T-001 for YAML or todo://T-001/value for raw field text; create Todos via todo://new:<slug>/key + /value.";
 	if (name === "read") {
 		return role === "steward"
-			? `Steward reads only known todo:// paths. ${shared}`
-			: `Read repository files or known todo:// paths. ${shared}`;
+			? "Steward reads only known todo:// paths (listing forbidden)."
+			: "Read repository files or known todo:// paths.";
 	}
 	if (role === "steward") {
-		return "Steward writes/edits only concrete todo:// field paths (/key, /value, /depend, /status, /note); YAML whole-item paths are read-only.";
+		return "Steward writes/edits only concrete todo:// field paths (/key, /value, /depend, /status, /note).";
 	}
-	return "Write/edit ordinary repository files, or create deduced Todos on todo://new:<slug>/{key,value,depend,note} (Todo /status is Steward-only).";
+	return "Write/edit repository files; on todo:// write todo://new:<slug>/{key,value,depend,note} or T-xxx/note.";
 }
 
 export function pathTargets(name, params, mode) {

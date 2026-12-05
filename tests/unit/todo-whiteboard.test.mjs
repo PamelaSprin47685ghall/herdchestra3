@@ -5,6 +5,18 @@ import { describe, expect, test } from "bun:test";
 import { createEngine } from "../../src/index.mjs";
 
 describe("todo:// virtual whiteboard rules", () => {
+	test("resync baseline keeps current counts and entities without legacy count aliases", () => {
+		const { station } = createEngine();
+		station.recordUserFact("Implement feature");
+		station.subscribe("steward", "*");
+		station.markNeedsFullResync("steward");
+		const { baseline } = station.drainDeltas("steward");
+		expect(baseline).toContain("factsOpen: 1");
+		expect(baseline).toContain("F-001:");
+		expect(baseline).toContain("Implement feature");
+		expect(baseline).not.toMatch(/^  (triage|todo|inProgress|inReview|done|blocked):/m);
+	});
+
 	test("forbids directory listing (`todo://`, `todo://index`, trailing slash) and unknown IDs", () => {
 		const { station } = createEngine();
 		for (const bad of ["todo://", "todo:///", "todo://index", "todo://T-001/", "todo://T-999"]) {

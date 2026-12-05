@@ -12,7 +12,7 @@ export function createToolCatalog({ station, host }) {
 		label: "Todo Dispatch",
 		loadMode: "essential",
 		description:
-			"Steward: dispatch 1..N ready Todo IDs (e.g. ['T-001', 'T-002']) into a new Worker slot (W-xxx). Zero free-text instructions allowed — the Worker receives the full YAML transitive closure of `todos`. Pass `model` explicitly per model policy.",
+			"Steward: dispatch ready Todo IDs into a new Worker slot (W-xxx), which receives their YAML transitive closure — free-text instructions are impossible. Pass `model` explicitly per model policy.",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -22,7 +22,7 @@ export function createToolCatalog({ station, host }) {
 					type: "array",
 					minItems: 1,
 					items: { type: "string" },
-					description: "Array of entity IDs (must include >= 1 ready T-xxx) whose transitive closure is delivered to the Worker.",
+					description: "Entity IDs; must include >= 1 ready T-xxx.",
 				},
 				model: {
 					type: "string",
@@ -47,7 +47,7 @@ export function createToolCatalog({ station, host }) {
 		label: "Todo Resurrect",
 		loadMode: "essential",
 		description:
-			"Steward: resume a Worker slot (W-xxx) with an updated `todos` ID array, reusing its warm session prefix and delivering only the incremental closure delta. Zero free-text instructions allowed.",
+			"Steward: resume a Worker slot (W-xxx) with an updated `todos` ID array; the warm session prefix is reused and only the incremental closure delta is delivered.",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -61,7 +61,7 @@ export function createToolCatalog({ station, host }) {
 					type: "array",
 					minItems: 1,
 					items: { type: "string" },
-					description: "Updated array of entity IDs (must include >= 1 T-xxx) whose closure delta is delivered.",
+					description: "Updated entity IDs; must include >= 1 T-xxx.",
 				},
 				model: {
 					type: "string",
@@ -144,7 +144,7 @@ export function createToolCatalog({ station, host }) {
 					type: "array",
 					minItems: 1,
 					items: { type: "string" },
-					description: "Associated entity IDs (e.g. ['T-001']) whose transitive closure frames this Assumption.",
+					description: "Associated entity IDs framing this Assumption (e.g. ['T-001']).",
 				},
 				body: {
 					type: "string",

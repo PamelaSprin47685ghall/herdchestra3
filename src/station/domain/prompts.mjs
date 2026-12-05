@@ -8,14 +8,9 @@
 import { computeClosure } from "./todo-dag.mjs";
 import { renderClosureYaml, renderYamlView } from "./yaml-view.mjs";
 
-const CHINESE_RULE = "### Language\n\n强制以简体中文思考，尤其要以简体中文词开头。强制简体中文回答用户。";
 export const CHINESE_REMINDER = "# System Requirement: 强制以简体中文思考，以简体中文词开头，简体中文回答。";
 
-export function withChinese(text, enabled = true) {
-	return enabled ? `${text}\n\n${CHINESE_RULE}` : text;
-}
-
-export function formatBoardBrief(summary) {
+export function formatBoardBrief(summary, scope = "steward") {
 	if (!summary) return "Whiteboard: empty";
 	const c = summary.counts;
 	const flags = [
@@ -25,11 +20,13 @@ export function formatBoardBrief(summary) {
 		.filter(Boolean)
 		.join(" ");
 	const parts = [
-		`F:${c.factsOpen}/${c.facts}`,
 		`T(ready:${c.todosReady} wait:${c.todosBlockedOnDep} run:${c.todosInWorker} done:${c.todosDone} blk:${c.todosBlocked})`,
-		`A(open:${c.assumptionsOpen}/${c.assumptions})`,
 		`W(run:${c.workersRunning} q:${c.workersQueued})`,
 	];
+	if (scope !== "worker") {
+		parts.unshift(`F:${c.factsOpen}/${c.facts}`);
+		parts.push(`A(open:${c.assumptionsOpen}/${c.assumptions})`);
+	}
 	return `Whiteboard [${parts.join(" | ")}]${flags ? ` ${flags}` : ""}`;
 }
 
@@ -71,12 +68,11 @@ export function buildStewardWakePrompt(state, { assumptions = [], frontierIds = 
 				{
 					uncoveredChars: coverage.totalNonWs - coverage.coveredNonWs,
 					uncoveredSnippets: coverage.uncoveredSnippets,
-					fullValue: fact.value,
 				},
 			]),
 		);
 		sections.push(
-			"### Uncovered User Facts (100% non-whitespace verbatim `/key` coverage required)\n" +
+			"### Uncovered User Facts\nRead `todo://F-xxx/value` for exact text beyond the snippets.\n" +
 				renderYamlView(covView),
 		);
 	}
@@ -99,38 +95,26 @@ export function buildStewardWakePrompt(state, { assumptions = [], frontierIds = 
 	}
 
 	sections.push(
-		"Inspect evidence critically: write `todo://T-xxx/status` = `done` when verified, derive or `todo_dispatch` / `todo_resurrect` ready Todos (call `todo_ack` only when dismissing a standalone `A-xxx` with no Todo/dispatch action), or answer the user once all Facts & Todos are `done`.",
+		"Write `todo://T-xxx/status` = `done` only for verified evidence, derive or `todo_dispatch` / `todo_resurrect` ready Todos, and answer the user once all Facts & Todos are `done`.",
 	);
 	return sections.join("\n\n");
 }
 
 export function buildWorkerPrompt(worker, closureYaml, summary) {
-	const targetTodos = worker.todos.filter((id) => id.startsWith("T-"));
 	return [
-		`You are Herdchestra 3 Worker **${worker.id}** executing assigned Todos: **${targetTodos.join(", ")}**.`,
-		"",
-		"## Operating Contract",
-		"- Zero-paraphrase execution: the YAML closure below gives the exact upstream user Facts (`F-xxx`), Assumptions (`A-xxx`), and Todo contracts (`T-xxx` `key` + `value` acceptance criteria).",
-		"- Drive the critical path end-to-end: inspect code, implement changes cleanly, and run focused verification against every assigned Todo's `/value` criterion.",
-		"- Shared whiteboard (`todo://`):",
-		"  * No directory listing (`todo://` is forbidden); read only IDs you know.",
-		"  * Need deduced sub-steps or ready-now parallel infrastructure? Create derived Todos on the shared whiteboard via `write(\"todo://new:<slug>/key\", \"T-001\")` + `write(\"todo://new:<slug>/value\", \"...\")` (+ optional `/depend`). Ready items automatically notify Steward.",
-		"  * Workers CANNOT write `/status` (`done` belongs exclusively to Steward).",
-		"- Do NOT write prose summary files. Finish as a standard task: put concrete verification evidence, findings, or blockers directly in your final response and end your turn (automatically recorded as `todo://A-xxx`). Use `todo_side({ todos: [...], body: \"...\" })` only for mid-run findings while continuing further work; never duplicate `todo_side` content in your final response.",
+		`You are Herdchestra 3 Worker **${worker.id}** executing the assigned Todos below; your system prompt carries the full operating contract.`,
 		"",
 		`## Assigned Target IDs\n${renderYamlView(worker.todos)}`,
 		"",
 		`## Transitive Closure (YAML)\n${closureYaml}`,
 		"",
-		`## Board Brief\n${formatBoardBrief(summary)}`,
+		`## Board Brief\n${formatBoardBrief(summary, "worker")}`,
 	].join("\n");
 }
 
 export function buildWorkerResumePrompt(worker, changedClosureYaml) {
-	const targetTodos = worker.todos.filter((id) => id.startsWith("T-"));
 	const parts = [
-		`Resume Worker **${worker.id}** on assigned Todos: **${targetTodos.join(", ")}**.`,
-		"Finish as a standard task with concrete verification evidence or blocker details in your final response (recorded automatically as `todo://A-xxx`); use `todo_side({ todos, body })` only for mid-run findings while continuing work.",
+		`Resume Worker **${worker.id}** on the assigned Todos below.`,
 		`## Assigned Target IDs\n${renderYamlView(worker.todos)}`,
 	];
 	if (changedClosureYaml) {

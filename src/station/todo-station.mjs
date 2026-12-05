@@ -42,7 +42,7 @@ import {
 	parseEntityId,
 	trimOrNull,
 } from "./domain/primitives.mjs";
-import { buildStewardSystemPrompt, buildStewardWakePrompt, CHINESE_REMINDER, withChinese } from "./domain/prompts.mjs";
+import { buildStewardSystemPrompt, buildStewardWakePrompt, CHINESE_REMINDER } from "./domain/prompts.mjs";
 import { commitWorkerDispatches, selectWorkerDispatches } from "./domain/scheduler.mjs";
 import {
 	claimWakeSignals,
@@ -219,7 +219,7 @@ export class TodoStation {
 		const defaultModel = this.#resolveDefaultModel();
 		const slots = committed.launches.map((launch) => {
 			const controller = new AbortController();
-			const spec = planWorkerSpec(launch, committed.nextState, summary, controller.signal, committed.nextState.chinese, defaultModel);
+			const spec = planWorkerSpec(launch, committed.nextState, summary, controller.signal, defaultModel);
 			return { launch, controller, spec };
 		});
 		return { nextState: committed.nextState, slots, workerSpecs: slots.map(({ spec }) => spec) };
@@ -395,7 +395,7 @@ export class TodoStation {
 	}
 
 	stewardSystemPrompt() {
-		return withChinese(buildStewardSystemPrompt(), this.#state.chinese);
+		return buildStewardSystemPrompt();
 	}
 
 	chineseReminder() {
@@ -957,9 +957,6 @@ export class TodoStation {
 		const dispatch = this.#planReadyWorkers(res.nextState, now);
 		const { workerSpecs } = dispatch;
 		this.#commitWorkerPlan(dispatch);
-		const closurePreview = Object.fromEntries(
-			res.closureNodes.map((n) => [n.id, projectEntityForYaml(n.entity, this.#state)]),
-		);
 		this.#tailDispatch({
 			persist: true,
 			publish: true,
@@ -968,7 +965,6 @@ export class TodoStation {
 		return ok({
 			worker: res.worker,
 			dispatched: workerSpecs.map((s) => s.workerId),
-			closurePreview,
 		});
 	}
 

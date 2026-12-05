@@ -117,6 +117,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		pi,
 		registry,
 		getRootContext,
+		getMcpManager: options.getMcpManager,
 		getDefaultModel: resolveDefaultModel,
 		getBoardCwd: (cwd) => cwd ?? engineCwd,
 		runSubprocessOverride: options.runSubprocess ?? null,
@@ -454,12 +455,14 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		const live = registerSession(ctx, liveEngine);
 		if (!live) return undefined;
 		const { role, subscriberId } = live;
+		// OMP discards hook output during revival replay; the actual follow-up has its own hook.
+		if (role === "worker" && event?.reason === "revive") return undefined;
 		const retryContext = buildRetryContext(event);
 		const message = await registry.drainSession(liveEngine, subscriberId, retryContext);
 		if (!guardStage(ctx) || (role !== "steward" && roleOf(ctx) !== identity)) return undefined;
 		if (role !== "steward") {
 			const workerMessage = addChineseReminder(message, liveEngine.station.chineseReminder());
-			return !identity.resuming && workerMessage ? { message: workerMessage } : undefined;
+			return workerMessage ? { message: workerMessage } : undefined;
 		}
 		rootCtx = ctx;
 		if (ctx?.sessionManager && typeof ctx.sessionManager === "object") {

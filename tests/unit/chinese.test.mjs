@@ -9,10 +9,9 @@ describe("chinese policy", () => {
 		const engine = createEngine();
 		const station = engine.station;
 		expect(station.snapshot().chinese).toBe(true);
-		expect(engine.stewardSystemPrompt).toContain("简体中文");
+		expect(engine.stewardSystemPrompt).not.toContain("简体中文");
 		expect(addChineseReminder(undefined, station.chineseReminder()).content).toContain("简体中文");
 		expect(station.chineseCommand("chinese off").chinese).toBe(false);
-		expect(engine.stewardSystemPrompt).not.toContain("简体中文");
 		expect(addChineseReminder(undefined, station.chineseReminder())).toBeUndefined();
 		expect(station.chineseCommand("off").chinese).toBe(false);
 		expect(station.chineseCommand("nonsense").ok).toBe(false);
@@ -38,19 +37,17 @@ describe("chinese policy", () => {
 		expect(() => chineseEnv({ HERD_CHINESE: "invalid" })).toThrow();
 	});
 
-	test("worker fresh and resume prompts follow chinese policy", () => {
+	test("worker fresh and resume prompts leave Chinese enforcement to the host hook", () => {
 		const state = {
 			facts: [{ id: "F-001", value: "Test input", createdAt: 1 }],
 			todos: [{ id: "T-001", kind: "root", sourceFactId: "F-001", key: "Test input", value: "Accept", dependAll: [], status: "pending" }],
 			assumptions: [],
 			workers: [],
 		};
-		for (const enabled of [true, false]) {
-			const worker = { id: "W-001", todos: ["T-001"], sessionRef: { agentId: "W-001-worker" }, contextManifest: {} };
-			const launch = { worker, epoch: 1, pendingResume: { kind: "resurrection" } };
-			const spec = planWorkerSpec(launch, state, null, null, enabled);
-			expect(spec.prompt.includes("简体中文")).toBe(enabled);
-			expect(spec.resumePrompt.includes("简体中文")).toBe(enabled);
-		}
+		const worker = { id: "W-001", todos: ["T-001"], sessionRef: { agentId: "W-001-worker" }, contextManifest: {} };
+		const launch = { worker, epoch: 1, pendingResume: { kind: "resurrection" } };
+		const spec = planWorkerSpec(launch, state, null, null);
+		expect(spec.prompt).not.toContain("简体中文");
+		expect(spec.resumePrompt).not.toContain("简体中文");
 	});
 });

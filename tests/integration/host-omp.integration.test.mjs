@@ -149,6 +149,40 @@ function createJournalManager(cwd) {
 }
 
 describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
+	test("injects Chinese once at Steward and Worker start, including the resumed assignment but not revival replay", async () => {
+		const cwd = makeTempDir();
+		const pi = createFakePi();
+		const wired = wireExtension(pi, {}, { cwd, loadOmp: async () => ({}) });
+		const rootCtx = { cwd, hasUI: false, sessionManager: createJournalManager(cwd).manager };
+		const workerId = "W-001-worker";
+		const workerCtx = { cwd, agent: { id: workerId } };
+		const start = { prompt: "Assignment", systemPrompt: [] };
+		const reminder = /# System Requirement:.*简体中文/g;
+
+		await pi.emit("session_start", {}, rootCtx);
+		const steward = await pi.emit("before_agent_start", start, rootCtx);
+		expect(steward.systemPrompt.join("\n")).not.toContain("简体中文");
+		expect(steward.message.content.match(reminder)).toHaveLength(1);
+
+		const binding = { role: "worker", workerId: "W-001", engine: wired.engine, resuming: false };
+		wired.registry.bindAgent(workerId, binding);
+		const fresh = await pi.emit("before_agent_start", start, workerCtx);
+		expect(fresh.message.content.match(reminder)).toHaveLength(1);
+
+		binding.resuming = true;
+		expect(await pi.emit("before_agent_start", { ...start, prompt: "", reason: "revive" }, workerCtx)).toBeUndefined();
+		const resumed = await pi.emit("before_agent_start", start, workerCtx);
+		expect(resumed.message.content.match(reminder)).toHaveLength(1);
+
+		expect(wired.engine.station.chineseCommand("off").chinese).toBe(false);
+		const disabled = await pi.emit("before_agent_start", start, rootCtx);
+		expect(disabled.message?.content ?? "").not.toMatch(reminder);
+		expect(await pi.emit("before_agent_start", start, workerCtx)).toBeUndefined();
+
+		await pi.emit("session_shutdown", {}, workerCtx);
+		await pi.emit("session_shutdown", {}, rootCtx);
+	});
+
 	test("captures user input into F-xxx across input hook (TUI/RPC) and AgentSession.prompt (Print/ACP) without double-wrapping", async () => {
 		const cwd = makeTempDir();
 		const pi = createFakePi();
@@ -226,9 +260,16 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		const pi = createFakePi();
 		const journal = createJournalManager(cwd);
 		const workerRuns = [];
+		const mcpManager = { getTools: () => [] };
+		const rootSession = { getToolByName: (name) => pi.tools.get(name) };
+		pi.pi = {
+			MAIN_AGENT_ID: "main",
+			AgentRegistry: { global: () => ({ get: (id) => (id === "main" ? { session: rootSession } : undefined) }) },
+		};
 
 		const wired = wireExtension(pi, {}, {
 			cwd,
+			getMcpManager: () => mcpManager,
 			coalesceWakeMs: 5,
 			loadOmp: async () => ({}),
 			async runSubprocess(spec) {
@@ -306,6 +347,10 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		expect(pi.wakeMessages).toHaveLength(1);
 		expect(pi.wakeMessages[0].prompt).toContain("[Todo Nudge]");
 		expect(pi.wakeMessages[0].prompt).toContain("然后确认结尾换行。");
+		expect(pi.wakeMessages[0].prompt).not.toContain("把 target.txt 改成 v2。");
+		expect(pi.wakeMessages[0].prompt).toContain("todo://F-xxx/value");
+		const retainedFact = await readTool.execute("fact", { path: "todo://F-001/value" }, undefined, undefined, rootCtx);
+		expect(retainedFact.content[0].text).toBe("把 target.txt 改成 v2。\n然后确认结尾换行。");
 
 		// Steward covers the remaining sentence (`T-002`, depending on `T-001`), edits T-001/value via `edit`, and dispatches `T-001`!
 		await pi.emit("before_agent_start", { prompt: pi.wakeMessages[0].prompt, systemPrompt: [] }, rootCtx);
@@ -326,6 +371,12 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		await Bun.sleep(10);
 		const preDispatchBranch = journal.allEntries.slice();
 
+		const rejected = await pi.tools.get("todo_dispatch").execute(
+			"missing-prerequisite", { todos: ["T-002"] }, undefined, undefined, rootCtx,
+		);
+		expect(rejected.isError).toBe(true);
+		expect(rejected.content[0].text).toBe('Error [UNMET_DEPENDENCIES]: Todo "T-002" has unfinished dependencies outside this dispatch batch: [T-001].');
+
 		// Dispatch T-001 -> W-001 receives full topological YAML closure (F-001 + T-001)!
 		const dispOut = await pi.tools.get("todo_dispatch").execute(
 			"d1",
@@ -335,10 +386,17 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 			rootCtx,
 		);
 		expect(dispOut.isError).toBeUndefined();
+		const dispatchText = dispOut.content[0].text;
+		expect(dispatchText).toContain("worker: W-001");
+		expect(dispatchText).toContain("status: running");
+		expect(dispatchText).toContain("- T-001");
+		expect(dispatchText).not.toContain("把 target.txt 改成 v2。");
 		await pi.emit("agent_end", { messages: [] }, rootCtx);
 
 		await Bun.sleep(30);
 		expect(workerRuns).toHaveLength(1);
+		expect(workerRuns[0].enableMCP).toBe(true);
+		expect(workerRuns[0].mcpManager).toBe(mcpManager);
 		expect(workerRuns[0].task).toContain("F-001:");
 		expect(workerRuns[0].task).toContain("把 target.txt 改成 v2。");
 		expect(workerRuns[0].task).toContain("精确变为 v2\\n");

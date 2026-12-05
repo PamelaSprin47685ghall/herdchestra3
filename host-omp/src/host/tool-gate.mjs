@@ -12,9 +12,8 @@ import {
 } from "../domain/tool-document-policy.mjs";
 import {
 	computeToolSelection,
-	isToolBlacklisted,
-	ROLE_BLACKLIST,
-	roleHasBlacklist,
+	isManagedToolRole,
+	isToolDenied,
 	selectionDrifted,
 } from "../domain/tool-gate-policy.mjs";
 import { record } from "./diagnostics.mjs";
@@ -97,7 +96,7 @@ export function installToolGate({
 						const identity = roleOf(ctx);
 						const activeRole = identity.role;
 						const mode = name === "edit" ? editMode() : undefined;
-						if (isToolBlacklisted(activeRole, name)) {
+						if (isToolDenied(activeRole, name)) {
 							return documentError(`${activeRole} cannot call ${name}.`);
 						}
 						const reason = documentDenial(identity, name, params, mode);
@@ -175,7 +174,7 @@ export function installToolGate({
 	async function syncRoleTools(ctx, checkContract = false) {
 		const { role, preserveTools } = roleOf(ctx);
 		const instrumented = new Set();
-		if (!roleHasBlacklist(role)) return instrumented;
+		if (!isManagedToolRole(role)) return instrumented;
 		try {
 			if (typeof pi.getAllTools !== "function" || typeof pi.setActiveTools !== "function") {
 				throw new Error("Host lacks pi.getAllTools or pi.setActiveTools.");
@@ -203,7 +202,7 @@ export function installToolGate({
 				}
 			}
 			const active = pi.getActiveTools?.();
-			const selectionDriftedNow = selectionDrifted(active, ROLE_BLACKLIST[role], lastActive);
+			const selectionDriftedNow = selectionDrifted(active, role, lastActive);
 			const selection = next.join("\0");
 			if (changed || selection !== lastSelection || selectionDriftedNow) {
 				if (role !== "steward" && typeof session?.setActiveToolsByName === "function") {
@@ -238,12 +237,12 @@ export function installToolGate({
 		if (!guardStage(ctx)) return blocked;
 		const identity = roleOf(ctx);
 		const { role } = identity;
-		if (!roleHasBlacklist(role)) return undefined;
+		if (!isManagedToolRole(role)) return undefined;
 		const synced = await syncRoleTools(ctx);
 		if (!guardStage(ctx) || roleOf(ctx).epoch !== identity.epoch) return blocked;
 		const name = event.toolName;
 		const mode = editModes.get(ctx.sessionManager ?? ctx)?.();
-		if (isToolBlacklisted(role, name)) return { block: true, reason: `${role} cannot call ${name}.` };
+		if (isToolDenied(role, name)) return { block: true, reason: `${role} cannot call ${name}.` };
 		const reason = documentDenial(identity, name, event.input, mode);
 		if (reason) return { block: true, reason };
 		if (!synced.has(name)) {

@@ -5,13 +5,14 @@
 // wiring to the mechanical composition root in `./activation/index.mjs`.
 
 import * as omp from "@oh-my-pi/pi-coding-agent";
+import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { wireExtension } from "./activation/index.mjs";
 
 export function activate(pi, env = process.env) {
 	if (typeof pi?.registerMessageRenderer === "function") {
 		pi.registerMessageRenderer("herd3/noop", () => undefined);
 	}
-	return wireExtension(pi, env, { loadOmp: async () => omp });
+	return wireExtension(pi, env, { loadOmp: async () => omp, getMcpManager: () => MCPManager.instance() });
 }
 
 export default activate;

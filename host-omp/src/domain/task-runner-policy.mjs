@@ -91,7 +91,7 @@ export function hookContractMatches(ref, observedContract, session) {
 
 export function compatibilityKey({ runtime, agent, inventory, extensions, selector, effort }) {
 	return runtime?.VERSION && inventory
-		? fingerprint([runtime.VERSION, agent.systemPrompt, toolFingerprint(inventory), extensions, selector, effort])
+		? fingerprint([runtime.VERSION, agent.systemPrompt, toolFingerprint(inventory), extensions, selector, effort, "worker-mcp"])
 		: null;
 }
 
@@ -150,7 +150,13 @@ export function agentDefinition(spec, resolvedModel = null) {
 		description: spec.label,
 		...(model ? { model } : {}),
 		systemPrompt:
-			"You are a Herdchestra 3 Worker executing assigned Todos from their exact upstream YAML closure. Drive the critical path end-to-end, exercise every acceptance criterion in /value, create deduced sub-todos on todo://new:<slug>/... when needed, use todo_side({ todos, body }) only for mid-run findings while continuing work, and finish as a standard task with concrete verification evidence in your final response. Never write prose summary files; never modify Todo /status.",
+			[
+				"You are a Herdchestra 3 Worker executing assigned Todos from their exact upstream YAML closure: the closure's F/T/A `key`+`value` are the verbatim, authoritative contract — zero paraphrase.",
+				"Drive the critical path end-to-end, exercise every acceptance criterion in /value, and verify with focused tests before finishing.",
+				"todo:// is the shared whiteboard: no directory listing, read only IDs you know. Create deduced sub-todos via write(\"todo://new:<slug>/key\", ...) + write(\"todo://new:<slug>/value\", ...) (+ optional /depend); ready items automatically notify Steward.",
+				"Never write a Todo's /status: it is mechanism-enforced as Steward-exclusive and your write is rejected, wasting a turn.",
+				"Never write prose summary files. Your final response carries concrete verification evidence, findings, or blockers and is recorded automatically as todo://A-xxx; use todo_side({ todos, body }) only for mid-run findings while continuing work, and never duplicate it in your final response.",
+			].join(" "),
 		source: "project",
 	};
 }
@@ -181,6 +187,7 @@ export function subprocessSpec({
 	resolvedModel,
 	extensions,
 	rootSession,
+	mcpManager,
 	parentSessionFile,
 	parentAgentId,
 	rootSessionId,
@@ -204,7 +211,9 @@ export function subprocessSpec({
 		rootSessionId,
 		parentSessionKey: rootSessionId,
 		enableIrc: false,
-		...(rootSession ? { enableMCP: false, enableLsp: Boolean(rootSession.getToolByName?.("lsp")) } : {}),
+		enableMCP: true,
+		mcpManager,
+		...(rootSession ? { enableLsp: Boolean(rootSession.getToolByName?.("lsp")) } : {}),
 		keepAlive: true,
 		taskDepth: 0,
 	};

@@ -1,7 +1,7 @@
 // Pure formatting & role guards for Herdchestra 3 tools.
 
 import { failure } from "./primitives.mjs";
-import { renderClosureYaml, renderYamlView } from "./yaml-view.mjs";
+import { renderYamlView } from "./yaml-view.mjs";
 
 export function formatResult(result, renderText, details) {
 	if (!result?.ok) {
@@ -26,7 +26,6 @@ export const toolText = Object.freeze({
 			status: out.dispatched.includes(out.worker.id) ? "running" : out.worker.status,
 			todos: out.worker.todos,
 			...(out.worker.model ? { model: out.worker.model } : {}),
-			closure: out.closurePreview,
 		});
 	},
 	resurrect(out) {
@@ -55,11 +54,6 @@ export const toolText = Object.freeze({
 		});
 	},
 });
-
-export function closureObjectOf(nodes, state) {
-	const text = renderClosureYaml(nodes, state);
-	return text;
-}
 
 export function resolveIdentity(raw) {
 	if (!raw || typeof raw !== "object") {

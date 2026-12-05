@@ -2,7 +2,7 @@
 
 import { computeFactCoverage } from "./fact-coverage.mjs";
 import { DEFAULT_MODEL, normalizeModel } from "./primitives.mjs";
-import { buildWorkerPrompt, buildWorkerResumePrompt, withChinese } from "./prompts.mjs";
+import { buildWorkerPrompt, buildWorkerResumePrompt } from "./prompts.mjs";
 import { isBoardActive, shouldHoldRun } from "./steward-wake.mjs";
 import { activeWorkerTodoSet, computeClosure, computeClosureDiff, computeReadyFrontier, unfinishedDepends } from "./todo-dag.mjs";
 import { projectEntityForYaml, renderClosureYaml } from "./yaml-view.mjs";
@@ -77,13 +77,6 @@ export function projectSummary(state, runningCount, usageField) {
 		workers: state.workers.length,
 		workersQueued,
 		workersRunning,
-		// Legacy numeric aliases kept harmlessly non-negative for generic status consumers
-		triage: factsOpen + assumptionsOpen,
-		todo: todosReady + todosBlockedOnDep,
-		inProgress: workersRunning,
-		inReview: 0,
-		done: todosDone,
-		blocked: todosBlocked,
 	};
 
 	return {
@@ -104,7 +97,7 @@ export function projectSummary(state, runningCount, usageField) {
 	};
 }
 
-export function planWorkerSpec(launch, state, summary, signal, chinese = true, defaultModel = null) {
+export function planWorkerSpec(launch, state, summary, signal, defaultModel = null) {
 	const { worker, epoch, pendingResume } = launch;
 	const closure = computeClosure(state, worker.todos);
 	const nodes = closure.ok ? closure.nodes : [];
@@ -119,10 +112,10 @@ export function planWorkerSpec(launch, state, summary, signal, chinese = true, d
 			? renderClosureYaml(diff.changedNodes, state)
 			: "";
 
-	const prompt = withChinese(buildWorkerPrompt(worker, fullYaml, summary), chinese);
+	const prompt = buildWorkerPrompt(worker, fullYaml, summary);
 	const resumePrompt =
 		pendingResume && worker.sessionRef
-			? withChinese(buildWorkerResumePrompt(worker, changedYaml), chinese)
+			? buildWorkerResumePrompt(worker, changedYaml)
 			: null;
 	const model = normalizeModel(worker.model) ?? normalizeModel(defaultModel) ?? DEFAULT_MODEL;
 	const targetTodos = worker.todos.filter((id) => id.startsWith("T-"));
