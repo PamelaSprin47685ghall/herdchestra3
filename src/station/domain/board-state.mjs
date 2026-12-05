@@ -3,7 +3,7 @@
 // Entities:
 //   - F-xxx (Fact): immutable user input created via input hook.
 //   - T-xxx (Todo): shared Dual-DAG node (key, value, depend, status, note).
-//   - A-xxx (Assumption): Worker side finding or goal/abnormal exit receipt.
+//   - A-xxx (Assumption): Worker task completion output, mid-run side finding, or abnormal exit receipt.
 //   - W-xxx (Worker): execution slot carrying an array of Todo IDs & warm session checkpoint.
 
 import { computeFactCoverage } from "./fact-coverage.mjs";
@@ -129,12 +129,15 @@ export function appendUserFact(state, { text, now }) {
 		presented: true,
 		createdAt: now,
 	};
+	const clearUserAbortPause =
+		state.globalPause && !state.workers.some((w) => w.status === "queued" || w.status === "running");
 	const nextState = {
 		...state,
 		revision: state.revision + 1,
 		nextFactSeq: state.nextFactSeq + 1,
 		turnTodosCreated: 0,
 		resurrectionsThisTurn: 0,
+		...(clearUserAbortPause ? { globalPause: false, pauseReason: null } : {}),
 		facts: [...state.facts, fact],
 		steward: {
 			...state.steward,
@@ -333,12 +336,21 @@ export function createTodoEntity(state, { kind, sourceFactId, key, value, depend
 		createdAt: now,
 		updatedAt: now,
 	};
+	const citedAssumptions =
+		createdBy === "steward" && kind === "derived"
+			? new Set(key.filter((id) => id.startsWith("A-")))
+			: null;
+	const nextAssumptions =
+		citedAssumptions && citedAssumptions.size > 0
+			? state.assumptions.map((a) => (citedAssumptions.has(a.id) && !a.ack ? { ...a, ack: true, presented: true } : a))
+			: state.assumptions;
 	const nextState = {
 		...state,
 		revision: state.revision + 1,
 		nextTodoSeq: state.nextTodoSeq + 1,
 		turnTodosCreated: state.turnTodosCreated + 1,
 		todos: [...state.todos, todo],
+		assumptions: nextAssumptions,
 		steward: {
 			...state.steward,
 			wakeNudgeStreak: 0,
@@ -433,6 +445,10 @@ export function mutateEntityField(state, { entityId, prefix, field, value, now, 
 
 	const nextTodos = state.todos.slice();
 	nextTodos[idx] = updated;
+	const nextAssumptions =
+		field === "status" && (updated.status === "done" || updated.status === "blocked")
+			? ackResolvedAssumptionsForTodos(state.assumptions, nextTodos, entityId)
+			: state.assumptions;
 	return ok({
 		changed: true,
 		entity: cloneTodo(updated),
@@ -440,12 +456,50 @@ export function mutateEntityField(state, { entityId, prefix, field, value, now, 
 			...state,
 			revision: state.revision + 1,
 			todos: nextTodos,
+			assumptions: nextAssumptions,
 			steward: {
 				...state.steward,
 				wakeNudgeStreak: 0,
 			},
 		},
 	});
+}
+
+function ackResolvedAssumptionsForTodos(assumptions, todos, touchedTodoId = null) {
+	const todoById = new Map(todos.map((t) => [t.id, t]));
+	let changed = false;
+	const next = assumptions.map((a) => {
+		if (a.ack || !a.presented) return a;
+		if (touchedTodoId && !a.key.includes(touchedTodoId)) return a;
+		const linkedTodos = a.key.filter((id) => id.startsWith("T-"));
+		if (linkedTodos.length === 0) return a;
+		const allTerminal = linkedTodos.every((id) => {
+			const s = todoById.get(id)?.status;
+			return s === "done" || s === "blocked";
+		});
+		if (!allTerminal) return a;
+		changed = true;
+		return { ...a, ack: true };
+	});
+	return changed ? next : assumptions;
+}
+
+function ackDispatchedAssumptions(assumptions, dispatchedIds) {
+	const idSet = new Set(dispatchedIds);
+	let changed = false;
+	const next = assumptions.map((a) => {
+		if (a.ack) return a;
+		if (idSet.has(a.id)) {
+			changed = true;
+			return { ...a, ack: true, presented: true };
+		}
+		if (a.presented && a.kind === "abnormal" && a.key.some((id) => idSet.has(id))) {
+			changed = true;
+			return { ...a, ack: true };
+		}
+		return a;
+	});
+	return changed ? next : assumptions;
 }
 
 function validateWorkerTodosBatch(state, rawTodos, { excludeWorkerId = null } = {}) {
@@ -516,6 +570,7 @@ export function dispatchWorker(state, { todos, model = null, ownerId = null, now
 		revision: state.revision + 1,
 		nextWorkerSeq: state.nextWorkerSeq + 1,
 		workers: [...state.workers, worker],
+		assumptions: ackDispatchedAssumptions(state.assumptions, validated.ids),
 		steward: {
 			...state.steward,
 			wakeNudgeStreak: 0,
@@ -575,6 +630,7 @@ export function resurrectWorker(state, { id, todos, model = undefined, hasSlot =
 			revision: state.revision + 1,
 			resurrectionsThisTurn: state.resurrectionsThisTurn + 1,
 			workers: nextWorkers,
+			assumptions: ackDispatchedAssumptions(state.assumptions, validated.ids),
 			steward: {
 				...state.steward,
 				awaitingUser: false,
@@ -602,11 +658,12 @@ export function cancelWorkerOrTodo(state, { id, reason = null, now }) {
 		const updatedTodo = { ...todo, status: "blocked", note: trimOrNull(reason) ?? todo.note, updatedAt: now };
 		const nextTodos = state.todos.slice();
 		nextTodos[tIdx] = updatedTodo;
+		const nextAssumptions = ackResolvedAssumptionsForTodos(state.assumptions, nextTodos, parsed.id);
 		return ok({
 			cancelledWorker: null,
 			blockedTodo: cloneTodo(updatedTodo),
 			wasRunning: false,
-			nextState: { ...state, revision: state.revision + 1, todos: nextTodos },
+			nextState: { ...state, revision: state.revision + 1, todos: nextTodos, assumptions: nextAssumptions },
 		});
 	}
 
@@ -722,62 +779,7 @@ export function enqueueSideAssumption(state, { workerId, epoch, todos, body, now
 	return ok({ assumption: cloneAssumption(assumption), nextState });
 }
 
-export function applyWorkerGoal(state, { workerId, epoch, outcome, finalText = null, now }) {
-	if (!["complete", "pause", "drop"].includes(outcome)) {
-		return failure("INVALID_OUTCOME", "Expected goal outcome complete, pause, or drop.");
-	}
-	const idx = state.workers.findIndex((w) => w.id === workerId);
-	if (idx === -1) return failure("WORKER_NOT_FOUND", `Worker "${workerId}" does not exist.`);
-	const worker = state.workers[idx];
-	if (worker.epoch !== epoch) {
-		return failure("WORKER_STALE", `Worker "${workerId}" epoch mismatch (expected ${worker.epoch}, got ${epoch}).`);
-	}
-	if (worker.status !== "running") {
-		return failure("INVALID_STATE", `Worker "${workerId}" is "${worker.status}", expected "running".`);
-	}
-
-	const nextStatus = outcome === "complete" ? "completed" : outcome === "pause" ? "paused" : "dropped";
-	const updatedWorker = {
-		...worker,
-		status: nextStatus,
-		epoch: worker.epoch + 1,
-		updatedAt: now,
-		finishedAt: now,
-	};
-	const nextWorkers = state.workers.slice();
-	nextWorkers[idx] = updatedWorker;
-
-	const tail = trimOrNull(finalText);
-	const assumption = {
-		id: formatId("A", state.nextAssumptionSeq),
-		kind: outcome,
-		fromWorkerId: worker.id,
-		key: [...worker.todos],
-		value: tail ? `[${worker.id} goal:${outcome}]\n${tail}` : `[${worker.id} goal:${outcome}]`,
-		ack: false,
-		presented: false,
-		createdAt: now,
-	};
-	const nextState = {
-		...state,
-		revision: state.revision + 1,
-		nextAssumptionSeq: state.nextAssumptionSeq + 1,
-		workers: nextWorkers,
-		assumptions: [...state.assumptions, assumption],
-		steward: {
-			...state.steward,
-			awaitingUser: false,
-		},
-	};
-	return ok({
-		worker: cloneWorker(updatedWorker),
-		assumption: cloneAssumption(assumption),
-		stopLoop: true,
-		nextState,
-	});
-}
-
-export function reconcileWorkerAbnormalExit(state, { workerId, epoch, outcome, now }) {
+export function reconcileWorkerExit(state, { workerId, epoch, sideCoveredIds = [], outcome, now }) {
 	const idx = state.workers.findIndex((w) => w.id === workerId);
 	if (idx === -1) return ok({ stale: true, worker: null, assumption: null, nextState: state });
 	const worker = state.workers[idx];
@@ -786,21 +788,70 @@ export function reconcileWorkerAbnormalExit(state, { workerId, epoch, outcome, n
 	}
 	const errorText = trimOrNull(outcome?.error);
 	const outputText = trimOrNull(outcome?.text);
-	const reason =
-		errorText ??
-		(outcome?.aborted
-			? `Worker ${worker.id} was aborted unexpectedly.`
-			: `Worker ${worker.id} exited without calling goal(complete|pause|drop).${outputText ? `\n\n${outputText}` : ""}`);
+	const succeeded = Boolean(outcome?.ok) && !outcome?.aborted && !errorText;
 
 	const updatedWorker = {
 		...worker,
-		status: "blocked",
+		status: succeeded ? "completed" : "blocked",
 		epoch: worker.epoch + 1,
 		updatedAt: now,
 		finishedAt: now,
 	};
 	const nextWorkers = state.workers.slice();
 	nextWorkers[idx] = updatedWorker;
+
+	if (succeeded) {
+		const coveredSet = new Set(Array.isArray(sideCoveredIds) ? sideCoveredIds : []);
+		const targetTodos = worker.todos.filter((id) => id.startsWith("T-"));
+		const uncoveredTodos = targetTodos.filter((id) => !coveredSet.has(id));
+		if (coveredSet.size > 0 && uncoveredTodos.length === 0) {
+			return ok({
+				stale: false,
+				worker: cloneWorker(updatedWorker),
+				assumption: null,
+				nextState: {
+					...state,
+					revision: state.revision + 1,
+					workers: nextWorkers,
+				},
+			});
+		}
+		const assumptionKey = coveredSet.size > 0 ? uncoveredTodos : [...worker.todos];
+		const assumption = {
+			id: formatId("A", state.nextAssumptionSeq),
+			kind: "complete",
+			fromWorkerId: worker.id,
+			key: assumptionKey,
+			value: outputText ?? `Worker ${worker.id} completed.`,
+			ack: false,
+			presented: false,
+			createdAt: now,
+		};
+		return ok({
+			stale: false,
+			worker: cloneWorker(updatedWorker),
+			assumption: cloneAssumption(assumption),
+			nextState: {
+				...state,
+				revision: state.revision + 1,
+				nextAssumptionSeq: state.nextAssumptionSeq + 1,
+				workers: nextWorkers,
+				assumptions: [...state.assumptions, assumption],
+				steward: {
+					...state.steward,
+					awaitingUser: false,
+				},
+			},
+		});
+	}
+
+	const reason =
+		errorText ??
+		(outcome?.aborted
+			? `Worker ${worker.id} was aborted unexpectedly.`
+			: outputText
+				? `Worker ${worker.id} exited abnormally.\n\n${outputText}`
+				: `Worker ${worker.id} exited abnormally.`);
 
 	const assumption = {
 		id: formatId("A", state.nextAssumptionSeq),
@@ -830,18 +881,31 @@ export function reconcileWorkerAbnormalExit(state, { workerId, epoch, outcome, n
 	});
 }
 
-export function enterGlobalPause(state, { reason, emitBlocker = false, now }) {
+export function enterGlobalPause(state, { reason, emitBlocker = false, workerStatus = "queued", now }) {
 	const cleanReason = trimOrNull(reason) ?? "Stopped by operator.";
 	const affectedWorkerIds = [];
+	const pauseQueued = workerStatus === "paused";
 	const nextWorkers = state.workers.map((worker) => {
-		if (worker.status !== "running") return worker;
-		affectedWorkerIds.push(worker.id);
-		return {
-			...worker,
-			status: "queued",
-			epoch: worker.epoch + 1,
-			updatedAt: now,
-		};
+		if (worker.status === "running") {
+			affectedWorkerIds.push(worker.id);
+			return {
+				...worker,
+				status: workerStatus,
+				epoch: worker.epoch + 1,
+				updatedAt: now,
+				...(pauseQueued ? { finishedAt: now } : {}),
+			};
+		}
+		if (pauseQueued && worker.status === "queued") {
+			affectedWorkerIds.push(worker.id);
+			return {
+				...worker,
+				status: "paused",
+				updatedAt: now,
+				finishedAt: now,
+			};
+		}
+		return worker;
 	});
 
 	let nextAssumptionSeq = state.nextAssumptionSeq;
@@ -880,6 +944,12 @@ export function enterGlobalPause(state, { reason, emitBlocker = false, now }) {
 			pauseReason: cleanReason,
 			workers: nextWorkers,
 			assumptions: nextAssumptions,
+			steward: {
+				...state.steward,
+				state: state.steward.state === "WAKING" ? "IDLE" : state.steward.state,
+				wakeEpoch: state.steward.wakeEpoch + 1,
+				wakeNudgeStreak: 0,
+			},
 		},
 	});
 }

@@ -110,6 +110,7 @@ const FINGERPRINTS = [
   { file: "src/tickets/worker-ticket.mjs", needle: "CARD_TIMEOUT", min: 0, max: 0 },
   { file: "host-omp/src/host/task-runner.mjs", needle: "resolvedModel", min: 1 },
   { file: "host-omp/src/host/task-runner.mjs", needle: "timeoutMs", min: 0, max: 0 },
+  { file: "host-omp/src/host/task-runner.mjs", needle: "goalRuntime", min: 0, max: 0 },
 ];
 
 /** Facts about the working tree itself, which a published copy cannot carry. */

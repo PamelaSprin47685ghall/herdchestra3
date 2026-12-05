@@ -5,76 +5,59 @@ import { join } from "node:path";
 import { getProcessRegistry, resetProcessRegistry } from "../../host-omp/src/host/process-registry.mjs";
 import { createTaskRunner } from "../../host-omp/src/host/task-runner.mjs";
 
-function goalRuntime() {
-	let objective;
-	let status;
-	return {
-		get objective() {
-			return objective;
-		},
-		get status() {
-			return status;
-		},
-		async createGoal(input) {
-			if (objective) throw new Error("duplicate goal");
-			objective = input.objective;
-			status = "active";
-		},
-		async dropGoal() {
-			objective = undefined;
-			status = undefined;
-		},
-		async resumeGoal() {
-			status = "active";
-		},
-		buildContinuationPrompt() {
-			return status === "active" && `continue: ${objective}`;
-		},
-	};
-}
-
-test("isolates Worker goals, continues premature stops, and disarms on terminal and abort", async () => {
-	const cwd = await mkdtemp(join(tmpdir(), "herd-goal-"));
+test("completes Workers as standard tasks without goalRuntime, preserves startup errors, and honors abort", async () => {
+	const cwd = await mkdtemp(join(tmpdir(), "herd-task-"));
 	try {
 		const bindings = new Map();
-		const goals = new Map();
-		const continuations = [];
 		const controller = new AbortController();
-		const runtime = {
-			async runSubagentFollowUpTurn(input) {
-				continuations.push(input.message);
-				bindings.get(input.id).onTerminal("goal");
-				return { exitCode: 0 };
-			},
-		};
 		const runner = createTaskRunner({
 			pi: {},
-			runtime,
+			runtime: {},
 			getRootContext: () => ({ cwd }),
 			registry: { bindAgent: (id, value) => bindings.set(id, value), unbindAgent: (id) => bindings.delete(id) },
 			runSubprocessOverride: async (input) => {
 				const binding = bindings.get(input.id);
-				const goal = goalRuntime();
-				goals.set(input.id, goal);
-				await binding.onContract([], {
-					goalRuntime: goal,
-					getGoalModeState: () => (goal.status ? { goal: { status: goal.status } } : undefined),
-				});
-				expect(goal.objective).toBe(input.task);
-				if (input.task === "finish") binding.onTerminal("goal");
-				if (input.task === "abort") controller.abort();
+				if (input.task === "standard") {
+					binding.onContract([], {
+						model: { provider: "p", id: "m" },
+						configuredThinkingLevel: () => "off",
+					});
+					return { exitCode: 0, output: "verified T-001" };
+				}
+				if (input.task === "assistant-fallback") {
+					binding.onAssistantText("stale pre-tool chatter");
+					binding.onAssistantText(null);
+					binding.onAssistantText("final turn report");
+					return { exitCode: 0, output: "" };
+				}
+				if (input.task === "startup-fail") {
+					// Fails before session_start/onContract ever fires — must preserve real error!
+					return { exitCode: 1, error: "Model endpoint unreachable" };
+				}
+				if (input.task === "abort") {
+					controller.abort("USER_CANCEL");
+					return { exitCode: 0 };
+				}
 				return { exitCode: 0 };
 			},
 		});
 		const run = (workerId, prompt, signal) =>
 			runner.run({ id: `${workerId}#1`, workerId, role: "worker", epoch: 1, prompt, signal });
-		await Promise.all([
-			run("W-001", "full closure yaml"),
-			run("W-002", "finish"),
-			run("W-003", "abort", controller.signal),
+		const [okRes, fallbackRes, errRes, abortRes] = await Promise.all([
+			run("W-001", "standard"),
+			run("W-002", "assistant-fallback"),
+			run("W-003", "startup-fail"),
+			run("W-004", "abort", controller.signal),
 		]);
-		expect(continuations).toEqual(["continue: full closure yaml"]);
-		for (const goal of goals.values()) expect(goal.objective).toBeUndefined();
+		expect(okRes).toMatchObject({ ok: true, aborted: false, error: null, text: "verified T-001" });
+		expect(fallbackRes).toMatchObject({ ok: true, aborted: false, error: null, text: "final turn report" });
+		expect(errRes).toMatchObject({
+			ok: false,
+			aborted: false,
+			error: "Model endpoint unreachable",
+			sessionError: "Model endpoint unreachable",
+		});
+		expect(abortRes).toMatchObject({ ok: false, aborted: true });
 	} finally {
 		await rm(cwd, { force: true, recursive: true });
 	}
@@ -133,12 +116,10 @@ test("cancelling while a parked Worker session revives prevents prompt admission
 			runSubprocessOverride: async (input) => {
 				const binding = registry.bindingOf(input.id);
 				await writeFile(join(input.artifactsDir, `${input.id}.jsonl`), '{"type":"session"}\n');
-				await binding.onContract(tools, {
-					goalRuntime: goalRuntime(),
+				binding.onContract(tools, {
 					model: { provider: "p", id: "m" },
 					configuredThinkingLevel: () => "off",
 				});
-				binding.onTerminal("goal");
 				return { exitCode: 0, resolvedModel: "p/m" };
 			},
 		});

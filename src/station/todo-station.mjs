@@ -13,7 +13,6 @@ import { planEffects, planWorkerSpec, projectSummary } from "./domain/board-plan
 import {
 	ackAssumptions,
 	appendUserFact,
-	applyWorkerGoal,
 	beginUserTurn,
 	cancelWorkerOrTodo,
 	createInitialBoardState,
@@ -23,7 +22,7 @@ import {
 	enterGlobalPause,
 	mutateEntityField,
 	readEntityOrField,
-	reconcileWorkerAbnormalExit,
+	reconcileWorkerExit,
 	resolveTodoDependSpec,
 	resolveTodoKeySpec,
 	resurrectWorker,
@@ -191,7 +190,7 @@ export class TodoStation {
 	#planWorkerResult(state, workerId, epoch, slot, rawResult, now) {
 		if (slot.cancelled) return { state, usage: null };
 		const worker = state.workers.find((w) => w.id === workerId);
-		if (!worker || worker.epoch !== epoch + Number(slot.terminalCommitted)) return { state, usage: null };
+		if (!worker || worker.epoch !== epoch) return { state, usage: null };
 		const usage = this.#measureUsage(worker, rawResult, now);
 		const contextUsage = usage && summarizeContextUsage(usage.result.card);
 		const sessionRef = rawResult?.sessionRef;
@@ -238,7 +237,7 @@ export class TodoStation {
 				epoch: launch.epoch,
 				controller,
 				subscriberId: spec.id,
-				terminalCommitted: false,
+				sideCoveredIds: new Set(),
 				cancelled: false,
 			});
 			this.#delta.subscribeMany(spec.id, spec.closureEntityIds);
@@ -337,7 +336,7 @@ export class TodoStation {
 
 	isStageActive(workerId, epoch) {
 		const slot = this.#runningSlots.get(slotKeyOf(workerId, epoch));
-		return Boolean(slot && !slot.cancelled && !slot.terminalCommitted);
+		return Boolean(slot && !slot.cancelled);
 	}
 
 	subscribe(subscriberId, entity) {
@@ -816,13 +815,16 @@ export class TodoStation {
 		return ok({ stewardState: this.#state.steward.state });
 	}
 
-	onStewardEnd({ askedUser = false } = {}) {
+	onStewardEnd({ askedUser = false, aborted = false } = {}) {
 		const now = this.#now();
 		const endPlan = reconcileStewardEnd(this.#state, this.#frontierDelivered, {
 			askedUser: Boolean(askedUser),
+			aborted: Boolean(aborted),
 			interactive: this.#isInteractive(),
 		});
-		const dispatch = this.#planReadyWorkers(endPlan.nextState, now);
+		const dispatch = aborted
+			? { nextState: endPlan.nextState, slots: [], workerSpecs: [] }
+			: this.#planReadyWorkers(endPlan.nextState, now);
 		const { workerSpecs } = dispatch;
 		this.#commitWorkerPlan(dispatch);
 		this.#tailDispatch({
@@ -898,11 +900,22 @@ export class TodoStation {
 	}
 
 	onUserAbort(reason = "Aborted by user (Esc).") {
-		return this.#triggerGlobalPause(reason, { emitBlocker: false, now: this.#now() });
+		const hasActiveWorkers = this.#state.workers.some((w) => w.status === "running" || w.status === "queued");
+		if (this.#state.globalPause && this.#runningSlots.size === 0 && !hasActiveWorkers && this.#state.steward.state !== "WAKING") {
+			this.#tickets.syncRunHold(false);
+			return ok({
+				globalPause: true,
+				pauseReason: this.#state.pauseReason,
+				affectedWorkerIds: [],
+				affectedCardIds: [],
+				assumption: null,
+			});
+		}
+		return this.#triggerGlobalPause(reason, { emitBlocker: false, workerStatus: "paused", now: this.#now() });
 	}
 
-	#triggerGlobalPause(reason, { emitBlocker, now, state = this.#state, releasedKey = null, usage = null }) {
-		const res = enterGlobalPause(state, { reason, emitBlocker, now });
+	#triggerGlobalPause(reason, { emitBlocker, workerStatus = "queued", now, state = this.#state, releasedKey = null, usage = null }) {
+		const res = enterGlobalPause(state, { reason, emitBlocker, workerStatus, now });
 		if (releasedKey) {
 			const released = this.#runningSlots.get(releasedKey);
 			if (released) this.#delta.unsubscribe(released.subscriberId);
@@ -1059,6 +1072,10 @@ export class TodoStation {
 			now,
 		});
 		if (!res.ok) return res;
+		const slot = this.#runningSlots.get(slotKeyOf(workerId, epoch));
+		if (slot) {
+			for (const id of res.assumption.key) slot.sideCoveredIds.add(id);
+		}
 		const wakePlan = planWakeForSignals(res.nextState);
 		this.#state = wakePlan.nextState;
 		this.#tailDispatch({
@@ -1068,37 +1085,6 @@ export class TodoStation {
 		});
 		return ok({
 			assumption: res.assumption,
-		});
-	}
-
-	reconcileWorkerGoal(workerId, epoch, outcome, finalText = null) {
-		const now = this.#now();
-		const res = applyWorkerGoal(this.#state, {
-			workerId,
-			epoch,
-			outcome,
-			finalText,
-			now,
-		});
-		if (!res.ok) return res;
-		const slot = this.#runningSlots.get(slotKeyOf(workerId, epoch));
-		if (slot) {
-			slot.terminalCommitted = true;
-			this.#delta.unsubscribe(slot.subscriberId);
-		}
-		// Mark released pending Todos as already known to Steward's upcoming wake if not done yet.
-		const undelivered = computeUndeliveredFrontier(res.nextState, this.#frontierDelivered);
-		const wakePlan = planWakeForSignals(res.nextState, { hasNewFrontier: undelivered.length > 0 });
-		this.#state = wakePlan.nextState;
-		this.#tailDispatch({
-			persist: true,
-			publish: true,
-			wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch, nudge: false } : null,
-		});
-		return ok({
-			worker: res.worker,
-			assumption: res.assumption,
-			stopLoop: true,
 		});
 	}
 
@@ -1181,7 +1167,7 @@ export class TodoStation {
 		let persisted = nextState !== this.#state;
 
 		const sessionErr = extractSessionError(rawResult);
-		if (!slot.cancelled && !slot.terminalCommitted && sessionErr && isUsageLimitError(sessionErr)) {
+		if (!slot.cancelled && sessionErr && isUsageLimitError(sessionErr)) {
 			return this.#triggerGlobalPause(`Provider usage limit detected: ${sessionErr}`, {
 				emitBlocker: true,
 				now,
@@ -1191,10 +1177,11 @@ export class TodoStation {
 			});
 		}
 
-		if (!slot.terminalCommitted && !slot.cancelled) {
-			const reconciled = reconcileWorkerAbnormalExit(nextState, {
+		if (!slot.cancelled) {
+			const reconciled = reconcileWorkerExit(nextState, {
 				workerId,
 				epoch,
+				sideCoveredIds: [...slot.sideCoveredIds],
 				outcome: {
 					ok: Boolean(rawResult?.ok),
 					aborted: Boolean(rawResult?.aborted),

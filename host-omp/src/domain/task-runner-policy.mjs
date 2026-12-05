@@ -104,7 +104,6 @@ export function resultSessionRef({
 	ref,
 	key,
 	checkpointRef,
-	terminalCommitted,
 	exitCode,
 	rawError,
 	aborted,
@@ -118,7 +117,7 @@ export function resultSessionRef({
 	observedContract,
 }) {
 	if (resumed) return ref;
-	if (!key || !(terminalCommitted || (exitCode === 0 && !rawError && !aborted)) || !hasSessionFile) return null;
+	if (!key || !(exitCode === 0 && !rawError && !aborted) || !hasSessionFile) return null;
 	return {
 		...checkpointRef,
 		agentId,
@@ -130,11 +129,13 @@ export function resultSessionRef({
 	};
 }
 
-export function runOutcome({ singleResult, terminalCommitted, signalAborted, rawError }) {
+export function runOutcome({ singleResult, signalAborted, rawError }) {
+	const aborted = Boolean(singleResult?.aborted) || Boolean(signalAborted);
+	const ok = !aborted && singleResult?.exitCode === 0 && !rawError;
 	return {
-		ok: terminalCommitted || (singleResult?.exitCode === 0 && !rawError && !singleResult?.aborted),
-		aborted: !terminalCommitted && (Boolean(singleResult?.aborted) || Boolean(signalAborted)),
-		error: terminalCommitted ? null : rawError,
+		ok,
+		aborted,
+		error: rawError,
 	};
 }
 
@@ -149,7 +150,7 @@ export function agentDefinition(spec, resolvedModel = null) {
 		description: spec.label,
 		...(model ? { model } : {}),
 		systemPrompt:
-			"You are a Herdchestra 3 Worker executing assigned Todos from their exact upstream YAML closure. Drive the critical path end-to-end, exercise every acceptance criterion in /value, create deduced sub-todos on todo://new:<slug>/... when needed, submit concrete verification evidence via todo_side({ todos, body }), and depart via goal({ op: 'complete' | 'pause' | 'drop' }). Never write prose summary files; never modify Todo /status.",
+			"You are a Herdchestra 3 Worker executing assigned Todos from their exact upstream YAML closure. Drive the critical path end-to-end, exercise every acceptance criterion in /value, create deduced sub-todos on todo://new:<slug>/... when needed, use todo_side({ todos, body }) only for mid-run findings while continuing work, and finish as a standard task with concrete verification evidence in your final response. Never write prose summary files; never modify Todo /status.",
 		source: "project",
 	};
 }
@@ -217,12 +218,26 @@ export function resultUsage(result) {
 	return result?.usage && typeof result.usage === "object" ? result.usage : undefined;
 }
 
-export function nativeResultDetails(result, terminalCommitted) {
+export function nativeResultDetails(result) {
 	const output = typeof result?.output === "string" ? result.output : "";
-	const rawError = result?.error ?? (result?.exitCode !== 0 ? result?.stderr : null) ?? null;
+	const err =
+		typeof result?.error === "string"
+			? result.error.trim() || null
+			: result?.error instanceof Error
+				? result.error.message
+				: null;
+	const stderr =
+		result?.exitCode !== 0 && typeof result?.stderr === "string"
+			? result.stderr.trim() || null
+			: null;
+	const exitErr =
+		result?.exitCode !== undefined && result?.exitCode !== 0
+			? `Worker subprocess exited with code ${result.exitCode}.`
+			: null;
+	const rawError = err ?? stderr ?? (result ? exitErr : "Task runner returned no result.");
 	return {
 		output,
 		rawError,
-		exitCode: result?.exitCode ?? (terminalCommitted ? 0 : 1),
+		exitCode: result?.exitCode ?? 1,
 	};
 }

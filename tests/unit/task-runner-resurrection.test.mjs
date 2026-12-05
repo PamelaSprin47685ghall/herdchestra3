@@ -4,23 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createTaskRunner } from "../../host-omp/src/host/task-runner.mjs";
 
-const fakeGoal = () => ({
-	objective: undefined,
-	status: undefined,
-	async dropGoal() {
-		this.objective = undefined;
-		this.status = undefined;
-	},
-	async createGoal({ objective }) {
-		this.objective = objective;
-		this.status = "active";
-	},
-	complete() {
-		this.status = "complete";
-	},
-	buildContinuationPrompt() {},
-});
-
 const dirs = [];
 afterEach(async () => {
 	await Promise.all(dirs.splice(0).map((cwd) => rm(cwd, { force: true, recursive: true })));
@@ -43,14 +26,12 @@ async function harness({ configuredThinkingLevel = () => "low", resolvedThinking
 		VERSION: "19.4.1",
 		async runSubagentFollowUpTurn(input) {
 			calls.push({ resume: input.message, id: input.id });
-			bindings.get(input.id).onTerminal("goal");
 			return { exitCode: 0, output: "continued", resolvedModel: "p/m:low", resolvedThinkingLevel: "low" };
 		},
 	};
-	const live = { goalRuntime: fakeGoal(), model: { provider: "p", id: "m" }, configuredThinkingLevel };
+	const live = { model: { provider: "p", id: "m" }, configuredThinkingLevel };
 	const runSubprocessOverride = async (input) => {
-		await bindings.get(input.id).onContract(tools, live);
-		bindings.get(input.id).onTerminal("goal");
+		bindings.get(input.id).onContract(tools, live);
 		const file = join(input.artifactsDir, `${input.id}.jsonl`);
 		await writeFile(file, input.task, { flag: "wx" });
 		calls.push({

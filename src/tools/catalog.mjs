@@ -107,7 +107,7 @@ export function createToolCatalog({ station, host }) {
 		name: "todo_ack",
 		label: "Todo Acknowledge",
 		loadMode: "essential",
-		description: "Steward: acknowledge processed Worker Assumptions (`A-xxx`) after verifying evidence or creating follow-up Todos.",
+		description: "Steward: dismiss standalone Worker Assumptions (`A-xxx`) when no Todo status update, derived Todo citation, or re-dispatch is needed (those resolve `A-xxx` automatically).",
 		parameters: {
 			type: "object",
 			additionalProperties: false,
@@ -134,7 +134,7 @@ export function createToolCatalog({ station, host }) {
 		label: "Todo Side Assumption",
 		loadMode: "essential",
 		description:
-			"Worker -> Steward fire-and-forget Assumption (`A-xxx`) channel: submit concrete verification evidence, counter-intuitive discoveries, or blockers linked to `todos` IDs. Steward receives the full transitive closure of `todos` + `A-xxx`.",
+			"Worker -> Steward mid-run Assumption (`A-xxx`) channel: stream early partial completions, counter-intuitive discoveries, or blockers linked to `todos` IDs while continuing work. Do not call at final exit if your final task response already reports the result.",
 		parameters: {
 			type: "object",
 			additionalProperties: false,

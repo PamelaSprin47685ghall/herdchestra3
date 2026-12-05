@@ -113,7 +113,7 @@ export function validateWritePermission(parsedUri, caller, workerAssignedSet = n
 	}
 	if (role === "worker") {
 		if (parsedUri.field === "status") {
-			return failure("ROLE_FORBIDDEN", "Workers cannot modify Todo status; emit evidence via todo_side and depart via goal so Steward can verify and mark status = done.");
+			return failure("ROLE_FORBIDDEN", "Workers cannot modify Todo status; finish your task with concrete verification evidence so Steward can verify and mark status = done.");
 		}
 		if (parsedUri.field !== "note") {
 			return failure("ROLE_FORBIDDEN", `Workers cannot alter existing Todo contracts (${parsedUri.uri}); create deduced Todos via todo://new:<slug>/... or write /note.`);

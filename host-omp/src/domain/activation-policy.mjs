@@ -49,6 +49,17 @@ export function didTurnAskUser(messages) {
 	return false;
 }
 
+export function didTurnAbort(messages) {
+	if (!Array.isArray(messages)) return false;
+	for (let i = messages.length - 1; i >= 0; i -= 1) {
+		const msg = messages[i];
+		if (!msg || typeof msg !== "object") continue;
+		if (msg.role === "assistant" && msg.stopReason === "aborted") return true;
+		if (msg.role === "user") break;
+	}
+	return false;
+}
+
 export function formatBoardCommandOutput(station, formatStatusLine) {
 	const snap = station.snapshot();
 	const lines = [formatStatusLine(snap)];
@@ -125,9 +136,9 @@ export function roleOf(ctx, registry) {
 	const binding = agentId ? registry.bindingOf(agentId) : null;
 	if (binding) return binding;
 	if (ctx?.agent?.kind && ctx.agent.kind !== "main") {
-		return { role: "external", workerId: null, epoch: null, onTerminal: null };
+		return { role: "external", workerId: null, epoch: null };
 	}
-	return { role: "steward", workerId: null, epoch: null, onTerminal: null };
+	return { role: "steward", workerId: null, epoch: null };
 }
 
 export function sessionKey(ctx) {
@@ -200,10 +211,6 @@ export function hardStopMessage(result) {
 
 export function resumeMessage(result) {
 	return `Todo whiteboard resumed (dispatched: ${result.dispatched.length}).`;
-}
-
-export function isTerminalResult(result) {
-	return Boolean(result && !result.isError && result.details?.stopLoop === true);
 }
 
 export function wakeCapability(pi) {

@@ -51,17 +51,10 @@ function createTestHost({ env = {}, stewardModel = { provider: "kw92/lazy", id: 
 		async runSubprocess(spec) {
 			spawned.push(spec);
 			const binding = wired.registry.bindingOf(spec.id);
-			await binding?.onContract?.([], {
-				goalRuntime: {
-					async createGoal() {},
-					async dropGoal() {},
-					buildContinuationPrompt: () => undefined,
-				},
+			binding?.onContract?.([], {
 				model: stewardModel,
 				configuredThinkingLevel: () => "off",
 			});
-			wired.engine.station.reconcileWorkerGoal(binding.workerId, binding.epoch, "pause", "paused for test");
-			binding?.onTerminal?.("goal");
 			return { exitCode: 0, output: "done" };
 		},
 	});

@@ -11,10 +11,10 @@ import {
 	addChineseReminder,
 	chineseEnv,
 	defaultModelEnv,
+	didTurnAbort,
 	didTurnAskUser,
 	formatBoardCommandOutput,
 	hardStopMessage,
-	isTerminalResult,
 	resumeMessage,
 	retryContext as buildRetryContext,
 	roleOf as pureRoleOf,
@@ -32,11 +32,12 @@ import { installInputBridge } from "../host/input-bridge.mjs";
 import { appendSessionJournal, readSessionJournal } from "../host/journal.mjs";
 import { createKanbanEventBridge } from "../host/kanban-events.mjs";
 import { getProcessRegistry } from "../host/process-registry.mjs";
+import { clearSessionQueues } from "../host/queue-clear.mjs";
 import { createRunHold } from "../host/run-hold.mjs";
 import { createStatusWidget, formatKanbanStatusLine } from "../host/status-widget.mjs";
 import { createTaskRunner, hasRunSubprocess } from "../host/task-runner.mjs";
 import { installToolGate } from "../host/tool-gate.mjs";
-import { installUserAbortCapture } from "../host/user-abort.mjs";
+import { installUserAbortBridge } from "../host/user-abort.mjs";
 import { messageUsage, persistTaskUsage, readBranchUsage } from "../host/usage.mjs";
 import { wireHostDiagnosis } from "./diagnosis.mjs";
 
@@ -103,7 +104,11 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		return false;
 	};
 
-	const runHold = createRunHold({ getRootContext });
+	const runHold = createRunHold({
+		getRootContext,
+		onExternalCancel: (reason) => engine?.station?.onUserAbort(reason),
+	});
+	const userAbortBridge = installUserAbortBridge({ pi, loadOmp: options.loadOmp });
 	const eventBridge = createKanbanEventBridge(pi, () => engine?.station ?? null);
 	const resolveDefaultModel = () =>
 		defaultModelEnv(env) ?? (rootCtx?.model ? `${rootCtx.model.provider}/${rootCtx.model.id}` : null);
@@ -113,7 +118,6 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		registry,
 		getRootContext,
 		getDefaultModel: resolveDefaultModel,
-		getMaxGoalNudges: () => engine?.station?.snapshot()?.limits?.maxNudges ?? Infinity,
 		getBoardCwd: (cwd) => cwd ?? engineCwd,
 		runSubprocessOverride: options.runSubprocess ?? null,
 		extensionPath: options.extensionPath,
@@ -163,6 +167,9 @@ export function wireExtension(pi, env = process.env, options = {}) {
 						async wake(prompt) {
 							const capability = wakeCapability(pi);
 							if (!capability.ok) return capability;
+							if ((selfEngine ?? created).station.snapshot().globalPause) {
+								return { ok: false, error: "Todo whiteboard is paused." };
+							}
 							await pi.sendUserMessage(prompt, { deliverAs: "followUp" });
 							return { ok: true };
 						},
@@ -243,12 +250,9 @@ export function wireExtension(pi, env = process.env, options = {}) {
 			...tool,
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
 				const liveEngine = engineForContext(ctx);
-				const identity = roleOf(ctx);
 				const liveTool = liveEngine.tools.find((t) => t.name === tool.name) ?? tool;
 				if (!guardStage(ctx)) return documentError("This Worker stage is no longer active.");
-				const result = await liveTool.execute(toolCallId, params, signal, onUpdate, ctx);
-				if (isTerminalResult(result)) identity.onTerminal?.(tool.name);
-				return result;
+				return liveTool.execute(toolCallId, params, signal, onUpdate, ctx);
 			},
 		});
 	}
@@ -361,9 +365,10 @@ export function wireExtension(pi, env = process.env, options = {}) {
 				managerToCtx.set(ctx.sessionManager, ctx);
 			}
 			await inputBridge.ready;
+			await userAbortBridge.ready;
 			await statusWidget.attach(ctx);
 			eventBridge.attach();
-			installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
+			userAbortBridge.attach(ctx, (reason) => liveEngine.station.onUserAbort(reason));
 			if (!goalGuard) {
 				goalGuard = createGoalNudgeGuard({
 					ctx,
@@ -396,6 +401,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 				managerToCtx.set(ctx.sessionManager, ctx);
 			}
 			const liveEngine = ensureEngine(targetCwd);
+			userAbortBridge.attach(ctx, (reason) => liveEngine.station.onUserAbort(reason));
 			// On compact, branch state in memory is already current; on switch/branch/clear, rehydrate from branch!
 			const shouldForceHydrate = event?.type !== "session_compact";
 			if (shouldForceHydrate) {
@@ -419,14 +425,15 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		}
 	}
 
-	pi.on("tool_execution_end", (event, ctx) => {
-		roleOf(ctx).onToolDelivered?.(event.toolName, event.isError);
-	});
-
 	pi.on("message_end", (event, ctx) => {
 		const identity = roleOf(ctx);
-		const text = assistantTextOf(event?.message);
-		if (text) identity.onAssistantText?.(text);
+		if (event?.message?.role === "assistant") {
+			identity.onAssistantText?.(assistantTextOf(event.message));
+			if (identity.role === "steward" && event.message.stopReason === "aborted") {
+				clearSessionQueues(ctx?.session, ctx?.session?.agent ?? ctx?.agent);
+				ensureEngine(cwdOf(ctx)).station.onUserAbort("Aborted by user (Esc).");
+			}
+		}
 		const usage = messageUsage(event?.message);
 		if (!usage) return undefined;
 		if (shouldObserveUsage(event.message.stopReason)) identity.onUsage?.(usage);
@@ -458,7 +465,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		if (ctx?.sessionManager && typeof ctx.sessionManager === "object") {
 			managerToCtx.set(ctx.sessionManager, ctx);
 		}
-		installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
+		userAbortBridge.attach(ctx, (reason) => liveEngine.station.onUserAbort(reason));
 		if (typeof event?.prompt === "string") {
 			inputBridge.consumeMinted(event.prompt);
 		}
@@ -493,7 +500,12 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		if (role !== "steward") return undefined;
 		const liveEngine = ensureEngine(cwdOf(ctx));
 		const askedUser = didTurnAskUser(event?.messages);
-		liveEngine.station.onStewardEnd({ askedUser });
+		const aborted = didTurnAbort(event?.messages);
+		if (aborted) {
+			clearSessionQueues(ctx?.session, ctx?.session?.agent ?? ctx?.agent);
+			liveEngine.station.onUserAbort("Aborted by user (Esc).");
+		}
+		liveEngine.station.onStewardEnd({ askedUser, aborted });
 		return undefined;
 	});
 
@@ -516,6 +528,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		}
 		if ((session?.role ?? roleOf(ctx).role) !== "steward") return;
 		inputBridge.dispose();
+		userAbortBridge.dispose();
 		const activeGuard = goalGuard;
 		goalGuard = null;
 		activeGuard?.then((dispose) => dispose()).catch((error) => record("goal-nudge-guard", error));

@@ -198,12 +198,12 @@ export function markStewardActive(state) {
 	};
 }
 
-export function reconcileStewardEnd(state, deliveredSet, { askedUser = false, interactive = true } = {}) {
+export function reconcileStewardEnd(state, deliveredSet, { askedUser = false, aborted = false, interactive = true } = {}) {
 	const idleSteward = {
 		...state.steward,
 		state: "IDLE",
 	};
-	if (state.globalPause) {
+	if (state.globalPause || aborted) {
 		return { wake: false, nudge: false, wakeEpoch: idleSteward.wakeEpoch, nextState: { ...state, steward: idleSteward } };
 	}
 

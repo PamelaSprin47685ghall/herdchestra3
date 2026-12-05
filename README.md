@@ -4,7 +4,7 @@ A zero-paraphrase multi-agent orchestrator for [OMP](https://github.com/can1357/
 
 - **`F-xxx` (Fact)**: User inputs captured across all modes (TUI, RPC, Print, ACP) into `[Todo delta]` frames, mechanically requiring 100% non-whitespace verbatim coverage by root Todo `/key` slices.
 - **`T-xxx` (Todo)**: Fine-grained Dual-DAG nodes (`key` justification + `value` acceptance criterion + `depend` unfinished prerequisites), written via field paths (`todo://new:<slug>/key`, `todo://T-001/status`) and rendered as YAML.
-- **`A-xxx` (Assumption)**: Worker `todo_side` findings and `goal` exit claims delivered to Steward for critical verification before Steward marks `status = done`.
+- **`A-xxx` (Assumption)**: Worker standard task completion outputs and mid-run `todo_side` findings delivered to Steward for critical verification before Steward marks `status = done`.
 - **`W-xxx` (Worker)**: Warm-resumable execution slots dispatched purely by entity ID arrays (`todo_dispatch`, `todo_resurrect`, `todo_cancel`), receiving full or incremental YAML transitive closures with zero free-text paraphrasing.
 
 ## Packages

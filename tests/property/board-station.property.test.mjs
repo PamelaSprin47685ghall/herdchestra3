@@ -247,10 +247,13 @@ describe("P5: Epoch fencing & usage-limit circuit breaker", () => {
 		h.station.writeUri("todo://new:1/value", "Job succeeds", { role: "steward" });
 		h.station.executeDispatch({ todos: ["T-001"] });
 
-		// Cancel bumps epoch from 1 -> 2; stale epoch 1 side/goal calls must fail!
+		// Cancel bumps epoch from 1 -> 2; stale epoch 1 side/stage reconciliations are fenced!
 		expect(h.station.executeCancel({ id: "W-001" }).ok).toBe(true);
 		expect(h.station.executeSide("W-001", 1, { todos: ["T-001"], body: "late" }).ok).toBe(false);
-		expect(h.station.reconcileWorkerGoal("W-001", 1, "complete", "late").ok).toBe(false);
+		expect(h.station.reconcileWorkerStage("W-001", 1, { ok: true, text: "late" }).released).toBe(true);
+		expect(h.station.reconcileWorkerStage("W-001", 1, { ok: true, text: "late" }).released).toBe(false);
+		expect(h.station.snapshot().workers[0].status).toBe("cancelled");
+		expect(h.station.snapshot().assumptions).toHaveLength(0);
 		expect(computeReadyFrontier(h.station.snapshot())).toEqual(["T-001"]);
 
 		// Resurrect W-001 and simulate 429 rate-limit exit -> globalPause
@@ -265,5 +268,56 @@ describe("P5: Epoch fencing & usage-limit circuit breaker", () => {
 		const snap = h.station.snapshot();
 		expect(snap.globalPause).toBe(true);
 		expect(snap.workers[0].status).toBe("queued");
+	});
+});
+
+describe("P6: Standard task completion, side deduplication, and DAG-driven Assumption auto-ack", () => {
+	test("standard Worker exit emits one complete Assumption, suppresses duplicate exit frames after covering todo_side, and auto-acks resolved Assumptions", () => {
+		const h = createHarness();
+		h.station.recordUserFact("Step one. Step two. Step three.");
+		h.station.writeUri("todo://new:1/key", "Step one.", { role: "steward" });
+		h.station.writeUri("todo://new:1/value", "Verify step 1", { role: "steward" });
+		h.station.writeUri("todo://new:2/key", "Step two.", { role: "steward" });
+		h.station.writeUri("todo://new:2/value", "Verify step 2", { role: "steward" });
+		h.station.writeUri("todo://new:3/key", "Step three.", { role: "steward" });
+		h.station.writeUri("todo://new:3/value", "Verify step 3", { role: "steward" });
+
+		// 1. Standard task completion (no todo_side) -> W-001 completed + exact 1 Assumption A-001 (complete)
+		h.station.executeDispatch({ todos: ["T-001"] });
+		h.station.reconcileWorkerStage("W-001", 1, { ok: true, text: "Step 1 verified" });
+		let snap = h.station.snapshot();
+		expect(snap.workers[0].status).toBe("completed");
+		expect(snap.assumptions).toHaveLength(1);
+		expect(snap.assumptions[0]).toMatchObject({ id: "A-001", kind: "complete", key: ["T-001"], value: "Step 1 verified", ack: false });
+
+		// Unseen (!presented) Assumption is NOT silently acked before Steward sees it
+		const wakeEpoch1 = h.wakes.at(-1).wakeEpoch;
+		expect(h.station.claimWakeBatch(wakeEpoch1).claimed).toBe(true);
+		// Once presented, marking T-001 done automatically acknowledges A-001!
+		h.station.writeUri("todo://T-001/status", "done", { role: "steward" });
+		expect(h.station.snapshot().assumptions[0].ack).toBe(true);
+
+		// 2. Worker calls todo_side covering T-002, then exits cleanly -> NO duplicate complete Assumption!
+		h.station.executeDispatch({ todos: ["T-002"] });
+		h.station.executeSide("W-002", 1, { todos: ["T-002"], body: "Step 2 side report" });
+		const wakeEpoch2 = h.wakes.at(-1).wakeEpoch;
+		expect(h.station.claimWakeBatch(wakeEpoch2).claimed).toBe(true);
+		// Steward cites A-002 in a derived Todo -> A-002 auto-acks!
+		h.station.writeUri("todo://new:d/key", "T-002, A-002", { role: "steward" });
+		h.station.writeUri("todo://new:d/value", "Derived follow-up", { role: "steward" });
+		expect(h.station.snapshot().assumptions[1].ack).toBe(true);
+		// W-002 now finishes its turn with post-tool wrapper prose -> zero redundant A-003 minted!
+		h.station.reconcileWorkerStage("W-002", 1, { ok: true, text: "Submitted via todo_side." });
+		snap = h.station.snapshot();
+		expect(snap.workers[1].status).toBe("completed");
+		expect(snap.assumptions).toHaveLength(2);
+
+		// 3. Multi-Todo Worker covers T-002 via todo_side and finishes T-003 in final text -> A-003 scoped only to [T-003]!
+		h.station.executeDispatch({ todos: ["T-002", "T-003"] });
+		h.station.executeSide("W-003", 1, { todos: ["T-002"], body: "T-002 re-verified" });
+		h.station.reconcileWorkerStage("W-003", 1, { ok: true, text: "T-003 final verification" });
+		snap = h.station.snapshot();
+		expect(snap.assumptions).toHaveLength(4);
+		expect(snap.assumptions[3]).toMatchObject({ id: "A-004", kind: "complete", key: ["T-003"], value: "T-003 final verification" });
 	});
 });

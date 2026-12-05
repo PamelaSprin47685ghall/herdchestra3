@@ -37,6 +37,7 @@ export const ROLE_BLACKLIST = {
 	]),
 	worker: new Set([
 		"todo",
+		"goal",
 		"task",
 		"todo_dispatch",
 		"todo_resurrect",

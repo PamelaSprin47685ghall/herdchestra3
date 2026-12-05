@@ -1,4 +1,4 @@
-// Role tool gate, `todo://` virtual path interception, Worker `goal` departure,
+// Role tool gate, `todo://` virtual path interception,
 // and per-path repository write serialization.
 
 import {
@@ -53,28 +53,6 @@ function replace(object, key, descriptor, restore) {
 	});
 }
 
-async function departWithGoal({ engine }, identity, op, invoke, signal) {
-	const workerId = identity.workerId ?? identity.cardId;
-	const { epoch, onTerminal } = identity;
-	signal?.throwIfAborted();
-	const out = await invoke();
-	if (!out?.isError) {
-		const expected = op === "complete" ? "complete" : op === "pause" ? "paused" : "dropped";
-		if (out?.details?.goal?.status !== expected) {
-			return documentError("Native goal did not reach the requested state.", "INVALID_OUTCOME");
-		}
-		const result = engine.station.reconcileWorkerGoal(
-			workerId,
-			epoch,
-			op,
-			identity.lastAssistantText ?? null,
-		);
-		if (!result.ok) return documentError(result.message, result.code);
-		onTerminal?.("goal");
-	}
-	return out;
-}
-
 export function installToolGate({
 	pi,
 	roleOf,
@@ -96,11 +74,8 @@ export function installToolGate({
 
 	function wrap(live, ctx, session, role) {
 		const name = live.name;
-		const workerGoal = role === "worker" && name === "goal";
-		const description = workerGoal
-			? "Worker departure: submit concrete verification evidence via todo_side, then call goal(complete|pause|drop). Steward verifies and marks Todo status = done."
-			: documentDescription(role, name);
-		if (!description && !isWriteTool(name) && !(role === "steward" && name === "goal") && name !== "todo") {
+		const description = documentDescription(role, name);
+		if (!description && !isWriteTool(name) && name !== "todo" && name !== "goal") {
 			return false;
 		}
 		if (originals.has(live)) return false;
@@ -134,12 +109,6 @@ export function installToolGate({
 								: documentError("This Worker stage is no longer active.");
 						const lock = (translated, run) =>
 							writeQueue.serializeWrite(name, translated, ctx.cwd, run, signal);
-
-						if (activeRole === "worker" && name === "goal" && ["complete", "pause", "drop"].includes(params?.op)) {
-							return lock(params, () =>
-								departWithGoal(protocolFor(ctx), identity, params.op, () => invoke(params), signal),
-							);
-						}
 
 						const virtual = hasTodoTarget(name, params, mode);
 						const route = () =>
@@ -278,9 +247,6 @@ export function installToolGate({
 		const reason = documentDenial(identity, name, event.input, mode);
 		if (reason) return { block: true, reason };
 		if (!synced.has(name)) {
-			if (role === "worker" && name === "goal") {
-				return { block: true, reason: "The native goal departure binding is unavailable." };
-			}
 			if (hasTodoTarget(name, event.input)) {
 				return { block: true, reason: "The native todo:// tool binding is unavailable." };
 			}

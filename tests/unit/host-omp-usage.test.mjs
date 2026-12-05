@@ -111,15 +111,13 @@ describe("queue clear", () => {
 
 describe("task runner forwarding", () => {
 	function runner(result, onUsage) {
-		let binding;
-		const registry = { bindAgent(_id, next) { binding = next; }, unbindAgent() {} };
+		const registry = { bindAgent() {}, unbindAgent() {} };
 		return createTaskRunner({
 			pi: {},
 			registry,
 			getRootContext: () => null,
 			runSubprocessOverride: async (opts) => {
 				opts.onProgress({ tokens: 1234 });
-				binding.onTerminal();
 				return { exitCode: 0, output: "ok", ...result };
 			},
 			onUsage,
@@ -143,21 +141,21 @@ describe("task runner forwarding", () => {
 		expect(r.usage).toEqual({ input: 5 });
 		expect(r.model).toBe("p/m");
 		expect(r.contextWindow).toBe(200000);
+		expect(r.aborted).toBe(true);
+		expect(r.ok).toBe(false);
 		expect(order).toEqual(["agent", "session"]);
 		expect(events.map((event) => event.usage)).toEqual([{ input: 5 }]);
 	});
 
 	test("maps resolvedModel (real OMP) or model, and never forwards timeoutMs", async () => {
 		const seen = [];
-		let binding;
 		const make = (result) =>
 			createTaskRunner({
 				pi: {},
-				registry: { bindAgent(_id, next) { binding = next; }, unbindAgent() {} },
+				registry: { bindAgent() {}, unbindAgent() {} },
 				getRootContext: () => null,
 				runSubprocessOverride: async (opts) => {
 					seen.push(opts);
-					binding.onTerminal();
 					return { exitCode: 0, output: "ok", ...result };
 				},
 			});

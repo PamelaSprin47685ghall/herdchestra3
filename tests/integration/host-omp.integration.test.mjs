@@ -5,8 +5,8 @@
 //   2. Built-in `todo` tool removed across Steward & Worker; `todo://` listing forbidden.
 //   3. Mechanical 100% non-whitespace verbatim `/key` coverage gate & uncovered nudge.
 //   4. Full zero-paraphrase lifecycle: Fact -> Dual-DAG Todos -> `todo_dispatch` closure YAML ->
-//      Worker deduced `todo://new:*` (Ready Frontier push) + `todo_side` Assumption + `goal(complete)` ->
-//      Steward `status = done` unlock -> `todo_resurrect` incremental closure -> Fact auto-`done` -> quiescence.
+//      Worker deduced `todo://new:*` (Ready Frontier push) + standard task completion Assumption ->
+//      Steward `status = done` unlock (auto-acking Assumption) -> Fact auto-`done` -> quiescence.
 //   5. Pure official `.jsonl` session journal (`herdchestra3:state`) with `/branch` & `/rewind` fidelity
 //      and zero `.kanban/` directory on disk.
 
@@ -219,7 +219,7 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		await pi.emit("session_shutdown", {}, rootCtx);
 	});
 
-	test("enforces built-in `todo` removal, `todo://` field routing, verbatim coverage nudge, Dual-DAG closure dispatch, Worker side/goal, and .jsonl rewind", async () => {
+	test("enforces built-in `todo` & `goal` removal, `todo://` field routing, verbatim coverage nudge, Dual-DAG closure dispatch, standard Worker completion, and .jsonl rewind", async () => {
 		const cwd = makeTempDir();
 		writeFileSync(path.join(cwd, "target.txt"), "v1\n", "utf8");
 
@@ -234,14 +234,15 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 			async runSubprocess(spec) {
 				workerRuns.push(spec);
 				const binding = wired.registry.bindingOf(spec.id);
-				await binding.onContract([], {
-					goalRuntime: {
-						async createGoal() {},
-						async dropGoal() {},
-						buildContinuationPrompt: () => undefined,
-					},
+				binding.onContract([], {
 					model: { provider: "kw92/lazy", id: "argon" },
 					configuredThinkingLevel: () => "low",
+				});
+
+				// Worker cannot invoke `goal` either
+				const workerCtx = { agent: { id: spec.id }, cwd };
+				expect(await pi.emit("tool_call", { toolName: "goal", input: { op: "complete" } }, workerCtx)).toMatchObject({
+					block: true,
 				});
 
 				// Worker creates a deduced infrastructure Todo on the shared whiteboard!
@@ -254,21 +255,13 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 				wired.engine.station.writeUri("todo://new:infra/key", "T-001", workerCaller);
 				wired.engine.station.writeUri("todo://new:infra/value", "Verify v2 newline invariant", workerCaller);
 
-				// Worker edits repo file & emits concrete Assumption via todo_side, then departs via goal(complete)
+				// Worker edits repo file & finishes as a standard task (zero goalRuntime, zero redundant exit ceremony)
 				writeFileSync(path.join(cwd, "target.txt"), "v2\n", "utf8");
-				const workerCtx = { agent: { id: spec.id }, cwd };
-				const sideOut = await pi.tools.get("todo_side").execute(
-					"s1",
-					{ todos: ["T-001"], body: "Updated target.txt to v2; verified content === 'v2\\n'." },
-					undefined,
-					undefined,
-					workerCtx,
-				);
-				expect(sideOut.isError).toBeUndefined();
-
-				wired.engine.station.reconcileWorkerGoal(binding.workerId, binding.epoch, "complete", "target.txt updated");
-				binding.onTerminal("goal");
-				return { exitCode: 0, output: "done", resolvedModel: "kw92/lazy/argon:low" };
+				return {
+					exitCode: 0,
+					output: "Updated target.txt to v2; verified content === 'v2\\n'.",
+					resolvedModel: "kw92/lazy/argon:low",
+				};
 			},
 		});
 
@@ -350,22 +343,23 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		expect(workerRuns[0].task).toContain("把 target.txt 改成 v2。");
 		expect(workerRuns[0].task).toContain("精确变为 v2\\n");
 
-		// Steward received wake with Worker's Assumption A-001 + goal exit A-002 + Worker-created ready T-003!
+		// Steward received wake with Worker's standard task completion Assumption A-001 + Worker-created ready T-003!
 		expect(pi.wakeMessages.length).toBeGreaterThanOrEqual(2);
 		const wakeText = pi.wakeMessages.at(-1).prompt;
 		expect(wakeText).toContain("A-001");
 		expect(wakeText).toContain("T-003");
 		expect(wakeText).toContain("Updated target.txt to v2");
 
-		// Steward verifies, marks T-001, T-002, T-003 done, acknowledges A-001 & A-002 -> F-001 auto-transitions to `done`!
+		// Steward verifies and marks T-001, T-002, T-003 done -> A-001 auto-acks and F-001 auto-transitions to `done`!
 		await pi.emit("before_agent_start", { prompt: wakeText, systemPrompt: [] }, rootCtx);
 		const done1 = await writeTool.execute("s1", { path: "todo://T-001/status", content: "done" }, undefined, undefined, rootCtx);
 		expect(done1.details.newlyReady).toContain("T-002");
 		await writeTool.execute("s2", { path: "todo://T-002/status", content: "done" }, undefined, undefined, rootCtx);
 		await writeTool.execute("s3", { path: "todo://T-003/status", content: "done" }, undefined, undefined, rootCtx);
-		await pi.tools.get("todo_ack").execute("a1", { todos: ["A-001", "A-002"] }, undefined, undefined, rootCtx);
 
 		const doneSnap = wired.engine.station.snapshot();
+		expect(doneSnap.assumptions).toHaveLength(1);
+		expect(doneSnap.assumptions[0].ack).toBe(true);
 		expect(doneSnap.facts[0].status).toBe("done");
 		expect(doneSnap.active).toBe(false);
 		expect(existsSync(path.join(cwd, ".kanban"))).toBe(false);

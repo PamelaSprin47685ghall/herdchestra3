@@ -6,7 +6,7 @@
 
 import { record } from "./diagnostics.mjs";
 
-export function createRunHold({ getRootContext }) {
+export function createRunHold({ getRootContext, onExternalCancel = null }) {
 	let held = false;
 	let releaseJob = null;
 	const waiters = new Set();
@@ -36,6 +36,7 @@ export function createRunHold({ getRootContext }) {
 			if (releaseJob === release) releaseJob = null;
 			if (jobId !== null) {
 				try {
+					jobs.cancel?.(jobId);
 					jobs.acknowledgeDeliveries?.([jobId]);
 				} catch (error) {
 					record("run-hold", error, { phase: "ack" });
@@ -48,8 +49,37 @@ export function createRunHold({ getRootContext }) {
 			jobId = jobs.register(
 				"herd3-kanban",
 				"Kanban background cards active",
-				async () => {
-					await promise;
+				async (signal) => {
+					const onAbort = () => {
+						if (done) return;
+						release();
+						try {
+							onExternalCancel?.("Aborted by user (Esc).");
+						} catch (error) {
+							record("run-hold", error, { phase: "external-cancel" });
+						}
+					};
+					if (signal && typeof signal.addEventListener === "function") {
+						if (signal.aborted) {
+							onAbort();
+							return "";
+						}
+						signal.addEventListener("abort", onAbort, { once: true });
+					}
+					try {
+						await promise;
+					} finally {
+						if (signal && typeof signal.removeEventListener === "function") {
+							signal.removeEventListener("abort", onAbort);
+						}
+						if (jobId !== null) {
+							try {
+								jobs.acknowledgeDeliveries?.([jobId]);
+							} catch (error) {
+								record("run-hold", error, { phase: "ack-finally" });
+							}
+						}
+					}
 					return "";
 				},
 				ownerId ? { ownerId } : undefined,

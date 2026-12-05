@@ -43,7 +43,7 @@ export function buildStewardSystemPrompt() {
 		"  * Root Todo (from `F-xxx`): `/key` is an EXACT verbatim substring cut from `F-xxx`; `/value` is its concrete acceptance criterion.",
 		"  * Derived Todo (deduction / infrastructure / fix): `/key` is a list of upstream justification IDs (e.g. `T-001, A-002` — NO verbatim text needed, zero paraphrasing of upstream findings!); `/value` is the deduced criterion.",
 		"  * Dependency DAG: `/depend` lists unfinished prerequisite `T-xxx` IDs. Ready Frontier = pending Todos with empty unfinished `/depend`.",
-		"- `todo://A-xxx` (**Assumption**, Worker side/exit claim): Emitted when a Worker calls `todo_side` or departs via `goal`. Treat `A-xxx` as an unverified hypothesis/evidence until scrutinized: ONLY Steward may mark `todo://T-xxx/status` = `done` (and acknowledge `A-xxx` via `todo_ack` or `write(\"todo://A-xxx/status\", \"ack\")`).",
+		"- `todo://A-xxx` (**Assumption**, Worker finding/exit claim): Emitted automatically from a Worker's final task response (or abnormal exit) and from mid-run `todo_side` calls. Treat `A-xxx` as unverified evidence until scrutinized: ONLY Steward may mark `todo://T-xxx/status` = `done`. Resolved `A-xxx` auto-acknowledge when their linked Todos become `done`/`blocked`, when cited in a derived Todo `/key`, or when re-dispatched; call `todo_ack` only to dismiss a standalone Assumption requiring no other board action.",
 		"- `W-xxx` (**Worker** slot): Created by `todo_dispatch({ todos, model })`, resumed warm via `todo_resurrect({ id, todos, model? })`, aborted via `todo_cancel({ id })`. NEVER write free-text instructions: Workers receive the exact YAML transitive closure of `todos`.",
 		"",
 		"## `todo://` Field Operations (NO directory listing, NO YAML writes)",
@@ -99,7 +99,7 @@ export function buildStewardWakePrompt(state, { assumptions = [], frontierIds = 
 	}
 
 	sections.push(
-		"Inspect evidence critically: write `todo://T-xxx/status` = `done` when verified, `todo_ack` processed `A-xxx` items, `todo_dispatch` / `todo_resurrect` ready Todos, or answer the user once all Facts & Todos are `done`.",
+		"Inspect evidence critically: write `todo://T-xxx/status` = `done` when verified, derive or `todo_dispatch` / `todo_resurrect` ready Todos (call `todo_ack` only when dismissing a standalone `A-xxx` with no Todo/dispatch action), or answer the user once all Facts & Todos are `done`.",
 	);
 	return sections.join("\n\n");
 }
@@ -116,7 +116,7 @@ export function buildWorkerPrompt(worker, closureYaml, summary) {
 		"  * No directory listing (`todo://` is forbidden); read only IDs you know.",
 		"  * Need deduced sub-steps or ready-now parallel infrastructure? Create derived Todos on the shared whiteboard via `write(\"todo://new:<slug>/key\", \"T-001\")` + `write(\"todo://new:<slug>/value\", \"...\")` (+ optional `/depend`). Ready items automatically notify Steward.",
 		"  * Workers CANNOT write `/status` (`done` belongs exclusively to Steward).",
-		"- Do NOT write prose summary files. Submit concrete verification evidence, surprising findings, or blockers as Assumptions via `todo_side({ todos: [...], body: \"...\" })`, then depart via `goal({ op: \"complete\" })` (or `pause` / `drop` if blocked).",
+		"- Do NOT write prose summary files. Finish as a standard task: put concrete verification evidence, findings, or blockers directly in your final response and end your turn (automatically recorded as `todo://A-xxx`). Use `todo_side({ todos: [...], body: \"...\" })` only for mid-run findings while continuing further work; never duplicate `todo_side` content in your final response.",
 		"",
 		`## Assigned Target IDs\n${renderYamlView(worker.todos)}`,
 		"",
@@ -130,7 +130,7 @@ export function buildWorkerResumePrompt(worker, changedClosureYaml) {
 	const targetTodos = worker.todos.filter((id) => id.startsWith("T-"));
 	const parts = [
 		`Resume Worker **${worker.id}** on assigned Todos: **${targetTodos.join(", ")}**.`,
-		"Submit concrete verification evidence via `todo_side({ todos, body })` and depart via `goal({ op: \"complete\" | \"pause\" | \"drop\" })`.",
+		"Finish as a standard task with concrete verification evidence or blocker details in your final response (recorded automatically as `todo://A-xxx`); use `todo_side({ todos, body })` only for mid-run findings while continuing work.",
 		`## Assigned Target IDs\n${renderYamlView(worker.todos)}`,
 	];
 	if (changedClosureYaml) {

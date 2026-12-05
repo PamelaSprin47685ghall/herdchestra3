@@ -42,7 +42,7 @@ function start(role, { live = true } = {}) {
 }
 
 for (const [role, allowed, forbidden] of [
-	["worker", ["bash", "eval", "read", "edit", "write", "goal", "todo_side"], ["todo", "task", "todo_dispatch"]],
+	["worker", ["bash", "eval", "read", "edit", "write", "todo_side"], ["todo", "goal", "task", "todo_dispatch"]],
 	["steward", ["read", "edit", "write", "todo_dispatch"], ["todo", "goal", "bash", "eval", "task", "todo_side"]],
 ]) {
 	test(`${role} blacklists built-in todo and enforces exact role tool gate`, async () => {
@@ -62,7 +62,7 @@ for (const [role, allowed, forbidden] of [
 test("worker tool selection falls back to extension API without a live session", async () => {
 	const { handlers, ctx, pi, extensionSelections, sessionSelections } = start("worker", { live: false });
 	await handlers.get("session_start")({}, ctx);
-	expect(pi.getActiveTools()).toEqual(["bash", "eval", "read", "edit", "write", "goal", "todo_side"]);
+	expect(pi.getActiveTools()).toEqual(["bash", "eval", "read", "edit", "write", "todo_side"]);
 	expect(extensionSelections).toEqual([pi.getActiveTools()]);
 	expect(sessionSelections).toEqual([]);
 });

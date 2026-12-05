@@ -79,7 +79,6 @@ export function createTaskRunner({
 	registry,
 	getRootContext,
 	getDefaultModel = null,
-	getMaxGoalNudges = () => Infinity,
 	getBoardCwd = null,
 	runSubprocessOverride = null,
 	runtime = pi?.pi,
@@ -87,31 +86,6 @@ export function createTaskRunner({
 	onUsage = null,
 }) {
 	let launchSeq = 0;
-
-	async function enableGoalTool(session) {
-		if (typeof session.getEnabledToolNames !== "function" || typeof session.setActiveToolsByName !== "function") return;
-		const names = session.getEnabledToolNames().filter((name) => name !== "todo");
-		if (!names.includes("goal")) await session.setActiveToolsByName([...names, "goal"]);
-		if (!session.getEnabledToolNames().includes("goal")) {
-			throw new Error("OMP goal tool unavailable for Worker session");
-		}
-	}
-
-	async function armGoal(session, objective) {
-		const goal = session?.goalRuntime;
-		if (!goal?.createGoal || !goal?.dropGoal || !goal?.buildContinuationPrompt) {
-			throw new Error("OMP task goal runtime unavailable");
-		}
-		await goal.dropGoal();
-		await goal.createGoal({ objective });
-		try {
-			await enableGoalTool(session);
-		} catch (error) {
-			await goal.dropGoal();
-			throw error;
-		}
-		return goal;
-	}
 
 	async function run(spec, { cwd: boundCwd = null, engine = null } = {}) {
 		const capturedCwd = getBoardCwd?.(boundCwd) ?? null;
@@ -153,8 +127,6 @@ export function createTaskRunner({
 
 		let sessionResumed = false;
 		const runController = new AbortController();
-		let terminalTool;
-		let terminalCommitted = false;
 		const ompRegistry = runtime?.AgentRegistry?.global();
 		const lifecycle = runtime?.AgentLifecycleManager?.global();
 		let nativeStarted = false;
@@ -199,19 +171,6 @@ export function createTaskRunner({
 			spec.signal.addEventListener("abort", onExternalAbort, { once: true });
 		}
 
-		const onTerminal = (name) => {
-			terminalTool = name;
-			terminalCommitted = true;
-			registry.detachAgentSession?.(binding);
-			clearSessionQueues(liveSession, liveAgent);
-		};
-		const onToolDelivered = (name, isError) => {
-			if (terminalTool && name === terminalTool && !isError) {
-				terminalTool = undefined;
-				setImmediate(() => runController.abort("TODO_TERMINAL"));
-			}
-		};
-
 		let resuming = false;
 		let observedContract;
 		let lastUsage;
@@ -220,8 +179,6 @@ export function createTaskRunner({
 		let admitted = false;
 		let followUpReady = false;
 		let contractVerified = false;
-		let goal;
-		let goalError;
 		let key;
 		let resumeController;
 		const ref = spec.sessionRef;
@@ -236,7 +193,7 @@ export function createTaskRunner({
 			sessionKey: workerId,
 			engine,
 			onSuperseded: () => abortRun("TODO_SUPERSEDED"),
-			isActive: () => !runController.signal.aborted && !terminalCommitted && (spec.isActive?.() ?? true),
+			isActive: () => !runController.signal.aborted && (spec.isActive?.() ?? true),
 			accepts(ctx) {
 				const session = nativeStarted ? ompRegistry?.get(agentId)?.session : null;
 				return !session?.sessionManager || !ctx?.sessionManager || session.sessionManager === ctx.sessionManager;
@@ -249,10 +206,8 @@ export function createTaskRunner({
 				liveSession = session;
 				if (stopped) abortLive();
 			},
-			onTerminal,
-			onToolDelivered,
 			onAssistantText(text) {
-				if (typeof text === "string" && text.trim()) lastAssistantText = text;
+				lastAssistantText = typeof text === "string" && text.trim() ? text : null;
 			},
 			get lastAssistantText() {
 				return lastAssistantText;
@@ -266,16 +221,7 @@ export function createTaskRunner({
 				admitted = true;
 				spec.onContextManifest?.(spec.contextManifest);
 			},
-			async onContract(tools, session) {
-				if (!binding.isActive()) return;
-				if (!goal && !goalError) {
-					try {
-						goal = await armGoal(session, resuming ? spec.resumePrompt : spec.prompt);
-					} catch (error) {
-						goalError = error;
-						runController.abort("TODO_GOAL_UNAVAILABLE");
-					}
-				}
+			onContract(tools, session) {
 				if (!binding.isActive()) return;
 				const enabled = session?.getEnabledToolNames?.();
 				const inventory = enabled && session?.getAllToolInfos?.();
@@ -343,7 +289,6 @@ export function createTaskRunner({
 				},
 				onToolResult(toolResult) {
 					const name = toolResult?.tool ?? toolResult?.toolName;
-					onToolDelivered(name, toolResult?.isError);
 					spec.onLog?.({
 						type: "tool",
 						toolName: name ?? "unknown",
@@ -404,7 +349,6 @@ export function createTaskRunner({
 					if (registered?.session) {
 						contractVerified = liveContractMatches(ref, registered.session);
 						if (!contractVerified) throw new Error("Live task session contract drifted.");
-						goal = await armGoal(registered.session, spec.resumePrompt);
 					}
 					runController.signal.throwIfAborted();
 					singleResult = await reportTurn(
@@ -424,7 +368,9 @@ export function createTaskRunner({
 					);
 					sessionResumed =
 						!resumeController.signal.aborted &&
-						(terminalCommitted || (singleResult?.exitCode === 0 && !singleResult?.error && !singleResult?.aborted));
+						singleResult?.exitCode === 0 &&
+						!singleResult?.error &&
+						!singleResult?.aborted;
 				} catch (error) {
 					record("task-runner", error, { workerId, phase: "revive" });
 					if (!runController.signal.aborted && registered?.status === "parked" && !registered.session) {
@@ -434,15 +380,12 @@ export function createTaskRunner({
 				resuming = false;
 			}
 
-			if (!sessionResumed && !terminalCommitted && !runController.signal.aborted) {
+			if (!sessionResumed && !runController.signal.aborted) {
 				admitted = false;
 				spec.onContextManifest?.(null);
-				if (goal) {
-					await goal.dropGoal();
-					goal = undefined;
-				}
 				observedContract = undefined;
 				lastUsage = undefined;
+				lastAssistantText = null;
 				spec.onSessionRef?.(null);
 				await mkdir(artifactsDir, { recursive: true });
 				const old = ompRegistry?.get(agentId);
@@ -473,62 +416,20 @@ export function createTaskRunner({
 				);
 			}
 
-			if (goalError) throw goalError;
-			if (!goal && !terminalCommitted && !runController.signal.aborted) {
-				throw new Error("Worker task started without an OMP goal runtime");
-			}
-			for (
-				let n = 0;
-				goal &&
-				n < getMaxGoalNudges() &&
-				!terminalCommitted &&
-				!runController.signal.aborted &&
-				singleResult?.exitCode === 0 &&
-				!singleResult?.error &&
-				!singleResult?.aborted;
-				n++
-			) {
-				const message =
-					goal.buildContinuationPrompt() ??
-					"Continue assigned Todos, submit concrete evidence via todo_side, and depart using goal(complete), goal(pause), or goal(drop).";
-				if (typeof runtime?.runSubagentFollowUpTurn !== "function") {
-					throw new Error("OMP task goal continuation unavailable");
-				}
-				singleResult = await reportTurn(
-					await runtime.runSubagentFollowUpTurn({
-						...shared,
-						get message() {
-							runController.signal.throwIfAborted();
-							return message;
-						},
-					}),
-				);
-			}
-
-			if (
-				!terminalCommitted &&
-				!runController.signal.aborted &&
-				singleResult?.exitCode === 0 &&
-				!singleResult?.error &&
-				!singleResult?.aborted
-			) {
-				throw new Error("Worker stopped without a terminal goal operation after exhausting continuation nudges.");
-			}
-
-			const { output: outputText, rawError } = nativeResultDetails(singleResult, terminalCommitted);
+			const { output: outputText, rawError, exitCode } = nativeResultDetails(singleResult);
+			const outcome = runOutcome({ singleResult, signalAborted: stopped, rawError });
 
 			spec.onLog?.({
 				type: "stage_end",
 				role: "worker",
 				epoch: spec.epoch,
-				terminalCommitted,
 				sessionResumed,
-				exitCode: terminalCommitted ? 0 : (singleResult?.exitCode ?? 1),
-				error: terminalCommitted ? null : rawError,
+				exitCode: outcome.ok ? 0 : exitCode,
+				error: outcome.ok ? null : rawError,
 				text: outputText.slice(0, 2000),
 			});
 
-			if (terminalCommitted || singleResult?.aborted || spec.signal?.aborted) {
+			if (singleResult?.aborted || stopped || spec.signal?.aborted) {
 				clearSessionQueues(singleResult?.session, singleResult?.agent ?? singleResult?.session?.agent);
 			}
 
@@ -543,7 +444,6 @@ export function createTaskRunner({
 						ref,
 						key,
 						checkpointRef,
-						terminalCommitted,
 						exitCode: singleResult?.exitCode,
 						rawError,
 						aborted: singleResult?.aborted,
@@ -556,14 +456,12 @@ export function createTaskRunner({
 						effort: spec.effort,
 						observedContract,
 					});
-			const outcome = runOutcome({ singleResult, terminalCommitted, signalAborted: stopped, rawError });
 
 			return {
 				...outcome,
 				text: outputText || lastAssistantText || "",
 				error: outcome.error,
-				sessionError: terminalCommitted ? null : rawError,
-				terminalCommitted,
+				sessionError: outcome.ok ? null : rawError,
 				sessionResumed,
 				sessionRef,
 				...(preferredUsage(lastUsage, usage) ? { usage: preferredUsage(lastUsage, usage) } : {}),
@@ -572,33 +470,24 @@ export function createTaskRunner({
 			};
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			if (!terminalCommitted) record("task-runner", error, { workerId });
+			record("task-runner", error, { workerId });
 			spec.onLog?.({
 				type: "stage_end",
 				role: "worker",
 				epoch: spec.epoch,
-				terminalCommitted,
 				sessionResumed,
-				error: terminalCommitted ? null : message,
+				error: message,
 			});
 			return {
-				ok: terminalCommitted,
-				aborted: !terminalCommitted && stopped,
+				ok: false,
+				aborted: stopped,
 				text: "",
-				error: terminalCommitted ? null : message,
-				sessionError: terminalCommitted ? null : message,
-				terminalCommitted,
+				error: message,
+				sessionError: message,
 				sessionResumed,
 			};
 		} finally {
 			registry.unbindAgent(agentId, binding);
-			if (goal) {
-				try {
-					await goal.dropGoal();
-				} catch (error) {
-					record("task-runner", error, { workerId, phase: "goal-disarm" });
-				}
-			}
 			if (stopped && nativeStarted) {
 				const prior = nativeRefAtAbort ?? (!registry.bindingOf?.(agentId) ? ompRegistry?.get(agentId) : undefined);
 				await abortPromise;
