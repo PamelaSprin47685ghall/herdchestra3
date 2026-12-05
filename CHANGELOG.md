@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.1.0 - 2026-12-05
+
+- **Standard OMP task completion for Workers**: remove Worker `goal` mode (`goalRuntime`, `armGoal` prompt duplication, infinite goal continuation nudges, and `TODO_TERMINAL` forced aborts), blacklist `goal` for Workers alongside `todo`, and preserve real subprocess startup/exit errors instead of masking them.
+- **Orthogonal Assumption lifecycle**: turn standard Worker completion output directly into `A-xxx (kind: complete)`, suppress duplicate empty exit frames when all assigned Todos were already covered by `todo_side` in that epoch (scoping multi-Todo exits to uncovered Todos), and automatically acknowledge presented `A-xxx` items when resolved by Todo `done`/`blocked`, `/key` citation, or re-dispatch.
+- **Reliable `Esc` user abort**: capture native abort across `AgentSession.prototype.abort` (strictly isolated to registered Steward sessions), Steward `message_end`/`agent_end` `stopReason: "aborted"`, and external `runHold` cancellation; abort active Workers to `paused`, fence in-flight wakes, clear queues, release `runHold`, and resume cleanly on the next real user prompt.
+
 ## 4.0.0 - 2026-12-05
 
 - **Clean-break zero-paraphrase rewrite (`F / T / A / W` over `todo://`)**: remove the built-in `todo` tool, QA role/workflow (`kanban_verdict`, `in-review`), `SKILL.md` report deliverables, `.kanban/` disk storage, and `kanban://` directory listing; replace them with the field-addressed `todo://` shared whiteboard (`todo://F-xxx`, `todo://T-xxx/<field>`, `todo://A-xxx`, `todo://new:<slug>/<field>`) where YAML is strictly for read/closure rendering.
