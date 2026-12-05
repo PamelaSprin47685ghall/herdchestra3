@@ -3,11 +3,9 @@
 // Wake sources:
 //   1. Unpresented Worker Assumptions (`A-xxx` where `!a.presented`).
 //   2. Newly ready frontier Todo IDs (`T-xxx` entering Ready(state) not yet pushed).
-//   3. End-of-turn nudges when Steward leaves a user Fact (`F-xxx`) uncovered
-//      or leaves unacknowledged Assumptions / ready Todos in unattended mode.
 
 import { computeFactCoverage } from "./fact-coverage.mjs";
-import { cloneAssumption, isSelfWorker } from "./primitives.mjs";
+import { cloneAssumption } from "./primitives.mjs";
 import { computeReadyFrontier } from "./todo-dag.mjs";
 
 export const STEWARD_STATES = Object.freeze(["IDLE", "WAKING", "ACTIVE"]);
@@ -23,22 +21,6 @@ export function uncoveredFactsOf(state) {
 
 export function hasActiveWorkers(state) {
 	return state.workers.some((w) => w.status === "queued" || w.status === "running");
-}
-
-export function hasActiveSubagentWorkers(state) {
-	return state.workers.some((w) => !isSelfWorker(w) && (w.status === "queued" || w.status === "running"));
-}
-
-function pendingSelfDispatchedTodoIds(state) {
-	const pendingSet = new Set(state.todos.filter((t) => t.status === "pending").map((t) => t.id));
-	const ids = [];
-	for (const w of state.workers) {
-		if (!isSelfWorker(w) || (w.status !== "running" && w.status !== "queued")) continue;
-		for (const id of w.todos) {
-			if (pendingSet.has(id) && !ids.includes(id)) ids.push(id);
-		}
-	}
-	return ids;
 }
 
 export function hasPendingTodos(state) {
@@ -66,21 +48,8 @@ export function isBoardActive(state) {
 	);
 }
 
-export function shouldHoldRun(state, { interactive = false, runningCount = 0 } = {}) {
-	if (state.globalPause) return false;
-	if (state.steward.awaitingUser) return false;
-	if (!isBoardActive(state)) return false;
-	if (
-		!interactive &&
-		runningCount === 0 &&
-		!hasActiveSubagentWorkers(state) &&
-		!hasUnpresentedAssumptions(state) &&
-		state.steward.state === "IDLE" &&
-		state.steward.wakeNudgeStreak >= state.limits.maxNudges
-	) {
-		return false;
-	}
-	return true;
+export function shouldHoldRun(state) {
+	return !state.globalPause && !state.steward.awaitingUser && isBoardActive(state);
 }
 
 export function computeUndeliveredFrontier(state, deliveredSet) {
@@ -114,7 +83,6 @@ export function planWakeForSignals(state, { hasNewFrontier = false } = {}) {
 	const wakeEpoch = state.steward.wakeEpoch + 1;
 	return {
 		wake: true,
-		nudge: false,
 		wakeEpoch,
 		nextState: {
 			...state,
@@ -128,9 +96,9 @@ export function planWakeForSignals(state, { hasNewFrontier = false } = {}) {
 	};
 }
 
-export function claimWakeSignals(state, wakeEpoch, deliveredSet, { nudge = false } = {}) {
+export function claimWakeSignals(state, wakeEpoch, deliveredSet) {
 	if (state.globalPause || state.steward.state !== "WAKING" || state.steward.wakeEpoch !== wakeEpoch) {
-		return { ok: false, assumptions: [], assumptionIds: [], frontierIds: [], uncovered: [], nextState: state };
+		return { ok: false, assumptions: [], assumptionIds: [], frontierIds: [], nextState: state };
 	}
 
 	const assumptions = [];
@@ -146,29 +114,12 @@ export function claimWakeSignals(state, wakeEpoch, deliveredSet, { nudge = false
 	const frontierIds = computeUndeliveredFrontier(state, deliveredSet);
 	for (const id of frontierIds) deliveredSet.add(id);
 
-	const uncovered = nudge ? uncoveredFactsOf(state) : [];
-	const unackedForNudge =
-		nudge && assumptions.length === 0
-			? nextAssumptions.filter((a) => !a.ack).map(cloneAssumption)
-			: [];
-	const allAssumptions = assumptions.length > 0 ? assumptions : unackedForNudge;
-	const readyForNudge =
-		nudge &&
-		frontierIds.length === 0 &&
-		uncovered.length === 0 &&
-		allAssumptions.length === 0 &&
-		!hasActiveSubagentWorkers(state)
-			? [...new Set([...computeReadyFrontier(state), ...pendingSelfDispatchedTodoIds(state)])]
-			: [];
-	const allFrontierIds = frontierIds.length > 0 ? frontierIds : readyForNudge;
-
-	if (allAssumptions.length === 0 && allFrontierIds.length === 0 && uncovered.length === 0) {
+	if (assumptions.length === 0 && frontierIds.length === 0) {
 		return {
 			ok: false,
 			assumptions: [],
 			assumptionIds: [],
 			frontierIds: [],
-			uncovered: [],
 			nextState: {
 				...state,
 				steward: { ...state.steward, state: "IDLE" },
@@ -178,10 +129,9 @@ export function claimWakeSignals(state, wakeEpoch, deliveredSet, { nudge = false
 
 	return {
 		ok: true,
-		assumptions: allAssumptions,
+		assumptions,
 		assumptionIds,
-		frontierIds: allFrontierIds,
-		uncovered,
+		frontierIds,
 		nextState: {
 			...state,
 			revision: assumptionIds.length > 0 ? state.revision + 1 : state.revision,
@@ -223,13 +173,13 @@ export function markStewardActive(state) {
 	};
 }
 
-export function reconcileStewardEnd(state, deliveredSet, { askedUser = false, aborted = false, interactive = true } = {}) {
+export function reconcileStewardEnd(state, deliveredSet, { askedUser = false, aborted = false } = {}) {
 	const idleSteward = {
 		...state.steward,
 		state: "IDLE",
 	};
 	if (state.globalPause || aborted) {
-		return { wake: false, nudge: false, wakeEpoch: idleSteward.wakeEpoch, nextState: { ...state, steward: idleSteward } };
+		return { wake: false, wakeEpoch: idleSteward.wakeEpoch, nextState: { ...state, steward: idleSteward } };
 	}
 
 	const undeliveredFrontier = computeUndeliveredFrontier(state, deliveredSet);
@@ -237,7 +187,6 @@ export function reconcileStewardEnd(state, deliveredSet, { askedUser = false, ab
 		const wakeEpoch = idleSteward.wakeEpoch + 1;
 		return {
 			wake: true,
-			nudge: false,
 			wakeEpoch,
 			nextState: {
 				...state,
@@ -245,7 +194,6 @@ export function reconcileStewardEnd(state, deliveredSet, { askedUser = false, ab
 					...idleSteward,
 					state: "WAKING",
 					awaitingUser: false,
-					wakeNudgeStreak: 0,
 					wakeEpoch,
 				},
 			},
@@ -255,7 +203,6 @@ export function reconcileStewardEnd(state, deliveredSet, { askedUser = false, ab
 	if (askedUser) {
 		return {
 			wake: false,
-			nudge: false,
 			wakeEpoch: idleSteward.wakeEpoch,
 			nextState: {
 				...state,
@@ -267,38 +214,8 @@ export function reconcileStewardEnd(state, deliveredSet, { askedUser = false, ab
 		};
 	}
 
-	const uncovered = uncoveredFactsOf(state);
-	const needsCoverageNudge = uncovered.length > 0 && idleSteward.wakeNudgeStreak < state.limits.maxNudges;
-	const needsUnattendedNudge =
-		!interactive &&
-		(hasUnackedAssumptions(state) ||
-			(!hasActiveSubagentWorkers(state) &&
-				(computeReadyFrontier(state).length > 0 || pendingSelfDispatchedTodoIds(state).length > 0))) &&
-		idleSteward.wakeNudgeStreak < state.limits.maxNudges;
-
-	if (needsCoverageNudge || needsUnattendedNudge) {
-		const wakeEpoch = idleSteward.wakeEpoch + 1;
-		return {
-			wake: true,
-			nudge: true,
-			wakeEpoch,
-			nextState: {
-				...state,
-				revision: state.revision + 1,
-				steward: {
-					...idleSteward,
-					state: "WAKING",
-					awaitingUser: false,
-					wakeNudgeStreak: idleSteward.wakeNudgeStreak + 1,
-					wakeEpoch,
-				},
-			},
-		};
-	}
-
 	return {
 		wake: false,
-		nudge: false,
 		wakeEpoch: idleSteward.wakeEpoch,
 		nextState: {
 			...state,

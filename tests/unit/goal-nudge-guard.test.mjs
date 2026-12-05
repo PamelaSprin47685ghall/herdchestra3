@@ -26,6 +26,8 @@ describe("goal nudge guard", () => {
 		for (const state of [
 			board({ counts: { workersQueued: 1 } }),
 			board({ counts: { workersRunning: 1 } }),
+			board({ workers: [{ status: "queued", self: false, model: "external" }] }),
+			board({ workers: [{ status: "running", self: false, model: "external" }] }),
 			board({ runningCount: 1, enginePaused: true }),
 			board({ assumptions: [{ presented: false }] }),
 			board({ steward: { state: "WAKING" }, assumptions: [{ presented: true }] }),
@@ -34,7 +36,7 @@ describe("goal nudge guard", () => {
 		}
 	});
 
-	test("scoped binding, two wakes, clean scheduler and restore", async () => {
+	test("scoped binding, external dispatch suppression, quiet continuation and restore", async () => {
 		class GoalRuntime {
 			buildContinuationPrompt() {
 				return "continuation";
@@ -67,13 +69,11 @@ describe("goal nudge guard", () => {
 			return prompt ? { customType: "goal-continuation", prompt } : undefined;
 		};
 		expect(schedule(a).prompt).toBe("continuation");
-		for (let cycle = 0; cycle < 2; cycle++) {
-			state = board({ counts: { workersRunning: 1 } });
-			expect(schedule(a)).toBeUndefined();
-			expect(schedule(b).prompt).toBe("continuation");
-			state = board({ steward: { state: "WAKING" }, assumptions: [{ presented: true }] });
-			expect(schedule(a)).toBeUndefined();
-		}
+		state = board({ workers: [{ status: "running", self: false, model: "external" }] });
+		expect(schedule(a)).toBeUndefined();
+		expect(schedule(b).prompt).toBe("continuation");
+		state = board({ steward: { state: "WAKING" }, assumptions: [{ presented: true }] });
+		expect(schedule(a)).toBeUndefined();
 		state = board();
 		expect(schedule(a).prompt).toBe("continuation");
 		dispose();
@@ -87,7 +87,6 @@ describe("goal nudge guard", () => {
 		const errors = [];
 		const dispose = await createGoalNudgeGuard({
 			ctx: {},
-			station: { snapshot: board },
 			report: (...args) => errors.push(args),
 			load: async () => ({}),
 		});

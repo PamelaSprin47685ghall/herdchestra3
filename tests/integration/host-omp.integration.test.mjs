@@ -3,7 +3,7 @@
 //      `AgentSession.prototype.{prompt,steer,followUp}` monkey-patch (Print/ACP),
 //      with idempotent single-capture and command/wake pass-through.
 //   2. Built-in `todo` tool removed across Steward & Worker; `todo://` listing forbidden.
-//   3. Mechanical 100% non-whitespace verbatim `/key` coverage gate & uncovered nudge.
+//   3. Mechanical 100% non-whitespace verbatim `/key` coverage gate without automatic end-of-turn nudges.
 //   4. Full zero-paraphrase lifecycle: Fact -> Dual-DAG Todos -> `todo_dispatch` closure YAML ->
 //      Worker deduced `todo://new:*` (Ready Frontier push) + standard task completion Assumption ->
 //      Steward `status = done` unlock (auto-acking Assumption) -> Fact auto-`done` -> quiescence.
@@ -253,7 +253,7 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		await pi.emit("session_shutdown", {}, rootCtx);
 	});
 
-	test("enforces built-in `todo` & `goal` removal, `todo://` field routing, verbatim coverage nudge, Dual-DAG closure dispatch, standard Worker completion, and .jsonl rewind", async () => {
+	test("enforces built-in `todo` & `goal` removal, `todo://` field routing, verbatim coverage, Dual-DAG closure dispatch, standard Worker completion, and .jsonl rewind", async () => {
 		const cwd = makeTempDir();
 		writeFileSync(path.join(cwd, "target.txt"), "v1\n", "utf8");
 
@@ -343,23 +343,19 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		);
 		expect(inputDelta.text).toContain("F-001");
 
-		// Steward covers ONLY the first sentence and ends turn -> must get nudged with uncovered second sentence!
+		// Covering only the first sentence and ending the turn must not trigger an automatic nudge.
 		await pi.emit("before_agent_start", { prompt: inputDelta.text, systemPrompt: [] }, rootCtx);
 		await writeTool.execute("w1", { path: "todo://new:a/key", content: "把 target.txt 改成 v2。" }, undefined, undefined, rootCtx);
 		await writeTool.execute("w2", { path: "todo://new:a/value", content: "target.txt 内容变为 v2" }, undefined, undefined, rootCtx);
 		await pi.emit("agent_end", { messages: [] }, rootCtx);
 
 		await Bun.sleep(20);
-		expect(pi.wakeMessages).toHaveLength(1);
-		expect(pi.wakeMessages[0].prompt).toContain("[Todo Nudge]");
-		expect(pi.wakeMessages[0].prompt).toContain("然后确认结尾换行。");
-		expect(pi.wakeMessages[0].prompt).not.toContain("把 target.txt 改成 v2。");
-		expect(pi.wakeMessages[0].prompt).toContain("todo://F-xxx/value");
+		expect(pi.wakeMessages).toHaveLength(0);
 		const retainedFact = await readTool.execute("fact", { path: "todo://F-001/value" }, undefined, undefined, rootCtx);
 		expect(retainedFact.content[0].text).toBe("把 target.txt 改成 v2。\n然后确认结尾换行。");
 
 		// Steward covers the remaining sentence (`T-002`, depending on `T-001`), edits T-001/value via `edit`, and dispatches `T-001`!
-		await pi.emit("before_agent_start", { prompt: pi.wakeMessages[0].prompt, systemPrompt: [] }, rootCtx);
+		await pi.emit("before_agent_start", { prompt: "Continue.", systemPrompt: [] }, rootCtx);
 		await writeTool.execute("w3", { path: "todo://new:b/key", content: "然后确认结尾换行。" }, undefined, undefined, rootCtx);
 		await writeTool.execute("w4", { path: "todo://new:b/depend", content: "T-001" }, undefined, undefined, rootCtx);
 		await writeTool.execute("w5", { path: "todo://new:b/value", content: "确认末尾含 \\n" }, undefined, undefined, rootCtx);
@@ -398,6 +394,7 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		expect(dispatchText).toContain("- T-001");
 		expect(dispatchText).not.toContain("把 target.txt 改成 v2。");
 		await pi.emit("agent_end", { messages: [] }, rootCtx);
+		expect(pi.wakeMessages).toHaveLength(0);
 
 		await Bun.sleep(30);
 		expect(workerRuns).toHaveLength(1);
@@ -407,8 +404,8 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		expect(workerRuns[0].task).toContain("把 target.txt 改成 v2。");
 		expect(workerRuns[0].task).toContain("精确变为 v2\\n");
 
-		// Steward received wake with Worker's standard task completion Assumption A-001 + Worker-created ready T-003!
-		expect(pi.wakeMessages.length).toBeGreaterThanOrEqual(2);
+		// Only the Worker's actual completion Assumption A-001 + Worker-created ready T-003 wakes Steward.
+		expect(pi.wakeMessages).toHaveLength(1);
 		const wakeText = pi.wakeMessages.at(-1).prompt;
 		expect(wakeText).toContain("A-001");
 		expect(wakeText).toContain("T-003");
@@ -564,17 +561,16 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		const blockedGoalExec = await goalTool.execute("g-pending", { op: "complete" }, undefined, undefined, rootCtx);
 		expect(blockedGoalExec.isError).toBe(true);
 		expect(blockedGoalExec.content[0].text).toContain("T-001 [in worker W-001]: direct.txt 内容为 after");
+		expect(pi.wakeMessages).toHaveLength(0);
 
-		// Ending turn without marking T-001 done in unattended mode nudges Steward with the self-dispatched Todo.
+		// Ending the turn with self-dispatched work still pending must not schedule another prompt.
 		await pi.emit("agent_end", { messages: [] }, rootCtx);
 		await Bun.sleep(20);
-		expect(pi.wakeMessages).toHaveLength(1);
-		expect(pi.wakeMessages[0].prompt).toContain("[Todo Nudge]");
-		expect(pi.wakeMessages[0].prompt).toContain("T-001");
+		expect(pi.wakeMessages).toHaveLength(0);
 
 		// Steward explicitly writes todo://T-001/status = done -> W-001 completes, F-001 settles to done,
 		// and all intermediate tool results between `call-self-dispatch` and `done1` are shaken in-place & rewritten to journal!
-		await pi.emit("before_agent_start", { prompt: pi.wakeMessages[0].prompt, systemPrompt: [] }, rootCtx);
+		await pi.emit("before_agent_start", { prompt: "Continue.", systemPrompt: [] }, rootCtx);
 		const doneOut = await writeTool.execute("done1", { path: "todo://T-001/status", content: "done" }, undefined, undefined, rootCtx);
 		expect(doneOut.isError).toBeUndefined();
 		expect(doneOut.details.shaken).toMatchObject({

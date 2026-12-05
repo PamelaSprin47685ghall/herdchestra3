@@ -159,7 +159,6 @@ export function wireExtension(pi, env = process.env, options = {}) {
 				host: {
 					session: {
 						roleOf,
-						isInteractive: () => Boolean(rootCtx?.hasUI),
 					},
 					task: {
 						run: (spec) => taskRunner.run(spec, { cwd: effectiveCwd, engine: selfEngine ?? created }),

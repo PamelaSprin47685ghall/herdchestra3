@@ -196,7 +196,7 @@ describe("Esc / user abort capture", () => {
 		expect(FakeAgentSession.prototype.abort).toBe(originalAbort);
 	});
 
-	test("Steward turn ending with stopReason=aborted stops immediately without triggering uncovered Fact nudge loop", async () => {
+	test("Steward turn ending with stopReason=aborted stops immediately without triggering another wake", async () => {
 		const cwd = makeTempDir();
 		const pi = createFakePi();
 		const manager = createJournalManager(cwd);

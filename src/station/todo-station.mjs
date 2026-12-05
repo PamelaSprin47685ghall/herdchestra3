@@ -92,7 +92,6 @@ export class TodoStation {
 	#limitsOverride;
 	#chineseOverride;
 	#defaultModel;
-	#isInteractive;
 	#runningSlots = new Map();
 	#workerUsage = new Map();
 	#modelDensity = new Map();
@@ -113,7 +112,6 @@ export class TodoStation {
 		chinese = null,
 		defaultModel = null,
 		clock = () => Date.now(),
-		isInteractive = () => true,
 		ownerId = null,
 		onDelta = null,
 		canDeliverDelta = null,
@@ -124,7 +122,6 @@ export class TodoStation {
 		this.#limitsOverride = limits;
 		this.#chineseOverride = chinese;
 		this.#defaultModel = defaultModel;
-		this.#isInteractive = typeof isInteractive === "function" ? isInteractive : () => true;
 		this.#state = { ...createInitialBoardState(limits ?? {}), chinese: chinese ?? true };
 		this.#ownerId = ownerId;
 		this.#onDelta = onDelta;
@@ -273,8 +270,6 @@ export class TodoStation {
 		logEvent = null,
 	} = {}) {
 		const plan = planEffects(this.#state, this.#deltaState, {
-			interactive: this.#isInteractive(),
-			runningCount: this.#runningSlots.size,
 			persist,
 			publish,
 			snapshot: publish ? this.snapshot() : null,
@@ -384,10 +379,7 @@ export class TodoStation {
 	}
 
 	shouldHoldRun() {
-		return shouldHoldRun(this.#state, {
-			interactive: this.#isInteractive(),
-			runningCount: this.#runningSlots.size,
-		});
+		return shouldHoldRun(this.#state);
 	}
 
 	runningCount() {
@@ -744,7 +736,7 @@ export class TodoStation {
 		} else if (undelivered.length > 0) {
 			const wakePlan = planWakeForSignals(nextState, { hasNewFrontier: true });
 			finalState = wakePlan.nextState;
-			wake = wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch, nudge: false } : null;
+			wake = wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch } : null;
 		}
 
 		this.#state = finalState;
@@ -823,7 +815,6 @@ export class TodoStation {
 		const endPlan = reconcileStewardEnd(this.#state, this.#frontierDelivered, {
 			askedUser: Boolean(askedUser),
 			aborted: Boolean(aborted),
-			interactive: this.#isInteractive(),
 		});
 		const dispatch = aborted
 			? { nextState: endPlan.nextState, slots: [], workerSpecs: [] }
@@ -831,14 +822,13 @@ export class TodoStation {
 		const { workerSpecs } = dispatch;
 		this.#commitWorkerPlan(dispatch);
 		this.#tailDispatch({
-			persist: endPlan.nudge || workerSpecs.length > 0,
+			persist: workerSpecs.length > 0,
 			publish: true,
 			workerSpecs,
-			wake: endPlan.wake ? { wakeEpoch: endPlan.wakeEpoch, nudge: endPlan.nudge } : null,
+			wake: endPlan.wake ? { wakeEpoch: endPlan.wakeEpoch } : null,
 		});
 		return ok({
 			woke: endPlan.wake,
-			nudge: endPlan.nudge,
 			stewardState: this.#state.steward.state,
 		});
 	}
@@ -866,7 +856,7 @@ export class TodoStation {
 				persist: true,
 				publish: true,
 				workerSpecs,
-				wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch, nudge: false } : null,
+				wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch } : null,
 			});
 			return ok({
 				enginePaused: false,
@@ -893,7 +883,7 @@ export class TodoStation {
 			persist: true,
 			publish: true,
 			workerSpecs,
-			wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch, nudge: false } : null,
+			wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch } : null,
 		});
 		return ok({
 			enginePaused: this.#state.enginePaused,
@@ -1091,7 +1081,7 @@ export class TodoStation {
 		this.#tailDispatch({
 			persist: true,
 			publish: true,
-			wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch, nudge: false } : null,
+			wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch } : null,
 		});
 		return ok({
 			assumption: res.assumption,
@@ -1102,8 +1092,8 @@ export class TodoStation {
 	// Async Ticket Reconcilers
 	// =========================================================================
 
-	claimWakeBatch(wakeEpoch, { nudge = false } = {}) {
-		const res = claimWakeSignals(this.#state, wakeEpoch, this.#frontierDelivered, { nudge });
+	claimWakeBatch(wakeEpoch) {
+		const res = claimWakeSignals(this.#state, wakeEpoch, this.#frontierDelivered);
 		if (!res.ok) {
 			this.#state = res.nextState;
 			this.#tailDispatch({ publish: true });
@@ -1113,9 +1103,7 @@ export class TodoStation {
 		const prompt = buildStewardWakePrompt(res.nextState, {
 			assumptions: res.assumptions,
 			frontierIds: res.frontierIds,
-			uncovered: res.uncovered,
 			summary,
-			nudge,
 		});
 		this.#state = res.nextState;
 		this.#tailDispatch({ persist: res.assumptionIds.length > 0, publish: true });
@@ -1223,7 +1211,7 @@ export class TodoStation {
 			persist: persisted || workerSpecs.length > 0,
 			publish: true,
 			workerSpecs,
-			wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch, nudge: false } : null,
+			wake: wakePlan.wake ? { wakeEpoch: wakePlan.wakeEpoch } : null,
 		});
 		return ok({
 			released: true,

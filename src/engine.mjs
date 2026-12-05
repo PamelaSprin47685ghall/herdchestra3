@@ -12,7 +12,7 @@ import { createWorkerTicket } from "./tickets/worker-ticket.mjs";
 import { createToolCatalog } from "./tools/catalog.mjs";
 
 export const HOST_CONTRACT = Object.freeze({
-	session: Object.freeze(["roleOf", "isInteractive"]),
+	session: Object.freeze(["roleOf"]),
 	task: Object.freeze(["run"]),
 	steward: Object.freeze(["wake"]),
 	journal: Object.freeze(["appendEntry"]),
@@ -33,7 +33,6 @@ export const TICKET_CONTRACT = Object.freeze([
 const DEFAULT_HOST = Object.freeze({
 	session: Object.freeze({
 		roleOf: () => ({ role: "steward", workerId: null, epoch: null, sessionKey: "steward" }),
-		isInteractive: () => true,
 	}),
 	task: Object.freeze({
 		run: () => Promise.resolve({ ok: false, error: "No host task runner bound." }),
@@ -106,7 +105,6 @@ export function createEngine({
 		ownerId,
 		onDelta,
 		canDeliverDelta,
-		isInteractive: () => Boolean(host.session.isInteractive()),
 	});
 
 	const tools = createToolCatalog({ station, host });

@@ -18,7 +18,7 @@ import {
 import { isUsageLimitError } from "../../src/station/domain/usage-limit.mjs";
 import { TodoStation } from "../../src/station/todo-station.mjs";
 
-function createHarness({ limits = {}, interactive = true } = {}) {
+function createHarness({ limits = {} } = {}) {
 	let now = 1_000_000;
 	const workerSpecs = [];
 	const wakes = [];
@@ -33,7 +33,6 @@ function createHarness({ limits = {}, interactive = true } = {}) {
 			now += 10;
 			return now;
 		},
-		isInteractive: () => interactive,
 		tickets: {
 			runWorker: (spec) => workerSpecs.push(spec),
 			wakeSteward: (plan) => wakes.push(plan),

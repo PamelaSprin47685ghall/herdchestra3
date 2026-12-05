@@ -11,12 +11,12 @@ function sleep(ms) {
 export function createWakeStewardTicket({ host, getStation, coalesceMs = 50 }) {
 	const delay = typeof coalesceMs === "number" && coalesceMs > 0 ? Math.trunc(coalesceMs) : 0;
 
-	async function executeWake({ wakeEpoch, nudge = false }) {
+	async function executeWake({ wakeEpoch }) {
 		let claimed = null;
 		try {
 			if (delay > 0) await sleep(delay);
 			const station = getStation();
-			const batch = station.claimWakeBatch(wakeEpoch, { nudge });
+			const batch = station.claimWakeBatch(wakeEpoch);
 			if (!batch?.ok || !batch.claimed || !batch.prompt) return;
 			claimed = {
 				assumptionIds: batch.assumptionIds ?? [],
@@ -26,7 +26,6 @@ export function createWakeStewardTicket({ host, getStation, coalesceMs = 50 }) {
 				wakeEpoch,
 				assumptionIds: claimed.assumptionIds,
 				frontierIds: claimed.frontierIds,
-				nudge,
 			});
 			if (outcome && outcome.ok === false) {
 				station.reconcileWakeFailure(wakeEpoch, claimed);

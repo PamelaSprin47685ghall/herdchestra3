@@ -7,7 +7,6 @@ import { documentDescription } from "../../host-omp/src/domain/tool-document-pol
 import { createEngine } from "../../src/engine.mjs";
 import { projectSummary } from "../../src/station/domain/board-planners.mjs";
 import { createInitialBoardState } from "../../src/station/domain/board-state.mjs";
-import { computeFactCoverage } from "../../src/station/domain/fact-coverage.mjs";
 import { buildStewardWakePrompt, formatBoardBrief } from "../../src/station/domain/prompts.mjs";
 
 describe("L1 LLM-facing deduplication", () => {
@@ -42,10 +41,12 @@ describe("L1 LLM-facing deduplication", () => {
 		const todo = { id: "T-001", kind: "root", sourceFactId: fact.id, key: "Ship it.", value: "Done.", status: "pending", dependAll: [] };
 		const state = { ...createInitialBoardState(), facts: [fact], todos: [todo] };
 		const wake = buildStewardWakePrompt(state, {
-			uncovered: [{ fact, coverage: computeFactCoverage(fact, state.todos) }],
+			assumptions: state.assumptions,
+			frontierIds: [todo.id],
 			summary: projectSummary(state, 0, {}),
-			nudge: true,
 		});
+		expect(wake).toContain("[Todo Wake]");
+		expect(wake).not.toContain("Todo Nudge");
 		expect(wake).not.toContain("Inspect evidence critically");
 		expect(wake).not.toContain("todo_ack");
 		// Completion duty (unique to the tail, absent from the system prompt) is preserved.

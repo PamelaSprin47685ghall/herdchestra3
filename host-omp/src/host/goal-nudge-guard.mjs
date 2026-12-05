@@ -1,4 +1,4 @@
-// Suppresses OMP's root-session goal continuation nudge while Workers or wakes are active.
+// Suppresses OMP's root-session goal continuation nudge while external Workers or wakes are active.
 
 const PATCH = Symbol.for("herdchestra3.goal-nudge-guard");
 

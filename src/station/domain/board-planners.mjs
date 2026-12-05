@@ -7,11 +7,11 @@ import { isBoardActive, shouldHoldRun } from "./steward-wake.mjs";
 import { activeWorkerTodoSet, computeClosure, computeClosureDiff, computeReadyFrontier, unfinishedDepends } from "./todo-dag.mjs";
 import { projectEntityForYaml, renderClosureYaml } from "./yaml-view.mjs";
 
-export function planEffects(state, previous, { interactive, runningCount, persist, publish, snapshot, workerSpecs, wake, aborts }) {
+export function planEffects(state, previous, { persist, publish, snapshot, workerSpecs, wake, aborts }) {
 	return {
 		revision: state.revision,
 		deltas: planDelta(previous, state),
-		hold: shouldHoldRun(state, { interactive, runningCount }),
+		hold: shouldHoldRun(state),
 		persist,
 		publish,
 		snapshot,

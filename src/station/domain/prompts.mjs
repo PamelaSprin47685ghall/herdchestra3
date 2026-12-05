@@ -64,29 +64,11 @@ export function buildStewardSystemPrompt() {
 	].join("\n");
 }
 
-export function buildStewardWakePrompt(state, { assumptions = [], frontierIds = [], uncovered = [], summary, nudge = false } = {}) {
+export function buildStewardWakePrompt(state, { assumptions = [], frontierIds = [], summary } = {}) {
 	const sections = [
-		nudge
-			? "[Todo Nudge] Action required before quiescence:"
-			: "[Todo Wake] Whiteboard delta arrived for Steward:",
+		"[Todo Wake] Whiteboard delta arrived for Steward:",
 		formatBoardBrief(summary),
 	];
-
-	if (uncovered.length > 0) {
-		const covView = Object.fromEntries(
-			uncovered.map(({ fact, coverage }) => [
-				fact.id,
-				{
-					uncoveredChars: coverage.totalNonWs - coverage.coveredNonWs,
-					uncoveredSnippets: coverage.uncoveredSnippets,
-				},
-			]),
-		);
-		sections.push(
-			"### Uncovered User Facts\nRead `todo://F-xxx/value` for exact text beyond the snippets.\n" +
-				renderYamlView(covView),
-		);
-	}
 
 	const closureTargetIds = [
 		...assumptions.map((a) => a.id),

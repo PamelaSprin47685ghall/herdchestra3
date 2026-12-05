@@ -4,7 +4,6 @@ import { computeToolSelection } from "../../host-omp/src/domain/tool-gate-policy
 import { createEngine } from "../../src/engine.mjs";
 import { planWorkerSpec, projectSummary } from "../../src/station/domain/board-planners.mjs";
 import { createInitialBoardState } from "../../src/station/domain/board-state.mjs";
-import { computeFactCoverage } from "../../src/station/domain/fact-coverage.mjs";
 import { buildStewardWakePrompt } from "../../src/station/domain/prompts.mjs";
 import { projectEntityForYaml, renderDeltaFrame, renderFactCreatedDelta, renderYamlView } from "../../src/station/domain/yaml-view.mjs";
 
@@ -30,7 +29,6 @@ export function measureLlmRenderBaseline() {
 		value: "Built the feature.\n\nVerification: focused tests passed.",
 	};
 	const wakeState = { ...state, assumptions: [assumption] };
-	const nudgeState = { ...state, todos: [first] };
 	const schemaChars = new Map(engine.tools.map(({ name, description, parameters }) =>
 		[name, JSON.stringify({ name, description, parameters }).length]));
 	const { station } = engine;
@@ -52,11 +50,6 @@ export function measureLlmRenderBaseline() {
 			assumptions: wakeState.assumptions,
 			frontierIds: [first.id],
 			summary: projectSummary(wakeState, 0, {}),
-		}).length],
-		["R5 steward nudge", 510, buildStewardWakePrompt(nudgeState, {
-			uncovered: [{ fact, coverage: computeFactCoverage(fact, nudgeState.todos) }],
-			summary: projectSummary(nudgeState, 0, {}),
-			nudge: true,
 		}).length],
 		["R6 input delta", 106, renderFactCreatedDelta(fact, 1).length],
 		["R7 worker steer delta", 126, renderDeltaFrame([{

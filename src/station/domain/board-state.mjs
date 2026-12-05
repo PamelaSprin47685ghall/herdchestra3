@@ -46,7 +46,6 @@ const TODO_STATUS_SET = new Set(TODO_STATUSES);
 
 export const DEFAULT_LIMITS = Object.freeze({
 	maxTodos: Infinity,
-	maxNudges: Infinity,
 	maxResurrections: Infinity,
 	maxConcurrent: Infinity,
 });
@@ -62,7 +61,6 @@ export function normalizeLimits(raw = {}) {
 	const src = isPlainObject(raw) ? raw : {};
 	return Object.freeze({
 		maxTodos: limitValue(src.maxTodos ?? src.maxCards, DEFAULT_LIMITS.maxTodos),
-		maxNudges: limitValue(src.maxNudges, DEFAULT_LIMITS.maxNudges),
 		maxResurrections: limitValue(src.maxResurrections, DEFAULT_LIMITS.maxResurrections),
 		maxConcurrent: limitValue(src.maxConcurrent, DEFAULT_LIMITS.maxConcurrent),
 	});
@@ -90,7 +88,6 @@ export function createInitialBoardState(limits = {}) {
 		steward: {
 			state: "IDLE",
 			awaitingUser: false,
-			wakeNudgeStreak: 0,
 			wakeEpoch: 0,
 		},
 	};
@@ -100,8 +97,7 @@ export function beginUserTurn(state) {
 	if (
 		state.turnTodosCreated === 0 &&
 		state.resurrectionsThisTurn === 0 &&
-		!state.steward.awaitingUser &&
-		state.steward.wakeNudgeStreak === 0
+		!state.steward.awaitingUser
 	) {
 		return ok({ changed: false, nextState: state });
 	}
@@ -115,7 +111,6 @@ export function beginUserTurn(state) {
 			steward: {
 				...state.steward,
 				awaitingUser: false,
-				wakeNudgeStreak: 0,
 			},
 		},
 	});
@@ -144,7 +139,6 @@ export function appendUserFact(state, { text, now }) {
 		steward: {
 			...state.steward,
 			awaitingUser: false,
-			wakeNudgeStreak: 0,
 		},
 	};
 	return ok({ fact: cloneFact(fact), nextState });
@@ -353,10 +347,6 @@ export function createTodoEntity(state, { kind, sourceFactId, key, value, depend
 		turnTodosCreated: state.turnTodosCreated + 1,
 		todos: [...state.todos, todo],
 		assumptions: nextAssumptions,
-		steward: {
-			...state.steward,
-			wakeNudgeStreak: 0,
-		},
 	};
 	return ok({ todo: cloneTodo(todo), nextState });
 }
@@ -473,10 +463,6 @@ export function mutateEntityField(state, { entityId, prefix, field, value, now, 
 			todos: nextTodos,
 			workers: nextWorkers,
 			assumptions: nextAssumptions,
-			steward: {
-				...state.steward,
-				wakeNudgeStreak: 0,
-			},
 		},
 	});
 }
@@ -620,10 +606,6 @@ export function dispatchWorker(state, { todos, model = null, self = false, toolC
 		nextWorkerSeq: state.nextWorkerSeq + 1,
 		workers: [...state.workers, worker],
 		assumptions: ackDispatchedAssumptions(state.assumptions, validated.ids),
-		steward: {
-			...state.steward,
-			wakeNudgeStreak: 0,
-		},
 	};
 	return ok({ worker: cloneWorker(worker), nextState });
 }
@@ -694,7 +676,6 @@ export function resurrectWorker(state, { id, todos, model = undefined, self = un
 			steward: {
 				...state.steward,
 				awaitingUser: false,
-				wakeNudgeStreak: 0,
 			},
 		},
 	});
@@ -786,7 +767,6 @@ export function ackAssumptions(state, { todos }) {
 				...state,
 				revision: state.revision + 1,
 				assumptions: nextAssumptions,
-				steward: { ...state.steward, wakeNudgeStreak: 0 },
 			}
 		: state;
 	return ok({ acked: parsed.ids, changed, nextState });
@@ -1009,7 +989,6 @@ export function enterGlobalPause(state, { reason, emitBlocker = false, workerSta
 				...state.steward,
 				state: state.steward.state === "WAKING" ? "IDLE" : state.steward.state,
 				wakeEpoch: state.steward.wakeEpoch + 1,
-				wakeNudgeStreak: 0,
 			},
 		},
 	});

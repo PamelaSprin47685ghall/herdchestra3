@@ -59,7 +59,6 @@ export function serializeJournalEntry(state) {
 		resurrectionsThisTurn: state.resurrectionsThisTurn,
 		limits: {
 			maxTodos: Number.isFinite(state.limits.maxTodos) ? state.limits.maxTodos : null,
-			maxNudges: Number.isFinite(state.limits.maxNudges) ? state.limits.maxNudges : null,
 			maxResurrections: Number.isFinite(state.limits.maxResurrections) ? state.limits.maxResurrections : null,
 			maxConcurrent: Number.isFinite(state.limits.maxConcurrent) ? state.limits.maxConcurrent : null,
 		},
@@ -259,7 +258,6 @@ export function deserializeBoardSnapshot(raw, { limitsOverride = null, now = 0, 
 		steward: {
 			state: "IDLE",
 			awaitingUser: false,
-			wakeNudgeStreak: 0,
 			wakeEpoch: 0,
 		},
 	};

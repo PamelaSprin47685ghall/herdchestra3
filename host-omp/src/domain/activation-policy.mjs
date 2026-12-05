@@ -152,7 +152,7 @@ export function retryContext(event) {
 
 export function shouldRecordUserPrompt(event) {
 	if (typeof event?.prompt !== "string" || event.prompt.trim() === "") return false;
-	if (event.prompt.startsWith("[Todo Wake]") || event.prompt.startsWith("[Todo Nudge]")) return false;
+	if (event.prompt.startsWith("[Todo Wake]")) return false;
 	return true;
 }
 
