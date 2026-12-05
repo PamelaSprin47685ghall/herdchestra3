@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.2.1 - 2026-12-05
+
+- **Steward orchestration & communication guidance**: add engineering stance, parallel slicing and CPS forward-driving, evidence-led verification, clean-repository discipline, prose clarity, and focused `ask` guidance to Steward's system prompt.
+- **Worker engineering discipline**: expand `todo-worker` system prompt with coherent-boundary reading, Chesterton's fence / poka-yoke, clean-break correctness, adversarial falsification, Bayesian candor, and forward `todo://` handoff rules, alongside updated render baseline and contract tests.
+
 ## 4.2.0 - 2026-12-05
 
 - **Worker-only MCP tools**: Workers inherit configured MCP tools from OMP. Steward retains `todo://` access and coordination tools, but cannot call external MCP tools.

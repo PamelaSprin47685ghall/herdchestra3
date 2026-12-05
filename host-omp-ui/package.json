@@ -1,6 +1,6 @@
 {
   "name": "herdchestra3-host-omp-ui",
-  "version": "4.2.0",
+  "version": "4.2.1",
   "description": "Independent OMP + Herdchestra 3 Todo Whiteboard Web UI plugin",
   "type": "module",
   "private": true,
