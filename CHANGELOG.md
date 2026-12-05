@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.5.0 - 2026-12-06
+
+- Restore conditional OMP goal continuation: active external Workers and pending wake signals suppress automatic continuation, while quiet or explicitly paused sessions remain eligible.
+- Remove Herdchestra end-of-turn automatic nudges and their persisted streak/limit state; unfinished-work feedback now comes from the `goal` tool result.
+- Add regression coverage for external dispatch suppression, quiet continuation, scoped runtime restoration, and the absence of automatic end-of-turn prompts.
+
+
 ## 4.4.0 - 2026-12-05
 
 - **`/goal` completion guard**: prevent Steward from closing `/goal` mode while the `todo://` whiteboard still has pending `T-xxx` Todos, uncovered `F-xxx` Facts, unacknowledged `A-xxx` Assumptions, or active `W-xxx` Workers; completing `goal` returns the concrete list of remaining items while keeping `/goal` mode active.

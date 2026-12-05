@@ -1,6 +1,6 @@
 {
 	"name": "herdchestra3-host-omp",
-	"version": "4.4.0",
+	"version": "4.5.0",
 	"description": "OMP host binding for Herdchestra 3: todo:// virtual whiteboard, universal input Fact capture, official JSONL journal, and Worker task runner",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
