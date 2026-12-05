@@ -45,7 +45,7 @@ export function measureLlmRenderBaseline() {
 	const dispatch = engine.tools.find(({ name }) => name === "todo_dispatch").execute(null, { todos: worker.todos });
 	if (dispatch.isError) throw new Error(dispatch.content[0].text);
 	const cases = [
-		["R1 steward system prompt", 2870, engine.stewardSystemPrompt.length],
+		["R1 steward system prompt", 5350, engine.stewardSystemPrompt.length],
 		["R2 worker fresh prompt", 460, fresh.prompt.length],
 		["R3 worker resume prompt", 320, resume.resumePrompt.length],
 		["R4 steward wake", 720, buildStewardWakePrompt(wakeState, {
@@ -67,7 +67,7 @@ export function measureLlmRenderBaseline() {
 			counts: summary.counts,
 			entities: Object.fromEntries([fact, first, second].map((item) => [item.id, projectEntityForYaml(item, state)])),
 		}).length],
-		["R9 worker agent system prompt", 990, agentDefinition(fresh).systemPrompt.length],
+		["R9 worker agent system prompt", 2880, agentDefinition(fresh).systemPrompt.length],
 		["R10 tool catalog schema", 2700, [...schemaChars.values()].reduce((sum, chars) => sum + chars, 0)],
 		["R12 dispatch confirmation", 85, dispatch.content[0].text.length],
 	];

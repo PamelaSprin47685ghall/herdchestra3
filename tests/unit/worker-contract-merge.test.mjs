@@ -34,29 +34,29 @@ function specs({ worker, running, summary }) {
 describe("L2 worker contract merge", () => {
 	test("agent systemPrompt is the single authoritative rule source", () => {
 		const systemPrompt = agentDefinition({ label: "x" }).systemPrompt;
-		// Zero-paraphrase closure contract.
-		expect(systemPrompt).toContain("zero paraphrase");
+		// Verbatim closure contract.
+		expect(systemPrompt).toContain("verbatim, authoritative contract");
 		expect(systemPrompt).toContain("/value");
 		// Whiteboard mechanics with the full derived-Todo creation syntax.
-		expect(systemPrompt).toContain("no directory listing");
+		expect(systemPrompt).toContain("directory listing is unsupported");
 		expect(systemPrompt).toContain('write("todo://new:<slug>/key"');
 		expect(systemPrompt).toContain('write("todo://new:<slug>/value"');
-		// Mechanism-enforced rules keep exactly one error-preventing hint each.
+		// Mechanism-enforced rules keep Steward-exclusive /status guidance.
 		expect(systemPrompt).toContain("/status");
 		expect(systemPrompt).toContain("Steward");
-		expect(systemPrompt).toContain("rejected");
+		expect(systemPrompt).toContain("exclusively for Steward");
 		// Exit semantics: evidence in final response, recorded as todo://A-xxx.
 		expect(systemPrompt).toContain("prose summary files");
 		expect(systemPrompt).toContain("todo://A-xxx");
 		expect(systemPrompt).toContain("todo_side");
-		expect(systemPrompt).toContain("never duplicate");
+		expect(systemPrompt).toContain("strictly for decisive mid-run insights");
 	});
 
 	test("cold-start prompt drops the duplicated Operating Contract but keeps run-specific data", () => {
 		const { fresh } = specs(fixture());
 		// Rule text must not be re-echoed in the task message.
 		expect(fresh.prompt).not.toContain("Operating Contract");
-		expect(fresh.prompt).not.toContain("no directory listing");
+		expect(fresh.prompt).not.toContain("directory listing is unsupported");
 		expect(fresh.prompt).not.toContain("todo_side");
 		expect(fresh.prompt).not.toContain("prose summary");
 		expect(fresh.prompt).not.toContain("/status");
