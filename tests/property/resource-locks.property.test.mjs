@@ -2,7 +2,7 @@
 
 import { describe, expect, test } from "bun:test";
 import fc from "fast-check";
-import { parseKanbanUri } from "../../host-omp/src/domain/tool-document-policy.mjs";
+import { parseTodoUri } from "../../src/station/domain/uri-policy.mjs";
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,12 +13,25 @@ import {
 	targetKeys,
 } from "../../host-omp/src/host/write-serialization.mjs";
 
-test("Kanban path components round-trip without letting encoded separators or traversal widen the root", () => {
-	fc.assert(fc.property(fc.array(fc.stringMatching(/^[a-z0-9._ -]{1,16}$/).filter((part) => part !== "." && part !== ".."), { minLength: 1, maxLength: 5 }), (parts) => {
-		const suffix = parts.map(encodeURIComponent).join("/");
-		expect(parseKanbanUri(`kanban://K-001/${suffix}`).parts).toEqual(parts);
-		for (const unsafe of ["%2e%2e", "%2f", "%5c", "%00"]) expect(() => parseKanbanUri(`kanban://K-001/${suffix}/${unsafe}/leaf`)).toThrow();
-	}));
+test("todo:// URI parser accepts valid entity/draft field paths and rejects directory listing or traversal", () => {
+	fc.assert(
+		fc.property(
+			fc.integer({ min: 1, max: 999 }),
+			fc.constantFrom("key", "value", "depend", "status", "note"),
+			fc.stringMatching(/^[a-z0-9._-]{1,16}$/),
+			(seq, field, slug) => {
+				const parsed = parseTodoUri(`todo://T-${seq}/${field}`);
+				expect(parsed.ok).toBe(true);
+				expect(parsed.field).toBe(field);
+				if (field !== "status") {
+					expect(parseTodoUri(`todo://new:${slug}/${field}`).ok).toBe(true);
+				}
+				for (const forbidden of ["todo://", "todo://index", `todo://T-${seq}/`, `todo://T-${seq}/../secret`, `todo://T-${seq}/${field}/extra`]) {
+					expect(parseTodoUri(forbidden).ok).toBe(false);
+				}
+			},
+		),
+	);
 });
 
 describe("WriteLock (per-path canonical FIFO + symlink aliasing + parallel disjoint files)", () => {

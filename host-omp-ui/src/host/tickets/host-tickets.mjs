@@ -53,6 +53,7 @@ export function createHostTickets({
 	diagnostics,
 	getServer,
 	getEditor,
+	getObserver,
 	getSurfaceRuntime,
 	userAbort,
 } = {}) {
@@ -60,7 +61,7 @@ export function createHostTickets({
 		diagnostics?.record?.(domain, error);
 		return { ok: false };
 	};
-	const shared = { pi, ctx, getEditor, getServer, fail };
+	const shared = { pi, ctx, getEditor, getServer, getObserver, fail };
 	return {
 		...createServerTickets(shared),
 		...createComposerTickets({ ...shared, userAbort }),

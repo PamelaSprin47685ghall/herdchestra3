@@ -1,22 +1,16 @@
+// Out-of-band `model` metadata transport tests for `todo_dispatch` and `todo_resurrect`.
+
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { createEngine } from "../../src/index.mjs";
-import { deserializeBoard } from "../../src/station/domain/board-codec.mjs";
-import { DEFAULT_MODEL } from "../../src/station/domain/primitives.mjs";
-import { buildStewardSystemPrompt } from "../../src/station/domain/prompts.mjs";
-import { createTaskRunner } from "../../host-omp/src/host/task-runner.mjs";
-import { DEFAULT_SPAWN_MODEL } from "../../host-omp/src/domain/task-runner-policy.mjs";
-import { defaultModelEnv } from "../../host-omp/src/domain/activation-policy.mjs";
-import { getProcessRegistry, resetProcessRegistry } from "../../host-omp/src/host/process-registry.mjs";
-import { normalizeKanbanBoard } from "../../host-omp-ui/src/station/domain/kanban-model.mjs";
+import { wireExtension } from "../../host-omp/src/activation/index.mjs";
+import { resetProcessRegistry } from "../../host-omp/src/host/process-registry.mjs";
 
 const tempDirs = [];
-
 function makeTempDir() {
-	const dir = mkdtempSync(path.join(os.tmpdir(), "herd3-model-meta-"));
+	const dir = mkdtempSync(path.join(os.tmpdir(), "herd3-model-"));
 	tempDirs.push(dir);
 	return dir;
 }
@@ -28,285 +22,134 @@ afterEach(() => {
 	}
 });
 
-function fakeGoal() {
-	return {
-		objective: undefined,
-		status: undefined,
-		async dropGoal() { this.objective = undefined; this.status = undefined; },
-		async createGoal({ objective }) { this.objective = objective; this.status = "active"; },
-		buildContinuationPrompt() {},
-	};
-}
-
-function createFixture({ env = {}, rootModel = null } = {}) {
+function createTestHost({ env = {}, stewardModel = { provider: "kw92/lazy", id: "argon" } } = {}) {
 	const cwd = makeTempDir();
-	const registry = getProcessRegistry();
-	const spawnRequests = [];
-	const stageSpecs = [];
-	const persisted = [];
-	let engine = null;
+	const handlers = new Map();
+	const tools = new Map();
+	const spawned = [];
+	const entries = [];
+
+	const pi = {
+		on(event, fn) {
+			if (!handlers.has(event)) handlers.set(event, []);
+			handlers.get(event).push(fn);
+		},
+		registerTool(def) {
+			tools.set(def.name, def);
+		},
+		registerCommand() {},
+		getAllTools: () => [{ name: "read" }, { name: "write" }, { name: "edit" }, { name: "todo" }, { name: "goal" }],
+		getActiveTools: () => ["read", "write", "edit"],
+		setActiveTools: async () => {},
+		sendUserMessage: async () => {},
+		events: { on: () => () => {}, emit() {} },
+	};
+
+	const wired = wireExtension(pi, env, {
+		cwd,
+		loadOmp: async () => ({}),
+		async runSubprocess(spec) {
+			spawned.push(spec);
+			const binding = wired.registry.bindingOf(spec.id);
+			await binding?.onContract?.([], {
+				goalRuntime: {
+					async createGoal() {},
+					async dropGoal() {},
+					buildContinuationPrompt: () => undefined,
+				},
+				model: stewardModel,
+				configuredThinkingLevel: () => "off",
+			});
+			wired.engine.station.reconcileWorkerGoal(binding.workerId, binding.epoch, "pause", "paused for test");
+			binding?.onTerminal?.("goal");
+			return { exitCode: 0, output: "done" };
+		},
+	});
+
 	const rootCtx = {
 		cwd,
-		...(rootModel ? { model: rootModel } : {}),
-		agent: { id: "Main" },
+		hasUI: true,
+		model: stewardModel,
 		sessionManager: {
-			getSessionFile: () => path.join(cwd, "steward.jsonl"),
-			getSessionId: () => "root-session",
+			getSessionId: () => "s1",
+			getLeafId: () => `l-${entries.length}`,
+			getRecordedCwd: () => cwd,
+			getBranch: () => entries,
+			getEntries: () => entries,
+			appendCustomEntry(customType, data) {
+				entries.push({ type: "custom", customType, data });
+				return "e1";
+			},
 		},
 	};
-	const resolveDefaultModel = () =>
-		defaultModelEnv(env) ?? (rootCtx.model ? `${rootCtx.model.provider}/${rootCtx.model.id}` : null);
 
-	const tools = [{ name: "read", description: "Read", parameters: { type: "object" } }];
-	const taskRunner = createTaskRunner({
-		pi: { getAllTools: () => tools },
-		registry,
-		getRootContext: () => rootCtx,
-		getDefaultModel: resolveDefaultModel,
-		extensionPath: null,
-		runSubprocessOverride: async (input) => {
-			spawnRequests.push({
-				id: input.id,
-				agentName: input.agent?.name,
-				agentModel: input.agent?.model,
-				modelOverride: input.modelOverride,
-				parentActiveModelPattern: input.parentActiveModelPattern,
-				task: input.task,
-			});
-			const binding = registry.bindingOf(input.id);
-			if (binding) {
-				const liveSession = {
-					goalRuntime: fakeGoal(),
-					model: { provider: "mock", id: input.modelOverride },
-					configuredThinkingLevel: () => "off",
-					getEnabledToolNames: () => ["read"],
-					getAllToolInfos: () => tools,
-				};
-				await binding.onContract(tools, liveSession);
-				if (binding.role === "devops") {
-					engine.station.reconcileDevOpsGoal(binding.cardId, binding.epoch, "complete", { text: "DevOps complete" });
-				} else {
-					engine.station.executeVerdict(binding.cardId, binding.epoch, "APPROVE", { text: "QA approved" });
-				}
-				binding.onTerminal(binding.role === "devops" ? "goal" : "kanban_verdict");
-			}
-			return { exitCode: 0, output: "done", resolvedModel: input.modelOverride };
-		},
-	});
-
-	engine = createEngine({
-		defaultModel: resolveDefaultModel,
-		host: {
-			session: {
-				roleOf: () => ({ role: "steward", cardId: null, epoch: null }),
-				isInteractive: () => true,
-			},
-			task: {
-				run(spec) {
-					stageSpecs.push({ cardId: spec.cardId, stage: spec.stage, role: spec.role, epoch: spec.epoch, model: spec.model, prompt: spec.prompt });
-					return taskRunner.run(spec);
-				},
-			},
-			storage: {
-				saveBoard: async (serialized) => { persisted.push(serialized); },
-			},
-		},
-	});
-
-	const triageApply = engine.tools.find((t) => t.name === "kanban_triage_apply");
-	const resurrect = engine.tools.find((t) => t.name === "kanban_resurrect");
-	return { engine, triageApply, resurrect, spawnRequests, stageSpecs, persisted };
-}
-
-async function waitFor(predicate, timeoutMs = 1500) {
-	const deadline = Date.now() + timeoutMs;
-	while (!predicate()) {
-		if (Date.now() >= deadline) throw new Error("Timed out waiting for board condition");
-		await Bun.sleep(5);
-	}
+	return { cwd, pi, tools, handlers, spawned, wired, rootCtx };
 }
 
 describe("out-of-band model metadata transport", () => {
-	test("transports explicit model and qaModel end-to-end from kanban_triage_apply to persisted card and resolved spawn configs", async () => {
-		const { engine, triageApply, spawnRequests, stageSpecs } = createFixture();
-		engine.station.onUserPrompt();
+	test("honors explicit model on todo_dispatch and preserves or overrides it on todo_resurrect", async () => {
+		const { handlers, tools, spawned, wired, rootCtx } = createTestHost();
+		for (const fn of handlers.get("session_start") ?? []) await fn({}, rootCtx);
 
-		const dispatchNote = "BOARD-ONLY-RATIONALE-NEVER-IN-WORKER-PROMPT";
-		const res = triageApply.execute("call-1", {
-			emit: [{
-				title: "Explicit model transport",
-				mission: "Implement feature X",
-				guards: ["Finish directly when verified"],
-				checks: ["Exercise feature X"],
-				scope: ["src"],
-				estimatedMinutes: 15,
-				model: "kw92/lazy/deepseek:low",
-				qaModel: "kw92/lazy/deepseek:high",
-			}],
-			note: dispatchNote,
-		}, null, null, {});
-		expect(res.isError).not.toBe(true);
+		wired.engine.station.recordUserFact("Task one. Task two.");
+		wired.engine.station.writeUri("todo://new:1/key", "Task one.", { role: "steward" });
+		wired.engine.station.writeUri("todo://new:1/value", "Criterion 1", { role: "steward" });
+		wired.engine.station.writeUri("todo://new:2/key", "Task two.", { role: "steward" });
+		wired.engine.station.writeUri("todo://new:2/value", "Criterion 2", { role: "steward" });
 
-		await waitFor(() => spawnRequests.length === 2 && engine.station.cardView("K-001").card.column === "done");
+		const disp = await tools.get("todo_dispatch").execute(
+			"c1",
+			{ todos: ["T-001"], model: "kw92lite/devin/swe-2-1:max" },
+			undefined,
+			undefined,
+			rootCtx,
+		);
+		expect(disp.isError).toBeUndefined();
 
-		const persistedBoard = JSON.parse(engine.station.serializedBoard());
-		const storedCard = persistedBoard.cards.find((c) => c.id === "K-001");
-		expect(storedCard.model).toBe("kw92/lazy/deepseek:low");
-		expect(storedCard.qaModel).toBe("kw92/lazy/deepseek:high");
-		expect(storedCard.note).toBe(dispatchNote);
+		await Bun.sleep(20);
+		expect(spawned).toHaveLength(1);
+		expect(spawned[0].modelOverride).toBe("kw92lite/devin/swe-2-1:max");
+		expect(spawned[0].task).not.toContain("swe-2-1");
 
-		// UI board normalizer mirrors model, qaModel, and note at the same metadata tier.
-		const uiBoard = normalizeKanbanBoard(persistedBoard);
-		expect(uiBoard.cards[0]).toMatchObject({
-			id: "K-001",
-			model: "kw92/lazy/deepseek:low",
-			qaModel: "kw92/lazy/deepseek:high",
-			note: dispatchNote,
-			estimatedMinutes: 15,
-		});
+		// Resurrect W-001 without passing model -> retains stored model; then override on second resurrect
+		await tools.get("todo_resurrect").execute(
+			"c2",
+			{ id: "W-001", todos: ["T-001", "T-002"] },
+			undefined,
+			undefined,
+			rootCtx,
+		);
+		await Bun.sleep(20);
+		expect(spawned[1].modelOverride).toBe("kw92lite/devin/swe-2-1:max");
 
-		const devopsStage = stageSpecs.find((s) => s.stage === "devops");
-		const qaStage = stageSpecs.find((s) => s.stage === "qa");
-		expect(devopsStage.model).toBe("kw92/lazy/deepseek:low");
-		expect(qaStage.model).toBe("kw92/lazy/deepseek:high");
-
-		const devopsSpawn = spawnRequests.find((r) => r.id === "K-001-devops");
-		const qaSpawn = spawnRequests.find((r) => r.id === "K-001-qa");
-		expect(devopsSpawn).toMatchObject({ agentName: "kanban-devops", agentModel: "kw92/lazy/deepseek:low", modelOverride: "kw92/lazy/deepseek:low" });
-		expect(qaSpawn).toMatchObject({ agentName: "kanban-qa", agentModel: "kw92/lazy/deepseek:high", modelOverride: "kw92/lazy/deepseek:high" });
-
-		// Neither model metadata nor dispatch note leaks into rendered SKILL.md or worker prompts.
-		expect(devopsSpawn.task).not.toContain(dispatchNote);
-		expect(qaSpawn.task).not.toContain(dispatchNote);
-		expect(devopsSpawn.task).not.toContain("# Notes");
-		expect(qaSpawn.task).not.toContain("# Notes");
-		expect(devopsSpawn.task).not.toContain("kw92/lazy/deepseek:low");
-		expect(qaSpawn.task).not.toContain("kw92/lazy/deepseek:high");
+		await tools.get("todo_resurrect").execute(
+			"c3",
+			{ id: "W-001", todos: ["T-002"], model: "kw92lite/openai-codex/gpt-6.2-sol:medium" },
+			undefined,
+			undefined,
+			rootCtx,
+		);
+		await Bun.sleep(20);
+		expect(spawned[2].modelOverride).toBe("kw92lite/openai-codex/gpt-6.2-sol:medium");
 	});
 
-	test("resolves documented global default when absent, partial, blank, or literal 'default', and honors HERD_DEFAULT_MODEL / rootCtx.model", async () => {
-		expect(DEFAULT_MODEL).toBe(DEFAULT_SPAWN_MODEL);
-		expect(DEFAULT_MODEL).toBeTruthy();
-		expect(DEFAULT_MODEL.toLowerCase()).not.toBe("default");
+	test("resolves fallback chain: HERD_DEFAULT_MODEL -> Steward active model -> anthropic/claude-sonnet-4-6", async () => {
+		const fromEnv = createTestHost({ env: { HERD_DEFAULT_MODEL: "kw92/stepfun/step-5:medium" } });
+		for (const fn of fromEnv.handlers.get("session_start") ?? []) await fn({}, fromEnv.rootCtx);
+		fromEnv.wired.engine.station.recordUserFact("Run default");
+		fromEnv.wired.engine.station.writeUri("todo://new:1/key", "Run default", { role: "steward" });
+		fromEnv.wired.engine.station.writeUri("todo://new:1/value", "Pass", { role: "steward" });
+		await fromEnv.tools.get("todo_dispatch").execute("c1", { todos: ["T-001"] }, undefined, undefined, fromEnv.rootCtx);
+		await Bun.sleep(20);
+		expect(fromEnv.spawned[0].modelOverride).toBe("kw92/stepfun/step-5:medium");
 
-		// 1. Neither model nor qaModel set -> both resolve to DEFAULT_MODEL (never undefined/blank/"default").
-		{
-			const { engine, triageApply, spawnRequests } = createFixture();
-			engine.station.onUserPrompt();
-			triageApply.execute("call-1", {
-				emit: [{ title: "Default both", mission: "m", guards: ["g"], checks: ["c"] }],
-			}, null, null, {});
-			await waitFor(() => spawnRequests.length === 2);
-			expect(spawnRequests[0].modelOverride).toBe(DEFAULT_MODEL);
-			expect(spawnRequests[0].agentModel).toBe(DEFAULT_MODEL);
-			expect(spawnRequests[1].modelOverride).toBe(DEFAULT_MODEL);
-			expect(spawnRequests[1].agentModel).toBe(DEFAULT_MODEL);
-		}
-
-		// 2. Only DevOps model set -> QA independently falls back to documented default (never inherits DevOps model).
-		{
-			const { engine, triageApply, spawnRequests } = createFixture();
-			engine.station.onUserPrompt();
-			triageApply.execute("call-2", {
-				emit: [{ title: "Only devops", mission: "m", guards: ["g"], checks: ["c"], model: "kw92/lazy/deepseek:low" }],
-			}, null, null, {});
-			await waitFor(() => spawnRequests.length === 2);
-			expect(spawnRequests[0].modelOverride).toBe("kw92/lazy/deepseek:low");
-			expect(spawnRequests[1].modelOverride).toBe(DEFAULT_MODEL);
-		}
-
-		// 3. Only QA model set -> DevOps falls back to documented default, QA uses explicit qaModel.
-		{
-			const { engine, triageApply, spawnRequests } = createFixture();
-			engine.station.onUserPrompt();
-			triageApply.execute("call-3", {
-				emit: [{ title: "Only qa", mission: "m", guards: ["g"], checks: ["c"], qaModel: "kw92/lazy/deepseek:high" }],
-			}, null, null, {});
-			await waitFor(() => spawnRequests.length === 2);
-			expect(spawnRequests[0].modelOverride).toBe(DEFAULT_MODEL);
-			expect(spawnRequests[1].modelOverride).toBe("kw92/lazy/deepseek:high");
-		}
-
-		// 4. Literal "default" or blank strings normalize to absent and resolve to configured global default.
-		{
-			const { engine, triageApply, spawnRequests } = createFixture({ env: { HERD_DEFAULT_MODEL: "openai/gpt-5.4" } });
-			engine.station.onUserPrompt();
-			triageApply.execute("call-4", {
-				emit: [{ title: "Literal default", mission: "m", guards: ["g"], checks: ["c"], model: "default", qaModel: "   " }],
-			}, null, null, {});
-			await waitFor(() => spawnRequests.length === 2);
-			expect(spawnRequests[0].modelOverride).toBe("openai/gpt-5.4");
-			expect(spawnRequests[1].modelOverride).toBe("openai/gpt-5.4");
-			expect(engine.station.cardView("K-001").card.model).toBeNull();
-			expect(engine.station.cardView("K-001").card.qaModel).toBeNull();
-		}
-
-		// 5. Steward active model used as default when HERD_DEFAULT_MODEL is unset, without overriding explicit choice.
-		{
-			const { engine, triageApply, spawnRequests } = createFixture({ rootModel: { provider: "kw92", id: "lazy/argon" } });
-			engine.station.onUserPrompt();
-			triageApply.execute("call-5", {
-				emit: [{ title: "Parent model default", mission: "m", guards: ["g"], checks: ["c"], qaModel: "kw92/lazy/deepseek:high" }],
-			}, null, null, {});
-			await waitFor(() => spawnRequests.length === 2);
-			expect(spawnRequests[0].modelOverride).toBe("kw92/lazy/argon");
-			expect(spawnRequests[1].modelOverride).toBe("kw92/lazy/deepseek:high");
-		}
-	});
-
-	test("preserves stored model and qaModel across resurrection and resolves legacy model-less cards to default", async () => {
-		const { engine, triageApply, resurrect, spawnRequests } = createFixture({ env: { HERD_DEFAULT_MODEL: "openai/gpt-5.4" } });
-		engine.station.onUserPrompt();
-		triageApply.execute("call-1", {
-			emit: [{
-				title: "Resurrectable card",
-				mission: "Initial work",
-				guards: ["g"],
-				checks: ["c"],
-				model: "kw92/lazy/deepseek:low",
-				qaModel: "kw92/lazy/deepseek:high",
-			}],
-		}, null, null, {});
-		await waitFor(() => spawnRequests.length === 2 && engine.station.cardView("K-001").card.column === "done");
-
-		// Resurrect done card -> relaunched DevOps and QA keep stored card models rather than falling back to HERD_DEFAULT_MODEL.
-		const reopened = resurrect.execute("call-2", { id: "K-001", reason: "Re-verify edge case" }, null, null, {});
-		expect(reopened.isError).not.toBe(true);
-		await waitFor(() => spawnRequests.length === 4 && engine.station.cardView("K-001").card.column === "done");
-
-		expect(spawnRequests[2]).toMatchObject({ id: "K-001-devops", modelOverride: "kw92/lazy/deepseek:low", agentModel: "kw92/lazy/deepseek:low" });
-		expect(spawnRequests[3]).toMatchObject({ id: "K-001-qa", modelOverride: "kw92/lazy/deepseek:high", agentModel: "kw92/lazy/deepseek:high" });
-
-		// Legacy card with no stored model/qaModel fields deserializes and resurrects cleanly to documented default.
-		const saved = JSON.parse(engine.station.serializedBoard());
-		delete saved.cards[0].model;
-		delete saved.cards[0].qaModel;
-		const decoded = deserializeBoard(saved, { now: Date.now() });
-		expect(decoded.ok).toBe(true);
-		expect(decoded.state.cards[0].model).toBeNull();
-		expect(decoded.state.cards[0].qaModel).toBeNull();
-
-		const legacyFixture = createFixture();
-		expect(legacyFixture.engine.station.restore(saved).ok).toBe(true);
-		legacyFixture.engine.station.onUserPrompt();
-		const legacyResurrect = legacyFixture.resurrect.execute("call-3", { id: "K-001", reason: "Legacy re-run" }, null, null, {});
-		expect(legacyResurrect.isError).not.toBe(true);
-		await waitFor(() => legacyFixture.spawnRequests.length === 2 && legacyFixture.engine.station.cardView("K-001").card.column === "done");
-		expect(legacyFixture.spawnRequests[0].modelOverride).toBe(DEFAULT_MODEL);
-		expect(legacyFixture.spawnRequests[1].modelOverride).toBe(DEFAULT_MODEL);
-	});
-
-	test("Steward prompt and kanban_triage_apply schema declare out-of-band model metadata and forbid in-band model prose", () => {
-		const stewardPrompt = buildStewardSystemPrompt();
-		expect(stewardPrompt).toContain("Model selection travels strictly out-of-band as structured dispatch metadata");
-		expect(stewardPrompt).toContain("on the same footing as `note`");
-		expect(stewardPrompt).toContain("NEVER write model-selection rationale into the card body, `# Notes`, `mission`, `guards`, `checks`, or `note`");
-
-		const { triageApply } = createFixture();
-		expect(triageApply.description).toContain("out-of-band");
-		expect(triageApply.description).toContain("`model` / `qaModel`");
-		expect(triageApply.parameters.properties.emit.items.properties.model.description).toContain("out-of-band");
-		expect(triageApply.parameters.properties.emit.items.properties.qaModel.description).toContain("out-of-band");
-		expect(triageApply.parameters.properties.note.description).toContain("not injected into worker prompts");
+		const fromSteward = createTestHost({ stewardModel: { provider: "kw92/lazy", id: "argon" } });
+		for (const fn of fromSteward.handlers.get("session_start") ?? []) await fn({}, fromSteward.rootCtx);
+		fromSteward.wired.engine.station.recordUserFact("Run steward");
+		fromSteward.wired.engine.station.writeUri("todo://new:1/key", "Run steward", { role: "steward" });
+		fromSteward.wired.engine.station.writeUri("todo://new:1/value", "Pass", { role: "steward" });
+		await fromSteward.tools.get("todo_dispatch").execute("c1", { todos: ["T-001"] }, undefined, undefined, fromSteward.rootCtx);
+		await Bun.sleep(20);
+		expect(fromSteward.spawned[0].modelOverride).toBe("kw92/lazy/argon");
 	});
 });

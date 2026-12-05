@@ -84,7 +84,7 @@ describe("status widget", () => {
 		widget.updateUsage({ total: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }, extraTokens: 0 });
 		widget.updateUsage({ total: { input: 1000, cacheRead: 0, cacheWrite: 0, output: 0, cost: 0 }, extraTokens: 0 });
 		expect(calls).toHaveLength(3);
-		expect(calls[2]).toContain("Kanban:");
+		expect(calls[2]).toContain("Todo:");
 		expect(calls[2]).toContain("Σ:");
 		expect(calls[2]).toContain("\n");
 	});
@@ -125,7 +125,7 @@ describe("task runner forwarding", () => {
 			onUsage,
 		});
 	}
-	const spec = { id: "a1", role: "devops", cardId: "K-1", epoch: 1, stage: "devops", label: "t", prompt: "p" };
+	const spec = { id: "a1", role: "worker", workerId: "W-001", epoch: 1, label: "t", prompt: "p" };
 
 	test("forwards usage/model/contextWindow when exposed and clears queues via result handles", async () => {
 		const events = [];

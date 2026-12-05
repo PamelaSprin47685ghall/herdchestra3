@@ -362,53 +362,53 @@ export type WebState = {
   kanbanLogs: Record<string, KanbanLogEntry[]>;
 };
 
-export type KanbanTriageItem = {
+export type KanbanFactItem = {
   id: string;
-  kind: "user" | "side" | "report" | "blocker" | string;
-  fromCardId: string | null;
-  gen: number;
-  title: string;
-  content: string;
-  summary: string;
-  body: string;
-  scope: string[];
+  value: string;
+  status: "open" | "covered" | "done" | string;
+  covered: boolean;
+  coverageRatio: number;
+  coveringTodoIds: string[];
+  uncoveredSnippets: string[];
+  createdAt: number;
+};
+
+export type KanbanTodoNode = {
+  id: string;
+  kind: "root" | "derived" | string;
+  sourceFactId: string | null;
+  key: string | string[];
+  value: string;
+  dependAll: string[];
+  depend: string[];
+  status: "pending" | "done" | "blocked" | string;
+  ready: boolean;
+  inWorkerId: string | null;
+  note: string | null;
+  createdBy: string;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type KanbanAssumptionItem = {
+  id: string;
+  kind: "side" | "complete" | "pause" | "drop" | "abnormal" | "blocker" | string;
+  fromWorkerId: string | null;
+  key: string[];
+  value: string;
+  ack: boolean;
   presented: boolean;
   createdAt: number;
 };
 
-export type KanbanDeliverable = {
-  content: string;
-  summary: string | null;
-  name: string | null;
-  files: string[];
-};
-
-export type KanbanCard = {
+export type KanbanWorkerSlot = {
   id: string;
-  column: "todo" | "in-progress" | "in-review" | "done" | "yielded" | "blocked" | "cancelled" | string;
-  title: string;
-  content: string;
-  summary: string;
-  estimatedMinutes: number | null;
-  appraisal: unknown;
-  contextUsage: unknown;
-  mission: string;
-  guards: string[];
-  checks: string[];
-  scope: string[];
-  review: boolean;
+  status: "queued" | "running" | "completed" | "paused" | "dropped" | "blocked" | "cancelled" | string;
+  todos: string[];
   model: string | null;
-  qaModel: string | null;
-  note: string | null;
-  gen: number;
   epoch: number;
-  revisions: number;
-  lastFeedback: string | null;
-  devopsReport: string | null;
-  devopsDeliverable: KanbanDeliverable | null;
-  qaDeliverable: KanbanDeliverable | null;
-  report: string | null;
-  sourceTriageIds: string[];
+  resurrectCount: number;
+  contextUsage: unknown;
   createdAt: number;
   updatedAt: number;
 };
@@ -417,28 +417,43 @@ export type KanbanBoardState = {
   version: number;
   revision: number;
   limits: {
-    maxCards: number;
-    maxRevisions: number;
+    maxTodos: number;
     maxConcurrent: number;
   };
-  turnCardsEmitted: number;
+  turnTodosCreated: number;
   enginePaused: boolean;
   globalPause: boolean;
   pauseReason: string | null;
   runningCount: number;
+  readyFrontier: string[];
   active: boolean;
   counts: {
+    facts: number;
+    factsOpen: number;
+    factsCovered: number;
+    factsDone: number;
+    todos: number;
+    todosReady: number;
+    todosBlockedOnDep: number;
+    todosInWorker: number;
+    todosDone: number;
+    todosBlocked: number;
+    assumptions: number;
+    assumptionsOpen: number;
+    workers: number;
+    workersQueued: number;
+    workersRunning: number;
     triage: number;
     todo: number;
     inProgress: number;
     inReview: number;
     done: number;
-    yielded: number;
     blocked: number;
-    cancelled: number;
   };
-  triage: KanbanTriageItem[];
-  cards: KanbanCard[];
+  facts: KanbanFactItem[];
+  todos: KanbanTodoNode[];
+  assumptions: KanbanAssumptionItem[];
+  workers: KanbanWorkerSlot[];
 };
 
 export type KanbanLogEntry = {

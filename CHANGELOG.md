@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.0.0 - 2026-12-05
+
+- **Clean-break zero-paraphrase rewrite (`F / T / A / W` over `todo://`)**: remove the built-in `todo` tool, QA role/workflow (`kanban_verdict`, `in-review`), `SKILL.md` report deliverables, `.kanban/` disk storage, and `kanban://` directory listing; replace them with the field-addressed `todo://` shared whiteboard (`todo://F-xxx`, `todo://T-xxx/<field>`, `todo://A-xxx`, `todo://new:<slug>/<field>`) where YAML is strictly for read/closure rendering.
+- **Universal user `Fact` (`F-xxx`) capture & verbatim coverage**: intercept user input across TUI, RPC, Print, and ACP via `input` hook + idempotent `AgentSession` submission bridge into `[Todo delta]` frames, persisted exclusively as `herdchestra3:state` custom entries on the official `.jsonl` session journal; enforce 100% non-whitespace verbatim `/key` coverage before user Facts can close.
+- **Dual-DAG & Transitive Closure (`for` closure) dispatch**: support root verbatim `/key` Todos and derived `[F/T/A]` justification `/key` Todos alongside unfinished `/depend` edges with Ready Frontier delta notifications to Steward; replace free-text dispatch with ID-array tools (`todo_dispatch`, `todo_resurrect`, `todo_cancel`, `todo_ack`, `todo_side`) that deliver topological YAML closures to `W-xxx` Workers and Steward, and adapt `host-omp-ui` to the `F / T / A / W` whiteboard.
+
 ## 3.6.0 - 2026-12-04
 
 - Remove default caps on `maxCards`, `maxRevisions`, `maxNudges`, and `maxResurrections`: card FSM, board codec, activation policy, and task runner (including `getMaxGoalNudges`) now default to unbounded, with per-field migration of legacy `board.json` entries off their old numeric caps.

@@ -7,10 +7,10 @@ Every subsystem in `herdchestra3` follows the Ticket Station Method:
 - **Station (`src/station/**`, `host-omp-ui/src/station/**`, `host-omp-ui/src/manager/station.mjs`)**:
   - Rich aggregate root owning state invariants and pure synchronous decisions.
   - **Every method MUST be a plain synchronous function (`async`/`await`/`for await` statically forbidden by ESLint).**
-  - Strict 3-phase structure: **Compute (pure domain) → Commit (atomic state mutation + epoch bump) → Tail-Dispatch (invoke ticket capability at the tail)**.
-  - Stations never import sibling stations or hold an in-flight ticket table. `BoardStation` running slots are domain resource and cooperative-cancellation handles, not a ticket ledger.
+  - Strict 3-phase structure: **Compute (pure domain) → Commit (atomic state mutation + revision/epoch bump) → Tail-Dispatch (invoke ticket capability at the tail)**.
+  - Stations never import sibling stations or hold an in-flight ticket table. `TodoStation` running slots are domain resource and cooperative-cancellation handles, not a ticket ledger.
 - **Pure domain**: domain modules are synchronous deterministic computations. Inject clocks and other capabilities; never read ambient time, timers, environment, randomness or filesystem. Domain does not depend on host, tickets or activation.
-- **Host resource locks**: `WriteLock` serializes writes by canonical path and is not a station or ticket scheduler.
+- **Host resource locks**: `WriteLock` serializes repository writes by canonical path and is not a station or ticket scheduler.
 - **Static enforcement**: `eslint.config.mjs` and `tests/architecture/**` ratchet synchronous layers, package boundaries, domain effects and ticket entrypoints. The independent web application uses its own tooling and is ignored by root ESLint.
 - **Ticket (`src/tickets/**`, `host-omp-ui/src/host/tickets/**`, `host-omp-ui/src/manager/tickets/**`)**:
   - Thin `async` coroutine — the ONLY place `await` is allowed.
@@ -20,25 +20,21 @@ Every subsystem in `herdchestra3` follows the Ticket Station Method:
 - **Wiring (`src/engine.mjs`, `host-omp/src/activation/**`, `host-omp-ui/src/activation/**`)**:
   - Pure mechanical composition root: instantiate, inject single-hop capabilities, bind hooks/tools/commands. Zero domain branching.
 
-## 2. Herdchestra 3 Core Paradigm
+## 2. Zero-Paraphrase `todo://` Whiteboard Paradigm (`F / T / A / W`)
 
-- **Steward = `flatMap: Triage* -> Todo*`**:
-  - Steward (Root) has no local file, shell, or spawn tools. Steward’s `read`, `edit`, and `write` use native file semantics but only accept `kanban://` paths; the root index and peer files are read-only. All roles can read every Kanban document. DevOps can edit repo files and write only its assigned card's `devops/` under `kanban://`; QA may write only its assigned card's `qa/`. Each role delivers `SKILL.md` and optional supporting files there; Steward may write both directories. `kanban://` lists the board, `kanban://K-001` opens its `SKILL.md`, and `kanban://K-001/` opens its directory. Skill YAML `name` and `description` are optional conventions; lifecycle state is independent of file contents. User messages arrive directly in Steward's turn (never duplicated into `triage`); Steward dispatches cards directly via `kanban_triage_apply({ emit })` and cancels via `kanban_cancel`. Agents use `kanban_propose` to bring discoveries or revision requests to Steward.
-  - No `join`, no polling, no automatic `done` push. Every finished card communicates back strictly by emitting a `side-triage` (`report` or `blocker`). Steward consumes it with `emit: []` to acknowledge/dismiss, or emits `1..N` new `todo` cards.
-  - No static DAG edges (`after`/`$ref`). Fan-in happens naturally when Steward sees the arriving `side-triage` reports and manually emits the next card.
-- **Guarded Commands & AI Manual Checks**:
-  - Every card declares explicit `guards` (when to finish directly, when to emit `side-triage`, when to `yield`) and `checks` (free-form AI manual verification scenarios).
-- **Out-of-Band Dispatch Metadata**:
-  - `kanban_triage_apply` carries `model` (DevOps) and `qaModel` (QA) per emitted card alongside `scope`, `estimatedMinutes`, and dispatch-level `note`.
-  - Model selection travels strictly out-of-band as structured metadata stored on the card record and resolved once at the spawn boundary (`card.model` / `card.qaModel` → `HERD_DEFAULT_MODEL` → Steward active `provider/id` → global fallback `anthropic/claude-sonnet-4-6`; never `undefined`, empty, or literal `"default"`). Never write model selection into card prose (`mission`, `guards`, `checks`, `# Notes`, or `note`).
-  - `note` is purely a dispatch-level rationale for the board and human reader; it is persisted on the card record and mirrored to the UI, never injected verbatim into `SKILL.md` or worker prompts.
-- **CSP Deadlock & Livelock Freedom**:
-  - Task dependency graph is empty by construction (zero cycles, zero dangling dependencies).
-  - `WriteLock` serializes writes per canonical path for `edit`, `write`, `ast_edit`, `apply_patch`, and `manage_skill`. Disjoint writes can run concurrently; `bash` and `eval` are not locked.
-  - Slot pool: DevOps departs via `goal` (`complete` → review or done, `pause` → yielded, `drop` → blocked); QA departs via enum-only `kanban_verdict` (`APPROVE`, `REVISE`, `BLOCK`). Completion and verdict require a non-empty role `SKILL.md`. The departure snapshots supply QA and Steward with the report and links to supporting files; `QA (2) > DEVOPS (1)` drains `in-review` first.
-  - Board/lifecycle limits (`maxCards`, `maxRevisions`, `maxNudges`, `maxResurrections`, `maxConcurrent`) are unbounded (`Infinity`) by default; when finite positive limits are explicitly configured, the well-founded variant $\mu = (\text{maxCards} - N, \text{maxRevisions} - r, \text{maxNudges} - k) \in \mathbb{N}^3$ strictly decreases on internal transitions → guaranteed convergence. Unbounded configurations have NO nudge-exhaustion auto-convergence: an unattended Steward that persistently fails to consume triage is re-woken without bound (`wakeNudgeStreak < Infinity` is always true, `shouldHoldRun` never releases on that path); the loop ends only through explicit cancel/abort/pause/error, quiescence after triage is consumed, or another external stop.
-  - 3-state Steward wake machine (`IDLE` / `WAKING` / `ACTIVE`) + `presented` flag + atomic `onStewardEnd` check → zero lost wakeups, zero idle spin.
-  - Per-card monotonic `epoch` fence rejects all stale late calls after cancel/pause/timeout.
+- **Built-in `todo` tool removed; `todo://` shared whiteboard replaces `kanban://`**:
+  - OMP's native `todo` tool and QA role/workflow are completely absent. No directory listing (`todo://` or `todo://index`) is permitted: if an agent does not know an ID, it is none of its business.
+  - All state is persisted exclusively as `herdchestra3:state` custom entries on the root Steward session's official `.jsonl` journal (zero sidecar `.kanban/` directory; `/resume`, `/rewind`, and `/branch` stay natively consistent).
+- **Four Entities (`F / T / A / W`)**:
+  - **`F-xxx` (`Fact`, user-exclusive ground truth)**: Every real user submission across TUI, RPC, Print, and ACP modes is captured via the `input` hook + idempotent `AgentSession` submission bridge, persisted as `todo://F-xxx`, and rewritten into a `[Todo delta]` creation frame. Every non-whitespace character (`/\S/`) of `F-xxx` MUST be covered at least once by the exact verbatim `/key` of root `T-xxx` nodes; once 100% covered and all Todos in its forward deduction cone reach `done`, `F-xxx` automatically transitions to `done`.
+  - **`T-xxx` (`Todo`, Dual-DAG node)**: Addressed by concrete plain-text field paths (`/key`, `/value`, `/depend`, `/status`, `/note`, `/source`) via `todo://T-xxx/<field>` or session-local parallel draft handles `todo://new:<slug>/<field>`. YAML (`read("todo://T-xxx")`) is strictly read-only rendering (`key: ...\nvalue: ...`).
+    - **Justification DAG (`key`)**: Root Todos carry an exact verbatim substring of `F-xxx`; derived Todos carry an upstream ID array (`[F/T/A]`) without verbatim prose.
+    - **Dependency DAG (`depend`)**: Tracks unfinished prerequisite `T-xxx` IDs. Whenever the Ready Frontier (`pending` Todos with empty unfinished `depend` and not in an active Worker) gains new items, delta IDs push to Steward.
+  - **`A-xxx` (`Assumption`, Worker side/departure hypothesis)**: Workers never write prose report files. Normal `goal(complete)`, `goal(pause)`, `goal(drop)`, abnormal exits, and `todo_side({ todos, body })` all emit `todo://A-xxx` Assumptions waking Steward. Assumptions can be cited directly in downstream `T-xxx` `/key` arrays without Steward paraphrasing; ONLY Steward can write `todo://T-xxx/status` = `done`.
+  - **`W-xxx` (`Worker` execution slot)**: Steward dispatches via `todo_dispatch({ todos, model })`, resumes warm prefixes via `todo_resurrect({ id, todos, model? })`, and aborts via `todo_cancel({ id })`. Zero free-text instruction fields exist — receivers always receive the topological transitive closure ("for 闭包") rendered in block YAML.
+- **Out-of-Band Model Metadata & Convergence**:
+  - `model` travels strictly out-of-band on `todo_dispatch` / `todo_resurrect` (`worker.model` → `HERD_DEFAULT_MODEL` → Steward active `provider/id` → `anthropic/claude-sonnet-4-6`).
+  - 3-state Steward wake machine (`IDLE` / `WAKING` / `ACTIVE`) + monotonic per-worker `epoch` fences guarantee zero lost wakeups and reject stale completions.
 
 ## 3. Package Boundaries
 

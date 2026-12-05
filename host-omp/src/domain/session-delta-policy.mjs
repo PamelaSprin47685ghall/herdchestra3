@@ -7,10 +7,14 @@ export function mergeDeltas(existing, incoming) {
 }
 
 export function isPolicyRetry(staged, retryContext) {
-	return Boolean(retryContext && staged && staged.prompt === retryContext.prompt && staged.systemPromptSig !== retryContext.systemPromptSig);
+	return Boolean(
+		retryContext &&
+			staged &&
+			staged.prompt === retryContext.prompt &&
+			staged.systemPromptSig !== retryContext.systemPromptSig,
+	);
 }
 
-/** Compute the next staged delta envelope from host + engine deliveries. */
 export function stageDeltas({ staged, unseen, pending, retryContext }) {
 	let next = isPolicyRetry(staged, retryContext) ? staged : null;
 	if (!Array.isArray(unseen)) {
@@ -37,12 +41,12 @@ export function stagedMessage(staged, deltaText) {
 	if (!staged) return undefined;
 	if (staged.baseline !== null) {
 		return {
-			customType: "kanban-delta",
-			content: `[Kanban baseline]\n${staged.baseline}${staged.deltas.length ? `\n${deltaText(staged.deltas)}` : ""}`,
+			customType: "todo-delta",
+			content: `[Todo baseline]\n${staged.baseline}${staged.deltas.length ? `\n${deltaText(staged.deltas)}` : ""}`,
 			display: false,
 			attribution: "agent",
 		};
 	}
 	if (!staged.deltas.length) return undefined;
-	return { customType: "kanban-delta", content: deltaText(staged.deltas), display: false, attribution: "agent" };
+	return { customType: "todo-delta", content: deltaText(staged.deltas), display: false, attribution: "agent" };
 }

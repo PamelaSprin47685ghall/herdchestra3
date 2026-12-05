@@ -1,40 +1,38 @@
-// Engine composition root for Herdchestra 3 core.
+// Engine composition root for Herdchestra 3 core (`F / T / A / W` whiteboard).
 //
-// Pure mechanical wiring: validates/shapes the injected host bag against
-// HOST_CONTRACT, instantiates BoardStation and thin tickets, and exposes
-// native Kanban actions and file change notifications.
+// Pure mechanical wiring: shapes the injected host bag against HOST_CONTRACT,
+// instantiates TodoStation and thin tickets, and exposes the engine facade.
 
-import { BoardStation } from "./station/board-station.mjs";
-import { createRestoreTicket } from "./tickets/restore-ticket.mjs";
-import { createHostEffects } from "./tickets/host-effects.mjs";
 import { renderYamlView } from "./station/domain/yaml-view.mjs";
-import { createSkillTicket, createVerdictTicket } from "./tickets/skill-ticket.mjs";
-import { createCardTicket } from "./tickets/card-ticket.mjs";
-import { createPersistTicket } from "./tickets/persist-ticket.mjs";
+import { TodoStation } from "./station/todo-station.mjs";
+import { createHostEffects } from "./tickets/host-effects.mjs";
+import { createJournalTicket } from "./tickets/journal-ticket.mjs";
 import { createWakeStewardTicket } from "./tickets/wake-steward-ticket.mjs";
+import { createWorkerTicket } from "./tickets/worker-ticket.mjs";
 import { createToolCatalog } from "./tools/catalog.mjs";
 
 export const HOST_CONTRACT = Object.freeze({
 	session: Object.freeze(["roleOf", "isInteractive"]),
 	task: Object.freeze(["run"]),
 	steward: Object.freeze(["wake"]),
-	storage: Object.freeze(["loadBoard", "saveBoard", "appendCardLog", "prepareSkill", "readDeliverable", "readSharedFiles", "readDevOpsChronicle", "scanNumberingFloor"]),
+	journal: Object.freeze(["appendEntry"]),
 	runHold: Object.freeze(["sync"]),
-	ui: Object.freeze(["publishBoard"]),
+	ui: Object.freeze(["publishBoard", "publishWorkerLog"]),
 	report: Object.freeze(["record"]),
 });
 
 export const TICKET_CONTRACT = Object.freeze([
-	"runStage",
+	"runWorker",
 	"wakeSteward",
-	"persistBoard",
+	"persistJournal",
 	"syncRunHold",
 	"publishBoard",
+	"publishWorkerLog",
 ]);
 
 const DEFAULT_HOST = Object.freeze({
 	session: Object.freeze({
-		roleOf: () => ({ role: "steward", cardId: null, epoch: null }),
+		roleOf: () => ({ role: "steward", workerId: null, epoch: null, sessionKey: "steward" }),
 		isInteractive: () => true,
 	}),
 	task: Object.freeze({
@@ -43,21 +41,15 @@ const DEFAULT_HOST = Object.freeze({
 	steward: Object.freeze({
 		wake: () => Promise.resolve({ ok: false, error: "No host steward wake bound." }),
 	}),
-	storage: Object.freeze({
-		loadBoard: () => Promise.resolve(null),
-		saveBoard: () => Promise.resolve(),
-		appendCardLog: () => Promise.resolve(),
-		prepareSkill: () => undefined,
-		readDeliverable: () => undefined,
-		readSharedFiles: () => undefined,
-		readDevOpsChronicle: () => undefined,
-		scanNumberingFloor: () => Promise.resolve({ card: 0, triage: 0 }),
+	journal: Object.freeze({
+		appendEntry: () => Promise.resolve(),
 	}),
 	runHold: Object.freeze({
 		sync: () => {},
 	}),
 	ui: Object.freeze({
 		publishBoard: () => {},
+		publishWorkerLog: () => {},
 	}),
 	report: Object.freeze({
 		record: () => {},
@@ -94,18 +86,18 @@ export function createEngine({
 	let station = null;
 	const getStation = () => station;
 
-	const runStage = createCardTicket({ host, getStation });
+	const runWorker = createWorkerTicket({ host, getStation });
 	const wakeSteward = createWakeStewardTicket({ host, getStation, coalesceMs: coalesceWakeMs });
-	const persistBoard = createPersistTicket({ host, getStation });
+	const persistJournal = createJournalTicket({ host, getStation });
 
 	const tickets = Object.freeze({
-		runStage,
+		runWorker,
 		wakeSteward,
-		persistBoard,
+		persistJournal,
 		...createHostEffects(host),
 	});
 
-	station = new BoardStation({
+	station = new TodoStation({
 		tickets,
 		limits,
 		chinese,
@@ -117,22 +109,18 @@ export function createEngine({
 		isInteractive: () => Boolean(host.session.isInteractive()),
 	});
 
-	const prepareSkills = createSkillTicket({ host, station });
-	const tools = createToolCatalog({ station, host, submitVerdict: createVerdictTicket({ host, station }) });
-
-	const restoreFromDisk = createRestoreTicket({ host, station });
+	const tools = createToolCatalog({ station, host });
 
 	return Object.freeze({
 		station,
-		prepareSkills,
-		recordKanbanFileChange: (...args) => station.recordKanbanFileChange(...args),
 		subscribe: (...args) => station.subscribe(...args),
 		unsubscribe: (...args) => station.unsubscribe(...args),
 		markNeedsFullResync: (...args) => station.markNeedsFullResync(...args),
 		formatYaml: renderYamlView,
 		drainDeltas: (...args) => station.drainDeltas(...args),
 		tools,
-		restoreFromDisk,
-		get stewardSystemPrompt() { return station.stewardSystemPrompt(); },
+		get stewardSystemPrompt() {
+			return station.stewardSystemPrompt();
+		},
 	});
 }

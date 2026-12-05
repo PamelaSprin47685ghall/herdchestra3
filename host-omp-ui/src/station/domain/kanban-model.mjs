@@ -1,6 +1,8 @@
-// Pure Kanban board view normalizer for host-omp-ui (zero imports of host-omp or core).
+// Pure Herdchestra 3 whiteboard (`F / T / A / W`) normalizer for host-omp-ui
+// (zero imports of host-omp or core).
 
 const VALID_ACTIONS = new Set(["pause", "resume", "stop", "cancel"]);
+const NON_WS_RE = /\S/;
 
 export function isValidKanbanAction(action) {
   return typeof action === "string" && VALID_ACTIONS.has(action);
@@ -8,128 +10,228 @@ export function isValidKanbanAction(action) {
 
 function asStringList(value) {
   if (!Array.isArray(value)) return [];
-  return value.filter((item) => typeof item === "string" && item.trim().length > 0).map((s) => s.trim());
+  return value
+    .filter((item) => typeof item === "string" && item.trim().length > 0)
+    .map((s) => s.trim());
 }
 
-function normalizeTriage(raw) {
-  if (!Array.isArray(raw)) return [];
-  const out = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object" || typeof item.id !== "string") continue;
-    out.push({
-      id: item.id,
-      kind: typeof item.kind === "string" ? item.kind : "side",
-      fromCardId: typeof item.fromCardId === "string" ? item.fromCardId : null,
-      gen: typeof item.gen === "number" ? item.gen : 0,
-      title: typeof item.title === "string" && item.title ? item.title : item.id,
-      content: typeof item.content === "string" ? item.content : (typeof item.body === "string" ? item.body : ""),
-      summary: typeof item.summary === "string" && item.summary ? item.summary : (item.title || item.id),
-      body: typeof item.body === "string" ? item.body : "",
-      scope: asStringList(item.scope),
-      presented: Boolean(item.presented),
-      createdAt: typeof item.createdAt === "number" ? item.createdAt : 0,
-    });
+function computeFactMeta(fact, todos) {
+  if (typeof fact.status === "string" && typeof fact.coverageRatio === "number") {
+    return {
+      status: fact.status,
+      covered: Boolean(fact.covered),
+      coverageRatio: fact.coverageRatio,
+      coveringTodoIds: asStringList(fact.coveringTodoIds),
+      uncoveredSnippets: asStringList(fact.uncoveredSnippets),
+    };
   }
-  return out;
-}
-
-function normalizeDeliverable(value) {
-  if (!value || typeof value !== "object" || typeof value.content !== "string") return null;
+  const raw = typeof fact.value === "string" ? fact.value : "";
+  const mask = new Uint8Array(raw.length);
+  const coveringTodoIds = [];
+  for (const t of todos) {
+    if (t.kind !== "root" || t.sourceFactId !== fact.id || typeof t.key !== "string" || !t.key) continue;
+    let from = 0;
+    let hit = false;
+    while (from <= raw.length - t.key.length) {
+      const idx = raw.indexOf(t.key, from);
+      if (idx === -1) break;
+      hit = true;
+      mask.fill(1, idx, idx + t.key.length);
+      from = idx + 1;
+    }
+    if (hit) coveringTodoIds.push(t.id);
+  }
+  let total = 0;
+  let coveredCount = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    if (!NON_WS_RE.test(raw[i])) continue;
+    total += 1;
+    if (mask[i] === 1) coveredCount += 1;
+  }
+  const covered = coveredCount === total;
+  const allDone =
+    covered &&
+    (total === 0 || coveringTodoIds.length > 0) &&
+    coveringTodoIds.every((id) => todos.find((t) => t.id === id)?.status === "done");
   return {
-    content: value.content,
-    summary: typeof value.summary === "string" ? value.summary : null,
-    name: typeof value.name === "string" ? value.name : null,
-    files: asStringList(value.files),
+    status: !covered ? "open" : allDone ? "done" : "covered",
+    covered,
+    coverageRatio: total === 0 ? 1 : coveredCount / total,
+    coveringTodoIds,
+    uncoveredSnippets: asStringList(fact.uncoveredSnippets),
   };
 }
 
-function normalizeCards(raw) {
-  if (!Array.isArray(raw)) return [];
+function normalizeTodos(rawTodos, workers) {
+  if (!Array.isArray(rawTodos)) return [];
+  const rawList = rawTodos.filter((t) => t && typeof t === "object" && typeof t.id === "string");
+  const statusById = new Map(rawList.map((t) => [t.id, typeof t.status === "string" ? t.status : "pending"]));
+  const workerByTodo = new Map();
+  for (const w of workers) {
+    if (w.status !== "queued" && w.status !== "running") continue;
+    for (const id of w.todos) {
+      if (id.startsWith("T-")) workerByTodo.set(id, w.id);
+    }
+  }
+
+  return rawList.map((t) => {
+    const kind = t.kind === "derived" || Array.isArray(t.key) ? "derived" : "root";
+    const key = kind === "derived" ? asStringList(t.key) : typeof t.key === "string" ? t.key : "";
+    const dependAll = asStringList(t.dependAll ?? t.depend);
+    const depend = Array.isArray(t.depend)
+      ? asStringList(t.depend)
+      : dependAll.filter((depId) => statusById.get(depId) !== "done");
+    const status = typeof t.status === "string" ? t.status : "pending";
+    const inWorkerId = typeof t.inWorkerId === "string" ? t.inWorkerId : (workerByTodo.get(t.id) ?? null);
+    const ready = status === "pending" && depend.length === 0 && !inWorkerId;
+    return {
+      id: t.id,
+      kind,
+      sourceFactId: typeof t.sourceFactId === "string" ? t.sourceFactId : null,
+      key,
+      value: typeof t.value === "string" ? t.value : "",
+      dependAll,
+      depend,
+      status,
+      ready,
+      inWorkerId,
+      note: typeof t.note === "string" ? t.note : null,
+      createdBy: typeof t.createdBy === "string" ? t.createdBy : "steward",
+      createdAt: typeof t.createdAt === "number" ? t.createdAt : 0,
+      updatedAt: typeof t.updatedAt === "number" ? t.updatedAt : 0,
+    };
+  });
+}
+
+function normalizeFacts(rawFacts, todos) {
+  if (!Array.isArray(rawFacts)) return [];
   const out = [];
-  for (const card of raw) {
-    if (!card || typeof card !== "object" || typeof card.id !== "string") continue;
+  for (const f of rawFacts) {
+    if (!f || typeof f !== "object" || typeof f.id !== "string") continue;
+    const meta = computeFactMeta(f, todos);
     out.push({
-      id: card.id,
-      column: typeof card.column === "string" ? card.column : "todo",
-      title: typeof card.title === "string" && card.title ? card.title : card.id,
-      content: typeof card.content === "string" ? card.content : (typeof card.mission === "string" ? card.mission : ""),
-      summary: typeof card.summary === "string" && card.summary ? card.summary : (card.title || card.id),
-      estimatedMinutes: typeof card.estimatedMinutes === "number" ? card.estimatedMinutes : null,
-      appraisal: card.appraisal ?? null,
-      contextUsage: card.contextUsage ?? null,
-      mission: typeof card.mission === "string" ? card.mission : "",
-      guards: asStringList(card.guards),
-      checks: asStringList(card.checks),
-      scope: asStringList(card.scope),
-      review: card.review === undefined ? true : Boolean(card.review),
-      model: typeof card.model === "string" ? card.model : null,
-      qaModel: typeof card.qaModel === "string" ? card.qaModel : null,
-      note: typeof card.note === "string" ? card.note : null,
-      gen: typeof card.gen === "number" ? card.gen : 0,
-      epoch: typeof card.epoch === "number" ? card.epoch : 0,
-      revisions: typeof card.revisions === "number" ? card.revisions : 0,
-      lastFeedback: typeof card.lastFeedback === "string" ? card.lastFeedback : null,
-      devopsReport: typeof card.devopsReport === "string" ? card.devopsReport : null,
-      devopsDeliverable: normalizeDeliverable(card.devopsDeliverable),
-      qaDeliverable: normalizeDeliverable(card.qaDeliverable),
-      report: typeof card.report === "string" ? card.report : null,
-      sourceTriageIds: asStringList(card.sourceTriageIds),
-      createdAt: typeof card.createdAt === "number" ? card.createdAt : 0,
-      updatedAt: typeof card.updatedAt === "number" ? card.updatedAt : 0,
+      id: f.id,
+      value: typeof f.value === "string" ? f.value : "",
+      ...meta,
+      createdAt: typeof f.createdAt === "number" ? f.createdAt : 0,
     });
   }
   return out;
 }
 
-function computeCounts(triage, cards) {
-  const counts = {
-    triage: triage.length,
-    todo: 0,
-    inProgress: 0,
-    inReview: 0,
-    done: 0,
-    yielded: 0,
-    blocked: 0,
-    cancelled: 0,
-  };
-  for (const card of cards) {
-    if (card.column === "todo") counts.todo += 1;
-    else if (card.column === "in-progress") counts.inProgress += 1;
-    else if (card.column === "in-review") counts.inReview += 1;
-    else if (card.column === "done") counts.done += 1;
-    else if (card.column === "yielded") counts.yielded += 1;
-    else if (card.column === "blocked") counts.blocked += 1;
-    else if (card.column === "cancelled") counts.cancelled += 1;
+function normalizeAssumptions(rawAssumptions) {
+  if (!Array.isArray(rawAssumptions)) return [];
+  const out = [];
+  for (const a of rawAssumptions) {
+    if (!a || typeof a !== "object" || typeof a.id !== "string") continue;
+    out.push({
+      id: a.id,
+      kind: typeof a.kind === "string" ? a.kind : "side",
+      fromWorkerId: typeof a.fromWorkerId === "string" ? a.fromWorkerId : null,
+      key: asStringList(a.key),
+      value: typeof a.value === "string" ? a.value : "",
+      ack: Boolean(a.ack),
+      presented: Boolean(a.presented),
+      createdAt: typeof a.createdAt === "number" ? a.createdAt : 0,
+    });
   }
-  return counts;
+  return out;
+}
+
+function normalizeWorkers(rawWorkers) {
+  if (!Array.isArray(rawWorkers)) return [];
+  const out = [];
+  for (const w of rawWorkers) {
+    if (!w || typeof w !== "object" || typeof w.id !== "string") continue;
+    out.push({
+      id: w.id,
+      status: typeof w.status === "string" ? w.status : "queued",
+      todos: asStringList(w.todos),
+      model: typeof w.model === "string" ? w.model : null,
+      epoch: typeof w.epoch === "number" ? w.epoch : 0,
+      resurrectCount: typeof w.resurrectCount === "number" ? w.resurrectCount : 0,
+      contextUsage: w.contextUsage ?? null,
+      createdAt: typeof w.createdAt === "number" ? w.createdAt : 0,
+      updatedAt: typeof w.updatedAt === "number" ? w.updatedAt : 0,
+    });
+  }
+  return out;
 }
 
 export function normalizeKanbanBoard(raw) {
   if (!raw || typeof raw !== "object") return null;
-  const triage = normalizeTriage(raw.triage);
-  const cards = normalizeCards(raw.cards);
-  const counts = computeCounts(triage, cards);
+  const workers = normalizeWorkers(raw.workers);
+  const todos = normalizeTodos(raw.todos, workers);
+  const facts = normalizeFacts(raw.facts, todos);
+  const assumptions = normalizeAssumptions(raw.assumptions);
+
+  const factsOpen = facts.filter((f) => f.status === "open").length;
+  const factsCovered = facts.filter((f) => f.status === "covered").length;
+  const factsDone = facts.filter((f) => f.status === "done").length;
+
+  const todosReady = todos.filter((t) => t.ready).length;
+  const todosBlockedOnDep = todos.filter((t) => t.status === "pending" && !t.ready && !t.inWorkerId).length;
+  const todosInWorker = todos.filter((t) => t.status === "pending" && Boolean(t.inWorkerId)).length;
+  const todosDone = todos.filter((t) => t.status === "done").length;
+  const todosBlocked = todos.filter((t) => t.status === "blocked").length;
+
+  const assumptionsOpen = assumptions.filter((a) => !a.ack).length;
+  const workersQueued = workers.filter((w) => w.status === "queued").length;
+  const workersRunning = workers.filter((w) => w.status === "running").length;
+
+  const counts = {
+    facts: facts.length,
+    factsOpen,
+    factsCovered,
+    factsDone,
+    todos: todos.length,
+    todosReady,
+    todosBlockedOnDep,
+    todosInWorker,
+    todosDone,
+    todosBlocked,
+    assumptions: assumptions.length,
+    assumptionsOpen,
+    workers: workers.length,
+    workersQueued,
+    workersRunning,
+    // Summary badge compatibility
+    triage: factsOpen + assumptionsOpen,
+    todo: todosReady + todosBlockedOnDep,
+    inProgress: workersRunning,
+    inReview: 0,
+    done: todosDone,
+    blocked: todosBlocked,
+  };
+
   const limitsRaw = raw.limits && typeof raw.limits === "object" ? raw.limits : {};
   const limits = {
-    // Unbounded by default; persisted JSON round-trips Infinity as null.
-    maxCards: typeof limitsRaw.maxCards === "number" ? limitsRaw.maxCards : Infinity,
-    maxRevisions: typeof limitsRaw.maxRevisions === "number" ? limitsRaw.maxRevisions : Infinity,
+    maxTodos: typeof limitsRaw.maxTodos === "number" ? limitsRaw.maxTodos : Infinity,
     maxConcurrent: typeof limitsRaw.maxConcurrent === "number" ? limitsRaw.maxConcurrent : Infinity,
   };
+
   const active =
-    counts.triage > 0 || counts.todo > 0 || counts.inProgress > 0 || counts.inReview > 0;
+    factsOpen > 0 ||
+    todos.some((t) => t.status === "pending") ||
+    assumptionsOpen > 0 ||
+    workersQueued > 0 ||
+    workersRunning > 0;
+
   return {
-    version: typeof raw.version === "number" ? raw.version : 1,
+    version: typeof raw.version === "number" ? raw.version : 4,
     revision: typeof raw.revision === "number" ? raw.revision : 0,
     limits,
-    turnCardsEmitted: typeof raw.turnCardsEmitted === "number" ? raw.turnCardsEmitted : 0,
+    turnTodosCreated: typeof raw.turnTodosCreated === "number" ? raw.turnTodosCreated : 0,
     enginePaused: Boolean(raw.enginePaused),
     globalPause: Boolean(raw.globalPause),
     pauseReason: typeof raw.pauseReason === "string" ? raw.pauseReason : null,
-    runningCount: typeof raw.runningCount === "number" ? raw.runningCount : counts.inProgress + counts.inReview,
+    runningCount: typeof raw.runningCount === "number" ? raw.runningCount : workersRunning,
+    readyFrontier: todos.filter((t) => t.ready).map((t) => t.id),
     active,
     counts,
-    triage,
-    cards,
+    facts,
+    todos,
+    assumptions,
+    workers,
   };
 }

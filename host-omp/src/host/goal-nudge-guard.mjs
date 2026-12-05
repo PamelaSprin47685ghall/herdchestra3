@@ -1,13 +1,18 @@
-// OMP calls getGoalModeState immediately before building a continuation in both
-// interactive and RPC modes. Use it to associate the private runtime with the
-// public sessionManager exposed to extensions, without affecting other sessions.
+// Suppresses OMP's root-session goal continuation nudge while Workers or wakes are active.
+
 const PATCH = Symbol.for("herdchestra3.goal-nudge-guard");
 
 export function shouldSuppressGoalNudge(snapshot) {
+	if (!snapshot) return false;
 	if (snapshot.runningCount > 0) return true;
 	if (snapshot.enginePaused || snapshot.globalPause) return false;
-	return Boolean(snapshot.counts.todo || snapshot.counts.inProgress || snapshot.counts.inReview
-		|| snapshot.steward.state === "WAKING" || snapshot.triage.some((item) => !item.presented));
+	const c = snapshot.counts ?? {};
+	return Boolean(
+		c.workersQueued ||
+			c.workersRunning ||
+			snapshot.steward?.state === "WAKING" ||
+			snapshot.assumptions?.some((item) => !item.presented),
+	);
 }
 
 export async function createGoalNudgeGuard({ ctx, station, report, load = () => import("@oh-my-pi/pi-coding-agent") }) {
@@ -23,7 +28,9 @@ export async function createGoalNudgeGuard({ ctx, station, report, load = () => 
 		} else {
 			const { AgentSession, GoalRuntime } = await load();
 			const proto = AgentSession?.prototype;
-			if (!ctx.sessionManager || typeof proto?.getGoalModeState !== "function" || typeof GoalRuntime?.prototype?.buildContinuationPrompt !== "function") throw new Error("OMP goal runtime seam unavailable");
+			if (!ctx.sessionManager || typeof proto?.getGoalModeState !== "function" || typeof GoalRuntime?.prototype?.buildContinuationPrompt !== "function") {
+				throw new Error("OMP goal runtime seam unavailable");
+			}
 			let patch = proto[PATCH];
 			if (!patch) {
 				const original = proto.getGoalModeState;
@@ -31,7 +38,11 @@ export async function createGoalNudgeGuard({ ctx, station, report, load = () => 
 				patch.wrapper = function (...args) {
 					const bind = patch.registrations.get(this.sessionManager);
 					if (bind && this.goalRuntime instanceof GoalRuntime) {
-						try { bind(this.goalRuntime); } catch (error) { report("goal-nudge-guard", error); }
+						try {
+							bind(this.goalRuntime);
+						} catch (error) {
+							report("goal-nudge-guard", error);
+						}
 					}
 					return original.apply(this, args);
 				};

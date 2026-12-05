@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { BanIcon, RefreshCwIcon, ShieldAlertIcon, TerminalIcon } from "lucide-react";
+import { BanIcon, RefreshCwIcon, TerminalIcon } from "lucide-react";
 import { Badge } from "@herd/deer-flow-ui/ui/badge";
 import { Button } from "@herd/deer-flow-ui/ui/button";
 import { ScrollArea } from "@herd/deer-flow-ui/ui/scroll-area";
@@ -10,18 +10,20 @@ import {
   SheetHeader,
   SheetTitle,
 } from "@herd/deer-flow-ui/ui/sheet";
-import type { KanbanCard, KanbanLogEntry, KanbanTriageItem } from "../protocol/types";
+import type {
+  KanbanAssumptionItem,
+  KanbanFactItem,
+  KanbanLogEntry,
+  KanbanTodoNode,
+  KanbanWorkerSlot,
+} from "../protocol/types";
 
 export type SelectedKanbanItem =
-  | { kind: "card"; card: KanbanCard }
-  | { kind: "triage"; triage: KanbanTriageItem }
+  | { kind: "fact"; fact: KanbanFactItem }
+  | { kind: "todo"; todo: KanbanTodoNode }
+  | { kind: "assumption"; assumption: KanbanAssumptionItem }
+  | { kind: "worker"; worker: KanbanWorkerSlot }
   | null;
-
-const ACTIVE_COLUMNS: Record<string, true> = {
-  todo: true,
-  "in-progress": true,
-  "in-review": true,
-};
 
 function formatTime(ts: number) {
   if (!ts) return "";
@@ -42,51 +44,62 @@ export function KanbanCardDrawer({
   selected: SelectedKanbanItem;
   logs: KanbanLogEntry[];
   onClose: () => void;
-  onCancelCard: (cardId: string) => void;
-  onRefreshLog: (cardId: string) => void;
+  onCancelCard: (id: string) => void;
+  onRefreshLog: (id: string) => void;
 }) {
-  const cardId = selected?.kind === "card" ? selected.card.id : null;
+  const workerId = selected?.kind === "worker" ? selected.worker.id : null;
 
   useEffect(() => {
-    if (cardId) onRefreshLog(cardId);
-  }, [cardId, onRefreshLog]);
+    if (workerId) onRefreshLog(workerId);
+  }, [workerId, onRefreshLog]);
 
   return (
     <Sheet open={Boolean(selected)} onOpenChange={(open) => { if (!open) onClose(); }}>
       <SheetContent side="right" className="flex w-[min(36rem,95vw)] flex-col gap-0 p-0 sm:max-w-[36rem]">
-        {selected?.kind === "triage" && (
+        {selected?.kind === "fact" && (
           <>
             <SheetHeader className="border-b px-5 py-4">
               <div className="flex items-center gap-2">
-                <Badge variant="outline" className="font-mono text-[11px]">{selected.triage.id}</Badge>
-                <Badge variant="secondary" className="text-[11px]">{selected.triage.kind}</Badge>
-                {selected.triage.fromCardId && (
-                  <Badge variant="outline" className="font-mono text-[10px]">from {selected.triage.fromCardId}</Badge>
-                )}
+                <Badge variant="outline" className="font-mono text-[11px]">todo://{selected.fact.id}</Badge>
+                <Badge variant="secondary" className="text-[11px]">
+                  {selected.fact.status} · {Math.round((selected.fact.coverageRatio ?? 0) * 100)}%
+                </Badge>
               </div>
-              <SheetTitle className="mt-1 text-base">{selected.triage.title}</SheetTitle>
+              <SheetTitle className="mt-1 text-base">User Fact ({selected.fact.id})</SheetTitle>
               <SheetDescription className="font-mono text-[11px]">
-                gen={selected.triage.gen} · {selected.triage.presented ? "presented to Steward" : "pending Steward wake"}
+                Immutable user ground truth · {selected.fact.coveringTodoIds.length} covering root Todo(s)
               </SheetDescription>
             </SheetHeader>
             <ScrollArea className="min-h-0 flex-1 px-5 py-4">
               <div className="space-y-4 text-sm">
                 <section>
-                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">
-                    SKILL.md
-                  </h3>
+                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">/value</h3>
                   <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">
-                    {selected.triage.content || "(empty)"}
+                    {selected.fact.value}
                   </pre>
                 </section>
-                {selected.triage.scope.length > 0 && (
+                {selected.fact.uncoveredSnippets.length > 0 && (
+                  <section>
+                    <h3 className="mb-1.5 text-xs font-semibold uppercase tracking-wide text-amber-500">
+                      Uncovered Non-Whitespace Residual
+                    </h3>
+                    <div className="space-y-1.5">
+                      {selected.fact.uncoveredSnippets.map((snippet, idx) => (
+                        <pre key={idx} className="whitespace-pre-wrap break-words rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 font-mono text-xs">
+                          {snippet}
+                        </pre>
+                      ))}
+                    </div>
+                  </section>
+                )}
+                {selected.fact.coveringTodoIds.length > 0 && (
                   <section>
                     <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">
-                      Scope Hints
+                      Covering Root Todos
                     </h3>
                     <div className="flex flex-wrap gap-1.5">
-                      {selected.triage.scope.map((file) => (
-                        <Badge key={file} variant="outline" className="font-mono text-[11px]">{file}</Badge>
+                      {selected.fact.coveringTodoIds.map((tid) => (
+                        <Badge key={tid} variant="outline" className="font-mono text-[11px]">{tid}</Badge>
                       ))}
                     </div>
                   </section>
@@ -96,115 +109,174 @@ export function KanbanCardDrawer({
           </>
         )}
 
-        {selected?.kind === "card" && (
+        {selected?.kind === "todo" && (
           <>
             <SheetHeader className="border-b px-5 py-4">
               <div className="flex items-center justify-between gap-2 pr-6">
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <Badge variant="outline" className="font-mono text-[11px]">{selected.card.id}</Badge>
-                  <Badge variant="secondary" className="text-[11px]">{selected.card.column}</Badge>
-                  <Badge variant="outline" className="font-mono text-[10px]">gen {selected.card.gen}</Badge>
-                  {selected.card.revisions > 0 && (
-                    <Badge variant="outline" className="font-mono text-[10px] text-amber-500">
-                      rev {selected.card.revisions}
-                    </Badge>
-                  )}
-                  {!selected.card.review && (
-                    <Badge variant="outline" className="text-[10px]">L0 no-review</Badge>
-                  )}
+                  <Badge variant="outline" className="font-mono text-[11px]">todo://{selected.todo.id}</Badge>
+                  <Badge variant="secondary" className="text-[11px]">{selected.todo.status}</Badge>
+                  <Badge variant="outline" className="font-mono text-[10px]">{selected.todo.kind}</Badge>
+                  {selected.todo.ready && <Badge variant="outline" className="text-[10px] text-emerald-500">ready</Badge>}
                 </div>
-                {Boolean(ACTIVE_COLUMNS[selected.card.column]) && (
+                {selected.todo.status === "pending" && (
                   <Button
                     variant="destructive"
                     size="sm"
                     className="h-7 gap-1 px-2.5 text-xs"
-                    onClick={() => onCancelCard(selected.card.id)}
+                    onClick={() => onCancelCard(selected.todo.id)}
+                  >
+                    <BanIcon className="size-3.5" />
+                    Block
+                  </Button>
+                )}
+              </div>
+              <SheetTitle className="mt-1 text-base">{selected.todo.id}</SheetTitle>
+              <SheetDescription className="font-mono text-[11px]">
+                createdBy={selected.todo.createdBy}
+                {selected.todo.sourceFactId ? ` · source=${selected.todo.sourceFactId}` : ""}
+                {selected.todo.inWorkerId ? ` · active in ${selected.todo.inWorkerId}` : ""}
+              </SheetDescription>
+            </SheetHeader>
+            <ScrollArea className="min-h-0 flex-1 px-5 py-4">
+              <div className="space-y-4 text-sm">
+                <section>
+                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">/key</h3>
+                  {Array.isArray(selected.todo.key) ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {selected.todo.key.map((ref) => (
+                        <Badge key={ref} variant="outline" className="font-mono text-[11px]">{ref}</Badge>
+                      ))}
+                    </div>
+                  ) : (
+                    <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">
+                      {selected.todo.key}
+                    </pre>
+                  )}
+                </section>
+                <section>
+                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">/value (Acceptance Criterion)</h3>
+                  <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">
+                    {selected.todo.value}
+                  </pre>
+                </section>
+                {selected.todo.depend.length > 0 && (
+                  <section>
+                    <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">
+                      Unfinished /depend
+                    </h3>
+                    <div className="flex flex-wrap gap-1.5">
+                      {selected.todo.depend.map((dep) => (
+                        <Badge key={dep} variant="outline" className="font-mono text-[11px] text-amber-500">{dep}</Badge>
+                      ))}
+                    </div>
+                  </section>
+                )}
+                {selected.todo.note && (
+                  <section>
+                    <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">/note</h3>
+                    <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">
+                      {selected.todo.note}
+                    </pre>
+                  </section>
+                )}
+              </div>
+            </ScrollArea>
+          </>
+        )}
+
+        {selected?.kind === "assumption" && (
+          <>
+            <SheetHeader className="border-b px-5 py-4">
+              <div className="flex items-center gap-2">
+                <Badge variant="outline" className="font-mono text-[11px]">todo://{selected.assumption.id}</Badge>
+                <Badge variant="secondary" className="text-[11px]">{selected.assumption.kind}</Badge>
+                <Badge variant="outline" className="text-[10px]">{selected.assumption.ack ? "ack" : "open"}</Badge>
+              </div>
+              <SheetTitle className="mt-1 text-base">Assumption ({selected.assumption.id})</SheetTitle>
+              <SheetDescription className="font-mono text-[11px]">
+                {selected.assumption.fromWorkerId ? `from ${selected.assumption.fromWorkerId} · ` : ""}
+                refs=[{selected.assumption.key.join(", ")}]
+              </SheetDescription>
+            </SheetHeader>
+            <ScrollArea className="min-h-0 flex-1 px-5 py-4">
+              <div className="space-y-4 text-sm">
+                <section>
+                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">/key (Referenced Entities)</h3>
+                  <div className="flex flex-wrap gap-1.5">
+                    {selected.assumption.key.map((ref) => (
+                      <Badge key={ref} variant="outline" className="font-mono text-[11px]">{ref}</Badge>
+                    ))}
+                  </div>
+                </section>
+                <section>
+                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">/value (Raw Hypothesis / Evidence)</h3>
+                  <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">
+                    {selected.assumption.value}
+                  </pre>
+                </section>
+              </div>
+            </ScrollArea>
+          </>
+        )}
+
+        {selected?.kind === "worker" && (
+          <>
+            <SheetHeader className="border-b px-5 py-4">
+              <div className="flex items-center justify-between gap-2 pr-6">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge variant="outline" className="font-mono text-[11px]">{selected.worker.id}</Badge>
+                  <Badge variant="secondary" className="text-[11px]">{selected.worker.status}</Badge>
+                  <Badge variant="outline" className="font-mono text-[10px]">epoch {selected.worker.epoch}</Badge>
+                  {selected.worker.resurrectCount > 0 && (
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      resurrect #{selected.worker.resurrectCount}
+                    </Badge>
+                  )}
+                </div>
+                {(selected.worker.status === "running" || selected.worker.status === "queued") && (
+                  <Button
+                    variant="destructive"
+                    size="sm"
+                    className="h-7 gap-1 px-2.5 text-xs"
+                    onClick={() => onCancelCard(selected.worker.id)}
                   >
                     <BanIcon className="size-3.5" />
                     Cancel
                   </Button>
                 )}
               </div>
-              <SheetTitle className="mt-1 text-base">{selected.card.title}</SheetTitle>
+              <SheetTitle className="mt-1 text-base">Worker Slot {selected.worker.id}</SheetTitle>
               <SheetDescription className="font-mono text-[11px]">
-                epoch={selected.card.epoch}
-                {selected.card.sourceTriageIds.length > 0
-                  ? ` · from ${selected.card.sourceTriageIds.join(", ")}`
-                  : ""}
+                {selected.worker.model ?? "(default model)"}
               </SheetDescription>
             </SheetHeader>
-
             <ScrollArea className="min-h-0 flex-1 px-5 py-4">
               <div className="space-y-4 text-sm">
                 <section>
-                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">SKILL.md</h3>
-                  <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">{selected.card.content || "(empty)"}</pre>
+                  <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">Assigned Todos</h3>
+                  <div className="flex flex-wrap gap-1.5">
+                    {selected.worker.todos.map((tid) => (
+                      <Badge key={tid} variant="outline" className="font-mono text-[11px]">{tid}</Badge>
+                    ))}
+                  </div>
                 </section>
-                <section className="text-muted-foreground text-xs">
-                  {selected.card.model !== null && <p>DevOps model: {selected.card.model}</p>}
-                  {selected.card.qaModel !== null && <p>QA model: {selected.card.qaModel}</p>}
-                  {selected.card.note !== null && <p>Dispatch note: {selected.card.note}</p>}
-                  {selected.card.estimatedMinutes !== null && <p>Estimate: {selected.card.estimatedMinutes} minutes</p>}
-                  {selected.card.appraisal != null && <p>Appraisal: {typeof selected.card.appraisal === "string" ? selected.card.appraisal : JSON.stringify(selected.card.appraisal)}</p>}
-                  {selected.card.contextUsage != null && <p>Context usage: {JSON.stringify(selected.card.contextUsage)}</p>}
-                </section>
-
-                {selected.card.scope.length > 0 && (
-                  <section>
-                    <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">
-                      Scope
-                    </h3>
-                    <div className="flex flex-wrap gap-1.5">
-                      {selected.card.scope.map((file) => (
-                        <Badge key={file} variant="outline" className="font-mono text-[11px]">{file}</Badge>
-                      ))}
-                    </div>
+                {selected.worker.contextUsage != null && (
+                  <section className="text-muted-foreground font-mono text-xs">
+                    Context usage: {JSON.stringify(selected.worker.contextUsage)}
                   </section>
                 )}
-
-                {([ ["DevOps", selected.card.devopsDeliverable], ["QA", selected.card.qaDeliverable] ] as const).map(([role, deliverable]) => deliverable && (
-                  <section key={role}>
-                    <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">{role}/SKILL.md</h3>
-                    {deliverable.summary && <p className="mb-1.5 text-xs">{deliverable.summary}</p>}
-                    <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">{deliverable.content || "(empty)"}</pre>
-                    {deliverable.files.length > 0 && <ul className="mt-1.5 list-inside list-disc font-mono text-xs">{deliverable.files.map((file) => <li key={file}>{file}</li>)}</ul>}
-                  </section>
-                ))}
-
-                {!selected.card.qaDeliverable && selected.card.lastFeedback && (
-                  <section>
-                    <h3 className="mb-1.5 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-amber-500">
-                      <ShieldAlertIcon className="size-3.5" />
-                      QA REVISE Feedback
-                    </h3>
-                    <pre className="whitespace-pre-wrap break-words rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 font-sans text-xs leading-relaxed">
-                      {selected.card.lastFeedback}
-                    </pre>
-                  </section>
-                )}
-
-                {[selected.card.devopsDeliverable ? null : selected.card.devopsReport, selected.card.report].map((report, index) => report && (
-                  <section key={index}>
-                    <h3 className="text-muted-foreground mb-1.5 text-xs font-semibold uppercase tracking-wide">
-                      {index === 0 ? "DevOps Delivery Note" : "Final Report"}
-                    </h3>
-                    <pre className="bg-muted/40 whitespace-pre-wrap break-words rounded-lg border p-3 font-sans text-xs leading-relaxed">
-                      {report}
-                    </pre>
-                  </section>
-                ))}
-
                 <section>
                   <div className="mb-1.5 flex items-center justify-between">
                     <h3 className="text-muted-foreground flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide">
                       <TerminalIcon className="size-3.5" />
-                      Card Execution Log ({logs.length})
+                      Worker Execution Log ({logs.length})
                     </h3>
                     <Button
                       variant="ghost"
                       size="sm"
                       className="h-6 gap-1 px-2 text-[11px]"
-                      onClick={() => onRefreshLog(selected.card.id)}
+                      onClick={() => onRefreshLog(selected.worker.id)}
                     >
                       <RefreshCwIcon className="size-3" />
                       Refresh
@@ -212,7 +284,7 @@ export function KanbanCardDrawer({
                   </div>
                   {logs.length === 0 ? (
                     <div className="text-muted-foreground rounded-lg border border-dashed p-3 text-center text-xs">
-                      No execution log lines recorded yet (`.kanban/cards/{selected.card.id}.log`).
+                      No execution log lines recorded in memory yet.
                     </div>
                   ) : (
                     <div className="bg-muted/30 max-h-64 space-y-1.5 overflow-y-auto rounded-lg border p-2.5 font-mono text-[11px]">
@@ -221,7 +293,7 @@ export function KanbanCardDrawer({
                           <div className="flex items-center gap-1.5">
                             <span className="text-muted-foreground text-[10px]">{formatTime(entry.t)}</span>
                             <Badge variant={entry.isError || entry.error ? "destructive" : "secondary"} className="h-4 px-1 text-[9px]">
-                              {entry.type}{entry.toolName ? `:${entry.toolName}` : entry.stage ? `:${entry.stage}` : ""}
+                              {entry.type}{entry.toolName ? `:${entry.toolName}` : ""}
                             </Badge>
                             {entry.currentTool && (
                               <span className="text-muted-foreground text-[10px]">{entry.currentTool}</span>

@@ -1,57 +1,42 @@
-// `.kanban/board.json` serialization & crash recovery codec.
+// Official `.jsonl` custom-entry codec & crash/branch hydration for Herdchestra 3.
 //
-// On restart, nothing auto-runs before the user speaks:
-//   - If the board was not explicitly paused, any leftover active cards
-//     (`todo`, `in-progress`, `in-review`) are recovered to `yielded` (preserving
-//     revisions, feedback, reports, and session checkpoints, bumping epoch) so
-//     Steward can resurrect them only if the user asks to continue.
-//   - If the board was explicitly paused (`enginePaused` / `globalPause`),
-//     `in-progress` / `in-review` orphans fall back to `todo` while staying paused.
-//   - Unconsumed `triage` items keep `presented = true` so startup never wakes
-//     Steward unprompted; they remain visible in `kanban://` when the user speaks.
+// Zero sidecar `.kanban/` directory:
+//   - Every committed station state serializes as a `herdchestra3:state` entry in
+//     OMP's official session `.jsonl`.
+//   - `hydrateFromJournal({ branchEntries, allEntries })` restores the exact
+//     whiteboard state at the tip of the active branch (supporting `/rewind` and
+//     `/branch` natively), while taking the monotonic sequence floor (`F/T/A/W`)
+//     across `allEntries` so sibling branches never collide entity IDs.
+//   - Leftover `queued` / `running` Workers from an exited process recover safely
+//     to `paused` (without auto-spawning before the user speaks).
 
 import {
-	ALL_CARD_COLUMNS,
-	TRIAGE_KINDS,
+	ALL_WORKER_STATUSES,
+	ASSUMPTION_KINDS,
+	TODO_STATUSES,
 	createInitialBoardState,
 	normalizeLimits,
-} from "./card-fsm.mjs";
+} from "./board-state.mjs";
 import {
-	cloneCard,
-	cloneTriageItem,
+	cloneAssumption,
+	cloneFact,
+	cloneTodo,
+	cloneWorker,
 	failure,
 	isNonEmptyString,
 	isPlainObject,
 	normalizeModel,
-	normalizeStringList,
-	normalizeEstimate,
 	ok,
+	parseEntityId,
 	trimOrNull,
 } from "./primitives.mjs";
 
-export const BOARD_SCHEMA_VERSION = 1;
+export const JOURNAL_CUSTOM_TYPE = "herdchestra3:state";
+export const BOARD_SCHEMA_VERSION = 4;
 
-const COLUMN_SET = new Set(ALL_CARD_COLUMNS);
-const TRIAGE_KIND_SET = new Set(TRIAGE_KINDS);
-
-export function serializeBoard(state) {
-	const payload = {
-		version: BOARD_SCHEMA_VERSION,
-		revision: state.revision,
-		nextTriageSeq: state.nextTriageSeq,
-		nextCardSeq: state.nextCardSeq,
-		turnCardsEmitted: state.turnCardsEmitted,
-		resurrectionsThisTurn: state.resurrectionsThisTurn,
-		limits: { ...state.limits },
-		chinese: state.chinese,
-		enginePaused: Boolean(state.enginePaused),
-		globalPause: Boolean(state.globalPause),
-		pauseReason: state.pauseReason ?? null,
-		triage: state.triage.map(cloneTriageItem),
-		cards: state.cards.map(cloneCard),
-	};
-	return `${JSON.stringify(payload, null, 2)}\n`;
-}
+const TODO_STATUS_SET = new Set(TODO_STATUSES);
+const ASSUMPTION_KIND_SET = new Set(ASSUMPTION_KINDS);
+const WORKER_STATUS_SET = new Set(ALL_WORKER_STATUSES);
 
 function nonNegInt(value, fallback = 0) {
 	return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : fallback;
@@ -61,216 +46,211 @@ function posSeq(value, fallback = 1) {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : fallback;
 }
 
-function manifestFields(card) {
-	return Object.fromEntries(["devopsContextManifest", "qaContextManifest"].filter((key) => isPlainObject(card[key])).map((key) => [key,
-		Object.fromEntries(Object.entries(card[key]).filter(([, hash]) => typeof hash === "string" && /^[a-f0-9]{64}$/.test(hash))),
-	]));
-}
-
-function deliveryFields(item) {
-	return Object.fromEntries(["devopsDeliverable", "qaDeliverable"].filter((key) => isPlainObject(item[key])).map((key) => [key, {
-		text: typeof item[key].text === "string" ? item[key].text : null,
-		siblings: normalizeStringList(item[key].siblings),
-	}]));
-}
-
-/**
- * Numbering high-water invariant: `nextTriageSeq`/`nextCardSeq` must never
- * regress below any observed allocation channel. `diskFloor` is the largest
- * `T-xxx`/`K-xxx` numeral the host already found on disk (entity document
- * directories, execution logs, or archived boards). It is injected by the
- * restore ticket; the pure domain never touches the filesystem itself.
- */
-/**
- * Salvage the numbering high water out of bytes that failed deserialization.
- * Even a schema-invalid board can still carry `nextCardSeq`/`nextTriageSeq`
- * and entity numerals; a quarantined corrupt board must never let allocation
- * regress below them. Pure string/JSON inspection only — no IO, no clock.
- */
-export function salvageNumberingFloor(raw) {
-	const floor = { card: 0, triage: 0 };
-	let parsed = isPlainObject(raw) ? raw : null;
-	if (!parsed) {
-		try {
-			parsed = JSON.parse(String(raw ?? ""));
-		} catch {
-			parsed = null;
-		}
-	}
-	if (!isPlainObject(parsed)) return floor;
-	const note = (id) => {
-		const match = /^([KT])-(\d+)$/.exec(typeof id === "string" ? id : "");
-		if (!match) return;
-		const value = Number(match[2]);
-		if (match[1] === "K") floor.card = Math.max(floor.card, value);
-		else floor.triage = Math.max(floor.triage, value);
+export function serializeJournalEntry(state) {
+	return {
+		version: BOARD_SCHEMA_VERSION,
+		revision: state.revision,
+		nextFactSeq: state.nextFactSeq,
+		nextTodoSeq: state.nextTodoSeq,
+		nextAssumptionSeq: state.nextAssumptionSeq,
+		nextWorkerSeq: state.nextWorkerSeq,
+		turnTodosCreated: state.turnTodosCreated,
+		resurrectionsThisTurn: state.resurrectionsThisTurn,
+		limits: {
+			maxTodos: Number.isFinite(state.limits.maxTodos) ? state.limits.maxTodos : null,
+			maxNudges: Number.isFinite(state.limits.maxNudges) ? state.limits.maxNudges : null,
+			maxResurrections: Number.isFinite(state.limits.maxResurrections) ? state.limits.maxResurrections : null,
+			maxConcurrent: Number.isFinite(state.limits.maxConcurrent) ? state.limits.maxConcurrent : null,
+		},
+		chinese: Boolean(state.chinese),
+		enginePaused: Boolean(state.enginePaused),
+		globalPause: Boolean(state.globalPause),
+		pauseReason: state.pauseReason ?? null,
+		facts: state.facts.map(cloneFact),
+		todos: state.todos.map(cloneTodo),
+		assumptions: state.assumptions.map(cloneAssumption),
+		workers: state.workers.map(cloneWorker),
 	};
-	if (Number.isInteger(parsed.nextCardSeq) && parsed.nextCardSeq >= 1) floor.card = Math.max(floor.card, parsed.nextCardSeq - 1);
-	if (Number.isInteger(parsed.nextTriageSeq) && parsed.nextTriageSeq >= 1) floor.triage = Math.max(floor.triage, parsed.nextTriageSeq - 1);
-	for (const card of Array.isArray(parsed.cards) ? parsed.cards : []) note(card?.id);
-	for (const item of Array.isArray(parsed.triage) ? parsed.triage : []) note(item?.id);
+}
+
+function extractPayload(entry) {
+	if (!isPlainObject(entry)) return null;
+	if (entry.type === "custom" && entry.customType === JOURNAL_CUSTOM_TYPE && isPlainObject(entry.data)) {
+		return entry.data;
+	}
+	if (entry.version === BOARD_SCHEMA_VERSION && Array.isArray(entry.todos)) {
+		return entry;
+	}
+	return null;
+}
+
+export function scanSequenceFloor(entries = []) {
+	const floor = { F: 0, T: 0, A: 0, W: 0 };
+	const noteId = (raw) => {
+		const parsed = parseEntityId(raw);
+		if (parsed) floor[parsed.prefix] = Math.max(floor[parsed.prefix], parsed.seq);
+	};
+	for (const rawEntry of Array.isArray(entries) ? entries : []) {
+		const data = extractPayload(rawEntry);
+		if (!data) continue;
+		if (Number.isInteger(data.nextFactSeq) && data.nextFactSeq >= 1) floor.F = Math.max(floor.F, data.nextFactSeq - 1);
+		if (Number.isInteger(data.nextTodoSeq) && data.nextTodoSeq >= 1) floor.T = Math.max(floor.T, data.nextTodoSeq - 1);
+		if (Number.isInteger(data.nextAssumptionSeq) && data.nextAssumptionSeq >= 1) floor.A = Math.max(floor.A, data.nextAssumptionSeq - 1);
+		if (Number.isInteger(data.nextWorkerSeq) && data.nextWorkerSeq >= 1) floor.W = Math.max(floor.W, data.nextWorkerSeq - 1);
+		for (const item of Array.isArray(data.facts) ? data.facts : []) noteId(item?.id);
+		for (const item of Array.isArray(data.todos) ? data.todos : []) noteId(item?.id);
+		for (const item of Array.isArray(data.assumptions) ? data.assumptions : []) noteId(item?.id);
+		for (const item of Array.isArray(data.workers) ? data.workers : []) noteId(item?.id);
+	}
 	return floor;
 }
 
-export function deserializeBoard(raw, { limitsOverride = null, now, diskFloor = null } = {}) {
-	let parsed = raw;
-	if (typeof raw === "string") {
-		try {
-			parsed = JSON.parse(raw);
-		} catch (error) {
-			return failure("INVALID_JSON", `Corrupt board.json: ${error instanceof Error ? error.message : String(error)}`);
-		}
-	}
+export function deserializeBoardSnapshot(raw, { limitsOverride = null, now = 0, seqFloor = null } = {}) {
+	const parsed = typeof raw === "string" ? (() => {
+		try { return JSON.parse(raw); } catch { return null; }
+	})() : raw;
 	if (!isPlainObject(parsed)) {
-		return failure("INVALID_BOARD", "Persisted board must be a JSON object.");
+		return failure("INVALID_BOARD", "Persisted state must be an object.");
 	}
 	if (parsed.version !== BOARD_SCHEMA_VERSION) {
-		return failure(
-			"UNSUPPORTED_VERSION",
-			`Unsupported board schema version ${String(parsed.version)} (expected ${BOARD_SCHEMA_VERSION}).`,
-		);
+		return failure("UNSUPPORTED_VERSION", `Unsupported state schema version ${String(parsed.version)} (expected ${BOARD_SCHEMA_VERSION}).`);
 	}
-	if (!Array.isArray(parsed.triage) || !Array.isArray(parsed.cards)) {
-		return failure("INVALID_BOARD", "Persisted board requires triage and cards arrays.");
+	if (!Array.isArray(parsed.facts) || !Array.isArray(parsed.todos) || !Array.isArray(parsed.assumptions) || !Array.isArray(parsed.workers)) {
+		return failure("INVALID_BOARD", "Persisted state requires facts, todos, assumptions, and workers arrays.");
 	}
 
-	// Legacy migration: pre-unbounded versions serialized their defaults
-	// (`maxConcurrent: 3`, `maxCards: 24`, `maxRevisions: 2`, `maxNudges: 2`,
-	// `maxResurrections: 6`) into board.json, indistinguishable from an explicit
-	// override. Each persisted legacy default migrates to unbounded independently
-	// whenever limitsOverride does not provide a defined value for that key; a
-	// live explicit override (limitsOverride) always wins.
-	const LEGACY_DEFAULTS = Object.freeze({
-		maxConcurrent: 3,
-		maxCards: 24,
-		maxRevisions: 2,
-		maxNudges: 2,
-		maxResurrections: 6,
-	});
-	const persistedLimits = isPlainObject(parsed.limits) ? { ...parsed.limits } : {};
-	for (const [key, legacyDefault] of Object.entries(LEGACY_DEFAULTS)) {
-		if (persistedLimits[key] === legacyDefault && !(limitsOverride && limitsOverride[key] !== undefined)) persistedLimits[key] = Infinity;
-	}
-	const base = createInitialBoardState(limitsOverride ?? persistedLimits);
+	const persistedLimits = isPlainObject(parsed.limits) ? parsed.limits : {};
 	const limits = normalizeLimits(limitsOverride ? { ...persistedLimits, ...limitsOverride } : persistedLimits);
+	const base = createInitialBoardState(limits);
 
-	const triage = [];
-	const seenTriage = new Set();
-	for (let i = 0; i < parsed.triage.length; i += 1) {
-		const item = parsed.triage[i];
-		if (!isPlainObject(item) || !isNonEmptyString(item.id) || !TRIAGE_KIND_SET.has(item.kind)) {
-			return failure("INVALID_BOARD", `Invalid triage entry at index ${i}.`);
+	const facts = [];
+	const seenFacts = new Set();
+	for (let i = 0; i < parsed.facts.length; i += 1) {
+		const f = parsed.facts[i];
+		const id = parseEntityId(f?.id);
+		if (!isPlainObject(f) || !id || id.prefix !== "F" || typeof f.value !== "string") {
+			return failure("INVALID_BOARD", `Invalid fact at index ${i}.`);
 		}
-		if (seenTriage.has(item.id)) {
-			return failure("INVALID_BOARD", `Duplicate triage id "${item.id}".`);
-		}
-		seenTriage.add(item.id);
-		triage.push({
-			id: item.id.trim(),
-			kind: item.kind,
-			fromCardId: trimOrNull(item.fromCardId),
-			gen: typeof item.gen === "number" && Number.isInteger(item.gen) ? item.gen : 0,
-			title: trimOrNull(item.title) ?? "(untitled)",
-			body: trimOrNull(item.body) ?? "",
-			...deliveryFields(item),
-			scope: normalizeStringList(item.scope),
-			// Never auto-wake Steward on restart before the user speaks; items stay
-			// visible in kanban:// and the session baseline for the user's next turn.
+		if (seenFacts.has(id.id)) return failure("INVALID_BOARD", `Duplicate fact id "${id.id}".`);
+		seenFacts.add(id.id);
+		facts.push({
+			id: id.id,
+			value: f.value,
 			presented: true,
-			createdAt: nonNegInt(item.createdAt, now),
+			createdAt: nonNegInt(f.createdAt, now),
+		});
+	}
+
+	const todos = [];
+	const seenTodos = new Set();
+	for (let i = 0; i < parsed.todos.length; i += 1) {
+		const t = parsed.todos[i];
+		const id = parseEntityId(t?.id);
+		if (!isPlainObject(t) || !id || id.prefix !== "T" || !isNonEmptyString(t.value) || !TODO_STATUS_SET.has(t.status)) {
+			return failure("INVALID_BOARD", `Invalid todo at index ${i}.`);
+		}
+		if (seenTodos.has(id.id)) return failure("INVALID_BOARD", `Duplicate todo id "${id.id}".`);
+		seenTodos.add(id.id);
+		const kind = t.kind === "derived" ? "derived" : "root";
+		const key = kind === "derived"
+			? (Array.isArray(t.key) ? t.key.filter((x) => typeof x === "string") : [])
+			: (typeof t.key === "string" ? t.key : "");
+		todos.push({
+			id: id.id,
+			kind,
+			sourceFactId: kind === "root" ? trimOrNull(t.sourceFactId) : null,
+			key,
+			value: t.value,
+			dependAll: Array.isArray(t.dependAll) ? t.dependAll.filter((x) => typeof x === "string") : [],
+			status: t.status,
+			note: trimOrNull(t.note),
+			createdBy: trimOrNull(t.createdBy) ?? "steward",
+			createdAt: nonNegInt(t.createdAt, now),
+			updatedAt: nonNegInt(t.updatedAt, now),
+		});
+	}
+
+	const assumptions = [];
+	const seenAssumptions = new Set();
+	for (let i = 0; i < parsed.assumptions.length; i += 1) {
+		const a = parsed.assumptions[i];
+		const id = parseEntityId(a?.id);
+		if (!isPlainObject(a) || !id || id.prefix !== "A" || !ASSUMPTION_KIND_SET.has(a.kind) || typeof a.value !== "string") {
+			return failure("INVALID_BOARD", `Invalid assumption at index ${i}.`);
+		}
+		if (seenAssumptions.has(id.id)) return failure("INVALID_BOARD", `Duplicate assumption id "${id.id}".`);
+		seenAssumptions.add(id.id);
+		assumptions.push({
+			id: id.id,
+			kind: a.kind,
+			fromWorkerId: trimOrNull(a.fromWorkerId),
+			key: Array.isArray(a.key) ? a.key.filter((x) => typeof x === "string") : [],
+			value: a.value,
+			ack: Boolean(a.ack),
+			// Never auto-wake Steward on cold restore before the user speaks.
+			presented: true,
+			createdAt: nonNegInt(a.createdAt, now),
 		});
 	}
 
 	const wasPaused = Boolean(parsed.enginePaused || parsed.globalPause);
-	const cards = [];
-	const seenCards = new Set();
-	const recoveredCardIds = [];
-	for (let i = 0; i < parsed.cards.length; i += 1) {
-		const card = parsed.cards[i];
-		if (!isPlainObject(card) || !isNonEmptyString(card.id) || !COLUMN_SET.has(card.column)) {
-			return failure("INVALID_BOARD", `Invalid card entry at index ${i}.`);
+	const workers = [];
+	const seenWorkers = new Set();
+	const recoveredWorkerIds = [];
+	for (let i = 0; i < parsed.workers.length; i += 1) {
+		const w = parsed.workers[i];
+		const id = parseEntityId(w?.id);
+		if (!isPlainObject(w) || !id || id.prefix !== "W" || !WORKER_STATUS_SET.has(w.status)) {
+			return failure("INVALID_BOARD", `Invalid worker at index ${i}.`);
 		}
-		if (seenCards.has(card.id)) {
-			return failure("INVALID_BOARD", `Duplicate card id "${card.id}".`);
-		}
-		seenCards.add(card.id);
-		const isInFlight = card.column === "in-progress" || card.column === "in-review";
-		const isUnconfirmedActive = !wasPaused && (isInFlight || card.column === "todo");
-		const isOrphan = isInFlight || isUnconfirmedActive;
-		if (isOrphan) recoveredCardIds.push(card.id.trim());
-		const recoveredColumn = isUnconfirmedActive ? "yielded" : isInFlight ? "todo" : card.column;
-		const recoveredReport = isUnconfirmedActive
-			? (trimOrNull(card.report) ?? "Interrupted when previous session exited; awaiting user confirmation to continue or cancel.")
-			: trimOrNull(card.report);
-		cards.push({
-			id: card.id.trim(),
-			...(card.ownerId ? { ownerId: card.ownerId } : {}),
-			column: recoveredColumn,
-			title: trimOrNull(card.title) ?? "(untitled)",
-			mission: trimOrNull(card.mission) ?? "",
-			guards: normalizeStringList(card.guards),
-			checks: normalizeStringList(card.checks),
-			scope: normalizeStringList(card.scope),
-			review: card.review === undefined ? true : Boolean(card.review),
-			model: normalizeModel(card.model),
-			qaModel: normalizeModel(card.qaModel),
-			estimatedMinutes: normalizeEstimate(card.estimatedMinutes),
-			gen: nonNegInt(card.gen, 0),
-			epoch: nonNegInt(card.epoch, 0) + (isOrphan ? 1 : 0),
-			revisions: nonNegInt(card.revisions, 0),
-			...(isPlainObject(card.devopsSessionRef) ? { devopsSessionRef: { ...card.devopsSessionRef } } : {}),
-			...(isPlainObject(card.qaSessionRef) ? { qaSessionRef: { ...card.qaSessionRef } } : {}),
-			...(isPlainObject(card.qaChronicleCursor) ? { qaChronicleCursor: { ...card.qaChronicleCursor } } : {}),
-			...(card.resurrectCount ? { resurrectCount: nonNegInt(card.resurrectCount) } : {}),
-			...(isPlainObject(card.lastResurrection) ? { lastResurrection: { ...card.lastResurrection } } : {}),
-			...(isPlainObject(card.pendingResume) ? { pendingResume: { ...card.pendingResume } }
-				: card.column === "in-progress" && isPlainObject(card.lastResurrection) && card.lastResurrection.epoch + 2 === card.epoch ? { pendingResume: { ...card.lastResurrection } }
-					: isOrphan && card.devopsSessionRef ? { pendingResume: { kind: "recovery" } } : {}),
-			...(Array.isArray(card.pendingFileChanges) ? { pendingFileChanges: card.pendingFileChanges.filter((change) => isPlainObject(change) && typeof change.path === "string" && typeof change.diff === "string").slice(-8) } : {}),
-			...(isPlainObject(card.contextUsage) ? { contextUsage: { ...card.contextUsage } } : {}),
-			...manifestFields(card),
-			...deliveryFields(card),
-			lastFeedback: typeof card.lastFeedback === "string" && card.lastFeedback.trim() ? card.lastFeedback : null,
-			devopsReport: typeof card.devopsReport === "string" && card.devopsReport.trim() ? card.devopsReport : null,
-			report: recoveredReport,
-			sourceTriageIds: normalizeStringList(card.sourceTriageIds),
-			note: trimOrNull(card.note),
-			createdAt: nonNegInt(card.createdAt, now),
-			updatedAt: isOrphan ? now : nonNegInt(card.updatedAt, now),
-			startedAt: typeof card.startedAt === "number" ? card.startedAt : null,
-			finishedAt: isUnconfirmedActive ? now : (typeof card.finishedAt === "number" ? card.finishedAt : null),
+		if (seenWorkers.has(id.id)) return failure("INVALID_BOARD", `Duplicate worker id "${id.id}".`);
+		seenWorkers.add(id.id);
+		const isActive = w.status === "queued" || w.status === "running";
+		const recoverToPaused = !wasPaused && isActive;
+		const recoverToQueued = wasPaused && w.status === "running";
+		const isOrphan = recoverToPaused || recoverToQueued;
+		if (isOrphan) recoveredWorkerIds.push(id.id);
+		const recoveredStatus = recoverToPaused ? "paused" : recoverToQueued ? "queued" : w.status;
+		workers.push({
+			id: id.id,
+			...(w.ownerId ? { ownerId: w.ownerId } : {}),
+			status: recoveredStatus,
+			todos: Array.isArray(w.todos) ? w.todos.filter((x) => typeof x === "string") : [],
+			model: normalizeModel(w.model),
+			epoch: nonNegInt(w.epoch, 0) + (isOrphan ? 1 : 0),
+			resurrectCount: nonNegInt(w.resurrectCount, 0),
+			...(isPlainObject(w.sessionRef) ? { sessionRef: { ...w.sessionRef } } : {}),
+			...(isPlainObject(w.contextManifest) ? { contextManifest: { ...w.contextManifest } } : {}),
+			...(isPlainObject(w.contextUsage) ? { contextUsage: { ...w.contextUsage } } : {}),
+			createdAt: nonNegInt(w.createdAt, now),
+			updatedAt: isOrphan ? now : nonNegInt(w.updatedAt, now),
+			startedAt: typeof w.startedAt === "number" ? w.startedAt : null,
+			finishedAt: recoverToPaused ? now : typeof w.finishedAt === "number" ? w.finishedAt : null,
 		});
 	}
 
-	const maxTriageNum = triage.reduce((max, t) => {
-		const m = /^T-(\d+)$/.exec(t.id);
-		return m ? Math.max(max, Number(m[1])) : max;
-	}, 0);
-	const maxCardNum = cards.reduce((max, c) => {
-		const m = /^K-(\d+)$/.exec(c.id);
-		return m ? Math.max(max, Number(m[1])) : max;
-	}, 0);
-	// Defensive floor: disk entities (document dirs, logs) may carry numerals
-	// higher than anything the board references (archived cards, consumed
-	// triage, or a board.json written before those entities were created).
-	const floorTriage = nonNegInt(diskFloor?.triage, 0);
-	const floorCard = nonNegInt(diskFloor?.card, 0);
+	const floor = scanSequenceFloor([parsed]);
+	const extFloor = seqFloor ?? { F: 0, T: 0, A: 0, W: 0 };
 
 	const state = {
 		...base,
 		version: BOARD_SCHEMA_VERSION,
-		revision: nonNegInt(parsed.revision, 0) + (recoveredCardIds.length > 0 ? 1 : 0),
-		nextTriageSeq: Math.max(posSeq(parsed.nextTriageSeq, 1), maxTriageNum + 1, floorTriage + 1),
-		nextCardSeq: Math.max(posSeq(parsed.nextCardSeq, 1), maxCardNum + 1, floorCard + 1),
-		turnCardsEmitted: nonNegInt(parsed.turnCardsEmitted, 0),
-		resurrectionsThisTurn: nonNegInt(parsed.resurrectionsThisTurn),
+		revision: nonNegInt(parsed.revision, 0) + (recoveredWorkerIds.length > 0 ? 1 : 0),
+		nextFactSeq: Math.max(posSeq(parsed.nextFactSeq, 1), floor.F + 1, nonNegInt(extFloor.F, 0) + 1),
+		nextTodoSeq: Math.max(posSeq(parsed.nextTodoSeq, 1), floor.T + 1, nonNegInt(extFloor.T, 0) + 1),
+		nextAssumptionSeq: Math.max(posSeq(parsed.nextAssumptionSeq, 1), floor.A + 1, nonNegInt(extFloor.A, 0) + 1),
+		nextWorkerSeq: Math.max(posSeq(parsed.nextWorkerSeq, 1), floor.W + 1, nonNegInt(extFloor.W, 0) + 1),
+		turnTodosCreated: nonNegInt(parsed.turnTodosCreated, 0),
+		resurrectionsThisTurn: nonNegInt(parsed.resurrectionsThisTurn, 0),
 		limits,
 		chinese: typeof parsed.chinese === "boolean" ? parsed.chinese : true,
 		enginePaused: Boolean(parsed.enginePaused),
 		globalPause: Boolean(parsed.globalPause),
 		pauseReason: trimOrNull(parsed.pauseReason),
-		triage,
-		cards,
+		facts,
+		todos,
+		assumptions,
+		workers,
 		steward: {
 			state: "IDLE",
 			awaitingUser: false,
@@ -278,5 +258,46 @@ export function deserializeBoard(raw, { limitsOverride = null, now, diskFloor = 
 			wakeEpoch: 0,
 		},
 	};
-	return ok({ state, recoveredCardIds });
+	return ok({ state, recoveredWorkerIds });
+}
+
+/**
+ * Rehydrate the active branch's latest persisted snapshot from `.jsonl` entries,
+ * enforcing the global ID sequence floor across all branches (`allEntries`).
+ */
+export function hydrateFromJournal({ branchEntries = [], allEntries = [], limitsOverride = null, chineseOverride = null, now = 0 } = {}) {
+	const seqFloor = scanSequenceFloor([...(Array.isArray(allEntries) ? allEntries : []), ...(Array.isArray(branchEntries) ? branchEntries : [])]);
+	let latestPayload = null;
+	const list = Array.isArray(branchEntries) ? branchEntries : [];
+	for (let i = list.length - 1; i >= 0; i -= 1) {
+		const payload = extractPayload(list[i]);
+		if (payload) {
+			latestPayload = payload;
+			break;
+		}
+	}
+
+	if (!latestPayload) {
+		const fresh = createInitialBoardState(limitsOverride ?? {});
+		const nextState = {
+			...fresh,
+			chinese: chineseOverride ?? fresh.chinese,
+			nextFactSeq: Math.max(1, seqFloor.F + 1),
+			nextTodoSeq: Math.max(1, seqFloor.T + 1),
+			nextAssumptionSeq: Math.max(1, seqFloor.A + 1),
+			nextWorkerSeq: Math.max(1, seqFloor.W + 1),
+		};
+		return ok({ restored: false, recoveredWorkerIds: [], state: nextState });
+	}
+
+	const res = deserializeBoardSnapshot(latestPayload, { limitsOverride, now, seqFloor });
+	if (!res.ok) return res;
+	return ok({
+		restored: true,
+		recoveredWorkerIds: res.recoveredWorkerIds,
+		state: {
+			...res.state,
+			chinese: chineseOverride ?? res.state.chinese,
+		},
+	});
 }

@@ -1,11 +1,10 @@
 // Process-wide shared registry for Herdchestra 3 host-omp.
 //
-// In-process Steward and tickets share board state, locks, spawn identities,
-// and live delta subscribers. Each separate process has its own owner ID.
+// In-process Steward and Worker sessions share whiteboard state, per-path write
+// locks, spawn identities, and live delta subscribers.
 
 import { randomUUID } from "node:crypto";
 import { stagedMessage, stageDeltas } from "../domain/session-delta-policy.mjs";
-import { renderBaseline } from "./kanban-protocol.mjs";
 import { record } from "./diagnostics.mjs";
 import { createWriteQueue } from "./write-serialization.mjs";
 
@@ -14,7 +13,14 @@ const STATE_KEY = Symbol.for("herdchestra3.process-state.v1");
 const OWNER_ID = `${process.pid}-${randomUUID()}`;
 
 function deltaText(engine, deltas) {
-	return `[Kanban delta]\n${engine.formatYaml(deltas.map(({ entity, op, boardRevision, changes }) => ({ entity, op, revision: boardRevision, ...(op === "updated" ? { changes: Object.fromEntries(Object.entries(changes).filter(([key]) => key !== "updatedAt")) } : {}) })))}`;
+	return `[Todo delta]\n${engine.formatYaml(
+		deltas.map(({ entity, op, boardRevision, changes }) => ({
+			entity,
+			op,
+			revision: boardRevision,
+			...(changes ? { data: changes } : {}),
+		})),
+	)}`;
 }
 
 function claim(key, value) {
@@ -43,13 +49,16 @@ function isLive(engine, session) {
 	const state = getState();
 	if (state.liveSessions.get(engine)?.get(session.subscriberId) !== session) return false;
 	const { binding, agentId } = session;
-	return session.role === "steward" || (state.agentBindings.get(agentId) === binding && Boolean(binding) &&
-		!binding.closed && (!binding.isActive || binding.isActive()));
+	return (
+		session.role === "steward" ||
+		(state.agentBindings.get(agentId) === binding &&
+			Boolean(binding) &&
+			!binding.closed &&
+			(!binding.isActive || binding.isActive()))
+	);
 }
 
 function canSend(session) {
-	// OMP sendUserMessage can start an idle turn (even with deliverAs: "steer").
-	// Native Agent.steer only queues work, and only while a model loop owns it.
 	if (session.nativeAgent) return Boolean(session.nativeAgent.state.isStreaming);
 	return typeof session.pi?.sendUserMessage === "function" || typeof session.agent?.steer === "function";
 }
@@ -66,16 +75,28 @@ export function getProcessRegistry() {
 					const state = getState();
 					const { binding, agentId } = session;
 					if (session.role !== "steward") {
-						if (!binding || state.agentBindings.get(agentId) !== binding || binding.closed || (binding.isActive && !binding.isActive())) return false;
+						if (
+							!binding ||
+							state.agentBindings.get(agentId) !== binding ||
+							binding.closed ||
+							(binding.isActive && !binding.isActive())
+						) {
+							return false;
+						}
 						state.bindingSessions.set(binding, session);
 					}
 					const engines = state.liveSessions;
 					let sessions = engines.get(engine);
-					if (!sessions) engines.set(engine, sessions = new Map());
+					if (!sessions) engines.set(engine, (sessions = new Map()));
 					sessions.set(session.subscriberId, session);
-					engine.subscribe(session.subscriberId, session.role === "steward" ? "*" : session.cardId);
+					if (session.role === "steward") {
+						engine.subscribe(session.subscriberId, "*");
+					} else if (Array.isArray(binding?.todos)) {
+						for (const id of binding.todos) engine.subscribe(session.subscriberId, id);
+					}
 					return true;
 				},
+
 				unregisterSession(engine, subscriberId, expected) {
 					const state = getState();
 					const sessions = state.liveSessions.get(engine);
@@ -87,14 +108,24 @@ export function getProcessRegistry() {
 					engine.unsubscribe(subscriberId);
 					session.onDetach?.();
 				},
+
 				subscribeSession(session, entity) {
-					if (session && isLive(session.engine, session)) session.engine.subscribe(session.subscriberId, entity);
+					if (session && isLive(session.engine, session)) {
+						session.engine.subscribe(session.subscriberId, entity);
+					}
 				},
+
 				canSteer(engine, subscriberId) {
 					const session = getState().liveSessions.get(engine)?.get(subscriberId);
-					return session && isLive(engine, session) && session.role !== "steward" && !session.pending.length
-						&& canSend(session);
+					return (
+						session &&
+						isLive(engine, session) &&
+						session.role !== "steward" &&
+						!session.pending.length &&
+						canSend(session)
+					);
 				},
+
 				broadcastDeltas(engine, deliveries) {
 					const sessions = getState().liveSessions.get(engine);
 					if (!sessions) return;
@@ -109,38 +140,49 @@ export function getProcessRegistry() {
 						try {
 							if (!canSend(session)) defer();
 							else if (!session.nativeAgent && typeof session.pi?.sendUserMessage === "function") {
-								Promise.resolve(session.pi.sendUserMessage(deltaText(engine, deltas), { deliverAs: "steer", attribution: "agent" })).catch((error) => {
+								Promise.resolve(
+									session.pi.sendUserMessage(deltaText(engine, deltas), {
+										deliverAs: "steer",
+										attribution: "agent",
+									}),
+								).catch((error) => {
 									defer();
-									record("kanban-delta", error, { subscriberId });
+									record("todo-delta", error, { subscriberId });
 								});
 							} else {
-								(session.nativeAgent ?? session.agent).steer({ role: "custom", customType: "kanban-delta", content: deltaText(engine, deltas), display: false, attribution: "agent", timestamp: Date.now() });
+								(session.nativeAgent ?? session.agent).steer({
+									role: "custom",
+									customType: "todo-delta",
+									content: deltaText(engine, deltas),
+									display: false,
+									attribution: "agent",
+									timestamp: Date.now(),
+								});
 							}
 						} catch (error) {
 							defer();
-							record("kanban-delta", error, { subscriberId });
+							record("todo-delta", error, { subscriberId });
 						}
 					}
 				},
 
-				async drainSession(engine, storage, subscriberId, retryContext = null) {
+				async drainSession(engine, subscriberId, retryContext = null) {
 					const session = getState().liveSessions.get(engine)?.get(subscriberId);
 					if (!session || !isLive(engine, session)) return undefined;
 					const renderDelta = (deltas) => deltaText(engine, deltas);
 					const unseen = engine.drainDeltas(subscriberId);
 					const pending = session.pending.splice(0);
-					if (!Array.isArray(unseen)) unseen.baseline = await renderBaseline(engine, storage, unseen.baseline);
 					if (!isLive(engine, session)) return undefined;
 					const staged = stageDeltas({ staged: session.staged, unseen, pending, retryContext });
-					// A non-retry resync is delivered once but deliberately not staged.
 					session.staged = retryContext ? staged : null;
 					return stagedMessage(staged, renderDelta);
 				},
+
 				commitSession(engine, subscriberId) {
 					const session = getState().liveSessions.get(engine)?.get(subscriberId);
 					if (session && isLive(engine, session)) session.staged = null;
 				},
-				/** First-writer-wins engine slot per canonical project cwd. */
+
 				engineFor(cwd, create) {
 					const key = typeof cwd === "string" && cwd.trim() ? cwd.trim() : "<default>";
 					const map = getState().enginesByCwd;
@@ -161,12 +203,10 @@ export function getProcessRegistry() {
 					getState().enginesByCwd.delete(key);
 				},
 
-				/** Single process-wide per-path write serialization queue. */
 				writeQueue() {
 					return getState().writeQueue;
 				},
 
-				/** Bind one spawned subagent id to its Kanban card role & epoch. */
 				bindAgent(agentId, binding) {
 					if (typeof agentId !== "string" || !agentId) return;
 					const bindings = getState().agentBindings;
@@ -202,7 +242,6 @@ export function getProcessRegistry() {
 	);
 }
 
-/** Tests only: clear all slots so each test runs in an isolated process view. */
 export function resetProcessRegistry() {
 	delete globalThis[REGISTRY_KEY];
 	delete globalThis[STATE_KEY];

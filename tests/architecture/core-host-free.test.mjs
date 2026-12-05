@@ -101,12 +101,21 @@ test("HOST_CONTRACT and shapeHost keys match exactly and every key is used", () 
 	}
 });
 
-test("the public terminal tool contract exposes only the independent QA verdict", () => {
+test("the public tool catalog exposes only ID-array zero-paraphrase tools with zero free-text mission fields", () => {
 	const { tools } = createEngine();
-	const verdict = tools.find(({ name }) => name === "kanban_verdict");
-	expect(verdict.parameters).toMatchObject({ additionalProperties: false, required: ["decision"], properties: { decision: { enum: ["APPROVE", "REVISE", "BLOCK"] } } });
-	expect(Object.keys(verdict.parameters.properties)).toEqual(["decision"]);
-	expect(tools.map(({ name }) => name).sort()).toEqual(["kanban_cancel", "kanban_propose", "kanban_resurrect", "kanban_triage_apply", "kanban_verdict"]);
+	expect(tools.map(({ name }) => name).sort()).toEqual([
+		"todo_ack",
+		"todo_cancel",
+		"todo_dispatch",
+		"todo_resurrect",
+		"todo_side",
+	]);
+	const dispatch = tools.find(({ name }) => name === "todo_dispatch");
+	expect(Object.keys(dispatch.parameters.properties).sort()).toEqual(["model", "todos"]);
+	const resurrect = tools.find(({ name }) => name === "todo_resurrect");
+	expect(Object.keys(resurrect.parameters.properties).sort()).toEqual(["id", "model", "todos"]);
+	const ack = tools.find(({ name }) => name === "todo_ack");
+	expect(Object.keys(ack.parameters.properties)).toEqual(["todos"]);
 });
 
 test("host-omp depends on herdchestra3 via link:.. symlink", () => {

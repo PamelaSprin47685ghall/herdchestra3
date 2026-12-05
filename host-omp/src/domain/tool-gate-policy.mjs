@@ -1,13 +1,14 @@
 /**
- * Pure domain logic for tool-gate role/protocol/write-path policy decisions.
+ * Pure domain role tool blacklists for Herdchestra 3.
  *
- * Separates pure tool blacklisting, role-based capability decisions, and
- * description transformations from host interception mechanics.
+ * Notice: OMP's built-in `todo` tool is removed across ALL managed roles
+ * (`steward` and `worker`) — replaced by the shared `todo://` whiteboard.
  */
 
-/** Tool blacklists by role: tools explicitly forbidden for each role. */
 export const ROLE_BLACKLIST = {
 	steward: new Set([
+		"todo",
+		"goal",
 		"bash",
 		"eval",
 		"debug",
@@ -32,37 +33,26 @@ export const ROLE_BLACKLIST = {
 		"recall",
 		"reflect",
 		"learn",
-		"kanban_propose",
-		"kanban_verdict",
+		"todo_side",
 	]),
-	devops: new Set(["task", "kanban_triage_apply", "kanban_cancel", "kanban_resurrect", "kanban_verdict"]),
-	qa: new Set([
-		"goal",
-		"ast_edit",
-		"apply_patch",
-		"manage_skill",
+	worker: new Set([
+		"todo",
 		"task",
-		"kanban_triage_apply",
-		"kanban_cancel",
-		"kanban_resurrect",
+		"todo_dispatch",
+		"todo_resurrect",
+		"todo_cancel",
+		"todo_ack",
 	]),
 };
 
-/** True when this role has an explicit blacklist (not 'external'). */
 export function roleHasBlacklist(role) {
 	return Boolean(ROLE_BLACKLIST[role]);
 }
 
-/** True when this tool name is blacklisted for the given role. */
 export function isToolBlacklisted(role, toolName) {
 	return ROLE_BLACKLIST[role]?.has(toolName) ?? false;
 }
 
-/**
- * Compute the next selection of active tools for this role, applying:
- * - blacklist filtering
- * - optional preserved-tool filtering (native task sessions preserve enabled tools)
- */
 export function computeToolSelection(infos, role, preserved = null) {
 	const next = [];
 	for (const { name } of infos) {
@@ -70,7 +60,6 @@ export function computeToolSelection(infos, role, preserved = null) {
 			next.push(name);
 		}
 	}
-	// If preserving, re-order to match the preserved order
 	if (preserved) {
 		const available = new Set(next);
 		next.length = 0;
@@ -81,7 +70,6 @@ export function computeToolSelection(infos, role, preserved = null) {
 	return next;
 }
 
-/** True when the tool selection has drifted from the last known selection. */
 export function selectionDrifted(active, blacklist, lastActive) {
 	if (!active) return false;
 	return active.some((name) => blacklist.has(name)) || lastActive.some((name) => !active.includes(name));

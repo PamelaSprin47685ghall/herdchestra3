@@ -1,16 +1,15 @@
-// Kanban tickets: command emission over the shared event bus and card-log
-// reads from disk. Both are orthogonal to `host-omp`/core: one uses the public
-// `pi.events` channel, the other reads `.kanban/` files.
+// Kanban/Whiteboard tickets: command emission and in-memory Worker log queries
+// over OMP's shared `pi.events` bus (zero `.kanban/` disk files).
 
-import { emitKanbanCommand, readKanbanCardLogFile } from "../kanban-watcher.mjs";
+import { emitKanbanCommand } from "../kanban-watcher.mjs";
 
-export function createKanbanTickets({ pi, ctx, getServer, fail } = {}) {
+export function createKanbanTickets({ pi, getServer, getObserver, fail } = {}) {
 	return {
 		async kanbanControlTicket({ action, cardId, reason } = {}) {
 			try {
 				const sent = emitKanbanCommand(pi, {
 					action,
-					...(cardId ? { cardId } : {}),
+					...(cardId ? { cardId, workerId: cardId } : {}),
 					...(reason ? { reason } : {}),
 				});
 				return sent ? { ok: true } : { ok: false, code: "unsupported" };
@@ -21,9 +20,21 @@ export function createKanbanTickets({ pi, ctx, getServer, fail } = {}) {
 
 		async readKanbanCardLogTicket({ clientId, requestId, cardId, tailLines = 200 } = {}) {
 			try {
-				const entries = await readKanbanCardLogFile(ctx?.cwd, cardId, { tailLines });
+				emitKanbanCommand(pi, {
+					action: "card_log",
+					cardId,
+					workerId: cardId,
+					requestId,
+					tailLines,
+				});
+				const entries = getObserver?.()?.readCachedLog?.(cardId, tailLines) ?? [];
 				if (clientId) {
-					getServer()?.sendToClient?.(clientId, { type: "kanban.card_log", requestId, cardId, entries });
+					getServer()?.sendToClient?.(clientId, {
+						type: "kanban.card_log",
+						requestId,
+						cardId,
+						entries,
+					});
 				}
 				return { ok: true, value: entries };
 			} catch (error) {

@@ -1,23 +1,21 @@
 # Herdchestra 3
 
-A Kanban orchestrator for [OMP](https://github.com/can1357/oh-my-pi). A Steward agent turns triage items into todo cards. DevOps owns each card’s delivery, and QA independently checks cards that require review. Both run in isolated task sessions. Cards carry Guarded Commands and AI Manual Checks.
+A zero-paraphrase multi-agent orchestrator for [OMP](https://github.com/can1357/oh-my-pi) built on the shared `todo://` whiteboard (`F / T / A / W` Dual-DAG + transitive YAML closures).
+
+- **`F-xxx` (Fact)**: User inputs captured across all modes (TUI, RPC, Print, ACP) into `[Todo delta]` frames, mechanically requiring 100% non-whitespace verbatim coverage by root Todo `/key` slices.
+- **`T-xxx` (Todo)**: Fine-grained Dual-DAG nodes (`key` justification + `value` acceptance criterion + `depend` unfinished prerequisites), written via field paths (`todo://new:<slug>/key`, `todo://T-001/status`) and rendered as YAML.
+- **`A-xxx` (Assumption)**: Worker `todo_side` findings and `goal` exit claims delivered to Steward for critical verification before Steward marks `status = done`.
+- **`W-xxx` (Worker)**: Warm-resumable execution slots dispatched purely by entity ID arrays (`todo_dispatch`, `todo_resurrect`, `todo_cancel`), receiving full or incremental YAML transitive closures with zero free-text paraphrasing.
 
 ## Packages
 
 | Package | Path | Role |
 | --- | --- | --- |
-| `herdchestra3` | `src/` | Host-free core: the engine, board station, and tickets (`createEngine`). |
-| `herdchestra3-host-omp` | `host-omp/` | OMP extension: native task runner, per-path write lock, role tool gate, `/kanban` commands. |
-| `herdchestra3-host-omp-ui` | `host-omp-ui/` | OMP extension: Kanban web UI, session manager, and terminal fence. |
+| `herdchestra3` | `src/` | Host-free core: `TodoStation`, F/T/A/W Dual-DAG domain, closure compiler, and tickets (`createEngine`). |
+| `herdchestra3-host-omp` | `host-omp/` | OMP extension: `todo://` virtual field router, universal `input` Fact bridge, official `.jsonl` journal, Worker runner, and per-path write lock. |
+| `herdchestra3-host-omp-ui` | `host-omp-ui/` | OMP extension: F/T/A/W Whiteboard web UI, session manager, and terminal fence. |
 
 Design rules (Ticket Station Method, package boundaries) are in `AGENTS.md`.
-
-## Dispatch Metadata
-
-`kanban_triage_apply` accepts out-of-band dispatch metadata alongside each card's contract:
-
-- `model` / `qaModel` (per emitted card): explicit DevOps and QA models, stored on the card alongside `title`, `gen`, `scope`, `estimatedMinutes`, and `note`, and honored directly at activation/spawn (fresh dispatch, `qa-revise`, and `kanban_resurrect`). Absent values resolve once at spawn in order: `HERD_DEFAULT_MODEL` → active Steward model (`provider/id`) → `anthropic/claude-sonnet-4-6` (never `undefined`, empty, or `"default"`). Never encode model selection in card prose or `note`.
-- `note` (dispatch-level): board/human-facing rationale persisted on the card record and mirrored to the UI, never injected verbatim into worker prompts.
 
 ## Development
 

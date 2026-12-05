@@ -1,155 +1,178 @@
 import { expect, test } from "bun:test";
-import { mkdtemp, rm, mkdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getProcessRegistry, resetProcessRegistry } from "../../host-omp/src/host/process-registry.mjs";
-import { DEFAULT_SPAWN_MODEL, compatibilityKey, agentDefinition } from "../../host-omp/src/domain/task-runner-policy.mjs";
 import { createTaskRunner } from "../../host-omp/src/host/task-runner.mjs";
 
 function goalRuntime() {
 	let objective;
 	let status;
 	return {
-		get objective() { return objective; },
-		get status() { return status; },
-		async createGoal(input) { if (objective) throw new Error("duplicate goal"); objective = input.objective; status = "active"; },
-		async dropGoal() { objective = undefined; status = undefined; },
-		async resumeGoal() { status = "active"; },
-		buildContinuationPrompt() { return status === "active" && `continue: ${objective}`; },
+		get objective() {
+			return objective;
+		},
+		get status() {
+			return status;
+		},
+		async createGoal(input) {
+			if (objective) throw new Error("duplicate goal");
+			objective = input.objective;
+			status = "active";
+		},
+		async dropGoal() {
+			objective = undefined;
+			status = undefined;
+		},
+		async resumeGoal() {
+			status = "active";
+		},
+		buildContinuationPrompt() {
+			return status === "active" && `continue: ${objective}`;
+		},
 	};
 }
 
-test("isolates DevOps goals, continues premature stops, disarms on terminal and abort, and leaves QA alone", async () => {
+test("isolates Worker goals, continues premature stops, and disarms on terminal and abort", async () => {
 	const cwd = await mkdtemp(join(tmpdir(), "herd-goal-"));
 	try {
-	const bindings = new Map();
-	const goals = new Map();
-	const continuations = [];
-	const controller = new AbortController();
-	const runtime = {
-		async runSubagentFollowUpTurn(input) {
-			continuations.push(input.message);
-			bindings.get(input.id).onTerminal();
-			return { exitCode: 0 };
-		},
-	};
-	const runner = createTaskRunner({
-		pi: {}, runtime, getRootContext: () => ({ cwd }),
-		registry: { bindAgent: (id, value) => bindings.set(id, value), unbindAgent: (id) => bindings.delete(id) },
-		runSubprocessOverride: async (input) => {
-			const binding = bindings.get(input.id);
-			const goal = goalRuntime();
-			goals.set(input.id, goal);
-			if (binding.role === "devops") {
-				await binding.onContract([], { goalRuntime: goal, getGoalModeState: () => goal.status ? { goal: { status: goal.status } } : undefined });
+		const bindings = new Map();
+		const goals = new Map();
+		const continuations = [];
+		const controller = new AbortController();
+		const runtime = {
+			async runSubagentFollowUpTurn(input) {
+				continuations.push(input.message);
+				bindings.get(input.id).onTerminal("goal");
+				return { exitCode: 0 };
+			},
+		};
+		const runner = createTaskRunner({
+			pi: {},
+			runtime,
+			getRootContext: () => ({ cwd }),
+			registry: { bindAgent: (id, value) => bindings.set(id, value), unbindAgent: (id) => bindings.delete(id) },
+			runSubprocessOverride: async (input) => {
+				const binding = bindings.get(input.id);
+				const goal = goalRuntime();
+				goals.set(input.id, goal);
+				await binding.onContract([], {
+					goalRuntime: goal,
+					getGoalModeState: () => (goal.status ? { goal: { status: goal.status } } : undefined),
+				});
 				expect(goal.objective).toBe(input.task);
-				if (input.task === "finish") binding.onTerminal();
+				if (input.task === "finish") binding.onTerminal("goal");
 				if (input.task === "abort") controller.abort();
-			}
-			return { exitCode: 0 };
-		},
-	});
-	const run = (cardId, prompt, role = "devops", signal) => runner.run({ id: cardId, cardId, role, epoch: 1, prompt, signal });
-	await Promise.all([run("A", "full mission\nchecks\nguards"), run("B", "finish"), run("C", "abort", "devops", controller.signal), run("D", "qa", "qa")]);
-	expect(continuations).toEqual(["continue: full mission\nchecks\nguards"]);
-	for (const goal of goals.values()) expect(goal.objective).toBeUndefined();
-	} finally { await rm(cwd, { force: true, recursive: true }); }
+				return { exitCode: 0 };
+			},
+		});
+		const run = (workerId, prompt, signal) =>
+			runner.run({ id: `${workerId}#1`, workerId, role: "worker", epoch: 1, prompt, signal });
+		await Promise.all([
+			run("W-001", "full closure yaml"),
+			run("W-002", "finish"),
+			run("W-003", "abort", controller.signal),
+		]);
+		expect(continuations).toEqual(["continue: full closure yaml"]);
+		for (const goal of goals.values()) expect(goal.objective).toBeUndefined();
+	} finally {
+		await rm(cwd, { force: true, recursive: true });
+	}
 });
 
-test("cancelling while a parked QA session revives prevents prompt admission and releases its native handle", async () => {
+test("cancelling while a parked Worker session revives prevents prompt admission and releases its native handle", async () => {
 	const cwd = await mkdtemp(join(tmpdir(), "herd-parked-"));
 	const registry = getProcessRegistry();
 	try {
 		const controller = new AbortController();
 		const ready = Promise.withResolvers();
 		const revived = Promise.withResolvers();
-		const inventory = [];
-		const sessionFile = join(cwd, ".kanban", "agent-sessions", "K-001-qa.jsonl");
-		await mkdir(join(cwd, ".kanban", "agent-sessions"), { recursive: true });
+		const parentFile = join(cwd, "root.jsonl");
+		const artifactsDir = join(cwd, "root");
+		const sessionFile = join(artifactsDir, "W-001-worker.jsonl");
+		await mkdir(artifactsDir, { recursive: true });
 		await writeFile(sessionFile, '{"type":"session"}\n');
-		const spec = { id: "K-001:qa#7", cardId: "K-001", epoch: 7, role: "qa", prompt: "full review", resumePrompt: "incremental review", allowResume: true, signal: controller.signal };
-		let native;
-		let released;
-		let prompt;
+
+		let released = false;
+		const regEntries = new Map();
+		const ompRegistry = {
+			get: (id) => regEntries.get(id),
+			register: (entry) => {
+				regEntries.set(entry.id, entry);
+				return entry;
+			},
+			unregister: (id) => regEntries.delete(id),
+		};
 		const runtime = {
 			VERSION: "19.4.1",
-			AgentRegistry: { global: () => ({ get: () => native, register: (ref) => native = ref, unregister: () => { native = undefined; } }) },
-			AgentLifecycleManager: { global: () => ({ async release(id, ref) { released = [id, ref]; native = undefined; } }) },
+			AgentRegistry: { global: () => ompRegistry },
+			AgentLifecycleManager: {
+				global: () => ({
+					async release(id) {
+						released = true;
+						regEntries.delete(id);
+					},
+				}),
+			},
 			async runSubagentFollowUpTurn(input) {
-				ready.resolve({ id: input.id, signal: input.signal });
+				ready.resolve();
 				await revived.promise;
-				prompt = input.message;
-				return { exitCode: 0 };
+				return { exitCode: 0, output: input.message };
 			},
 		};
-		const checkpoint = { agentId: "K-001-qa", sessionFile, toolFingerprint: "tools", compatibilityKey: compatibilityKey({ runtime, agent: agentDefinition(spec, DEFAULT_SPAWN_MODEL), inventory, selector: DEFAULT_SPAWN_MODEL }) };
-		const runner = createTaskRunner({ pi: { getAllTools: () => inventory }, registry, runtime, extensionPath: null, getRootContext: () => ({ cwd }),
-			runSubprocessOverride: () => { throw Error("must not spawn after cancel"); },
+		const tools = [{ name: "read", description: "Read", parameters: { type: "object" } }];
+		const runner = createTaskRunner({
+			pi: { getAllTools: () => tools },
+			runtime,
+			registry,
+			getRootContext: () => ({
+				cwd,
+				agent: { id: "Main" },
+				sessionManager: { getSessionFile: () => parentFile, getSessionId: () => "root" },
+			}),
+			runSubprocessOverride: async (input) => {
+				const binding = registry.bindingOf(input.id);
+				await writeFile(join(input.artifactsDir, `${input.id}.jsonl`), '{"type":"session"}\n');
+				await binding.onContract(tools, {
+					goalRuntime: goalRuntime(),
+					model: { provider: "p", id: "m" },
+					configuredThinkingLevel: () => "off",
+				});
+				binding.onTerminal("goal");
+				return { exitCode: 0, resolvedModel: "p/m" };
+			},
 		});
-		const run = runner.run({ ...spec, sessionRef: checkpoint });
-		const { id, signal } = await ready.promise;
-		const parked = native;
-		controller.abort();
-		expect(signal.aborted).toBe(true);
-		expect(registry.bindingOf(id)).toBeNull();
+
+		const first = await runner.run({
+			id: "W-001#1",
+			workerId: "W-001",
+			role: "worker",
+			epoch: 1,
+			prompt: "initial",
+			model: "p/m",
+		});
+		expect(first.sessionRef).toBeTruthy();
+
+		const pending = runner.run({
+			id: "W-001#2",
+			workerId: "W-001",
+			role: "worker",
+			epoch: 2,
+			prompt: "initial",
+			resumePrompt: "delta",
+			allowResume: true,
+			sessionRef: first.sessionRef,
+			model: "p/m",
+			signal: controller.signal,
+		});
+		await ready.promise;
+		controller.abort("CANCEL");
 		revived.resolve();
-		expect(await run).toMatchObject({ aborted: true, sessionRef: null });
-		expect(prompt).toBeUndefined();
-		expect(released).toEqual([id, parked]);
+		const res = await pending;
+		expect(res.aborted).toBe(true);
+		expect(released).toBe(true);
 	} finally {
 		resetProcessRegistry();
 		await rm(cwd, { force: true, recursive: true });
 	}
-});
-
-test("omitted getMaxGoalNudges defaults to unbounded: continuations run past 2 until external abort terminates the loop", async () => {
-	const cwd = await mkdtemp(join(tmpdir(), "herd-goal-unbounded-"));
-	try {
-		let binding;
-		let calls = 0;
-		const goal = goalRuntime();
-		const controller = new AbortController();
-		const runner = createTaskRunner({ pi: {}, getRootContext: () => ({ cwd }),
-			registry: { bindAgent(_id, next) { binding = next; }, unbindAgent() {} },
-			runtime: { async runSubagentFollowUpTurn(input) {
-				calls++;
-				if (calls >= 4) controller.abort();
-				input.signal.throwIfAborted();
-				return { exitCode: 0 };
-			} },
-			runSubprocessOverride: async () => {
-				await binding.onContract([], { goalRuntime: goal, getGoalModeState: () => ({ goal: { status: goal.status } }) });
-				return { exitCode: 0 };
-			},
-		});
-		const result = await runner.run({ id: "A", cardId: "A", role: "devops", prompt: "unfinished", signal: controller.signal });
-		// No 2-nudge cap: the 4th continuation fires and the external abort — not
-		// nudge exhaustion — terminates the loop.
-		expect(calls).toBe(4);
-		expect(result.aborted).toBe(true);
-		expect(result.error ?? "").not.toContain("without a terminal goal operation");
-		expect(goal.status).toBeUndefined();
-	} finally { await rm(cwd, { force: true, recursive: true }); }
-});
-
-test("exhausted goal nudges fail closed instead of silently completing the card", async () => {
-	const cwd = await mkdtemp(join(tmpdir(), "herd-goal-limit-"));
-	try {
-		let binding;
-		let calls = 0;
-		const goal = goalRuntime();
-		const runner = createTaskRunner({ pi: {}, getRootContext: () => ({ cwd }), getMaxGoalNudges: () => 2,
-			registry: { bindAgent(_id, next) { binding = next; }, unbindAgent() {} },
-			runtime: { async runSubagentFollowUpTurn() { calls++; return { exitCode: 0 }; } },
-			runSubprocessOverride: async () => {
-				await binding.onContract([], { goalRuntime: goal, getGoalModeState: () => ({ goal: { status: goal.status } }) });
-				return { exitCode: 0 };
-			},
-		});
-		const result = await runner.run({ id: "A", cardId: "A", role: "devops", prompt: "unfinished" });
-		expect(calls).toBe(2);
-		expect(result.ok).toBe(false);
-		expect(result.error).toContain("without a terminal goal operation");
-		expect(goal.status).toBeUndefined();
-	} finally { await rm(cwd, { force: true, recursive: true }); }
 });

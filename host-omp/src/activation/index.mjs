@@ -1,7 +1,8 @@
-// Pure mechanical composition root for herdchestra3-host-omp.
+// Pure mechanical composition root for Herdchestra 3 host-omp.
 //
-// Imports ONLY `{ createEngine }` from `"herdchestra3"` (enforced by ratchet).
-// Instantiates host adapters and wires native Kanban tools, hooks, and commands.
+// Imports ONLY `{ createEngine }` from `"herdchestra3"` (enforced by boundary ratchet).
+// Wires the `todo://` virtual whiteboard, universal `input` -> `F-xxx` capture,
+// official `.jsonl` session journal, Worker task runner, and commands.
 
 import { randomUUID } from "node:crypto";
 import path from "node:path";
@@ -13,36 +14,43 @@ import {
 	didTurnAskUser,
 	formatBoardCommandOutput,
 	hardStopMessage,
+	isTerminalResult,
 	resumeMessage,
 	retryContext as buildRetryContext,
 	roleOf as pureRoleOf,
 	sessionKey,
-	isTerminalResult,
 	shouldObserveUsage,
-	shouldQuarantineRestore,
 	shouldRecordUserPrompt,
 	softPauseMessage,
 	stewardStartResponse,
 	wakeCapability,
 } from "../domain/activation-policy.mjs";
-import { readDevOpsChronicle } from "../host/chronicle-reader.mjs";
+import { documentError } from "../domain/tool-document-policy.mjs";
 import { formatDiagnostics, record, snapshot as diagSnapshot } from "../host/diagnostics.mjs";
 import { createGoalNudgeGuard } from "../host/goal-nudge-guard.mjs";
+import { installInputBridge } from "../host/input-bridge.mjs";
+import { appendSessionJournal, readSessionJournal } from "../host/journal.mjs";
 import { createKanbanEventBridge } from "../host/kanban-events.mjs";
 import { getProcessRegistry } from "../host/process-registry.mjs";
 import { createRunHold } from "../host/run-hold.mjs";
 import { createStatusWidget, formatKanbanStatusLine } from "../host/status-widget.mjs";
-import { documentError } from "../domain/tool-document-policy.mjs";
-import { createKanbanStorage } from "../host/storage.mjs";
 import { createTaskRunner, hasRunSubprocess } from "../host/task-runner.mjs";
 import { installToolGate } from "../host/tool-gate.mjs";
 import { installUserAbortCapture } from "../host/user-abort.mjs";
 import { messageUsage, persistTaskUsage, readBranchUsage } from "../host/usage.mjs";
 import { wireHostDiagnosis } from "./diagnosis.mjs";
 
-
-const engineStorage = new WeakMap();
 const externalWorker = Object.freeze({ role: "external" });
+
+function assistantTextOf(message) {
+	if (!message || message.role !== "assistant") return null;
+	if (typeof message.content === "string") return message.content;
+	if (!Array.isArray(message.content)) return null;
+	const parts = message.content
+		.filter((block) => block?.type === "text" && typeof block.text === "string")
+		.map((block) => block.text);
+	return parts.length > 0 ? parts.join("\n") : null;
+}
 
 export function wireExtension(pi, env = process.env, options = {}) {
 	const registry = options.registry ?? getProcessRegistry();
@@ -50,18 +58,16 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	const statusWidget = createStatusWidget();
 
 	let rootCtx = null;
-	let storage = null;
 	let engine = null;
 	let engineCwd = null;
-	// Per-cwd restore bookkeeping. Numbering/recovery correctness demands that a
-	// board is hydrated exactly once per engine lifetime, and RE-hydrated whenever
-	// this process attaches a different conversation (session switch / cross-cwd
-	// resume) to an engine it has never restored. Keyed by canonical cwd.
-	const restoreStateByCwd = new Map();
+	let hydratedBranchKey = null;
 	let goalGuard = null;
+	let journalWrites = Promise.resolve();
+	let usageWrites = Promise.resolve();
 	const sessions = new Map();
-	const sessionFor = (ctx) => sessions.get(sessionKey(ctx));
+	const managerToCtx = new WeakMap();
 
+	const sessionFor = (ctx) => sessions.get(sessionKey(ctx));
 	const getRootContext = () => rootCtx;
 
 	const bindingKeys = new WeakMap();
@@ -70,23 +76,24 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		const key = sessionKey(ctx);
 		return key && typeof key === "object" ? bindingKeys.get(key) : sessionFor(ctx)?.binding;
 	};
-	// The effective project directory a hook context belongs to. omp records the
-	// session's ORIGINAL project directory in `getRecordedCwd()`; `getCwd()` is
-	// the live cwd, which keeps the launch directory when the cross-directory
-	// rescope fails. Board identity must follow the session's own project root,
-	// or a session resumed in the wrong directory reads/writes a foreign board.
-	// Recorded cwd wins; live cwd then ctx.cwd keep legacy contexts working.
 	const canonicalCwd = (cwd) => path.resolve(cwd || process.cwd());
 	const cwdOf = (ctx) => {
 		const manager = ctx?.sessionManager;
 		const recorded = manager?.getRecordedCwd?.() ?? manager?.getCwd?.();
 		return canonicalCwd(typeof recorded === "string" && recorded ? recorded : ctx?.cwd);
 	};
-	const isWorker = (ctx) => previousBinding(ctx) || /^K-\d+-(?:qa|devops)(?:-\d+)?$/.test(agentIdOf(ctx) ?? "");
+	const isWorker = (ctx) =>
+		Boolean(previousBinding(ctx)) || /^W-\d+-worker(?:-\d+)?$/.test(agentIdOf(ctx) ?? "");
 	const roleOf = (ctx) => {
 		const binding = registry.bindingOf(agentIdOf(ctx));
 		const previous = previousBinding(ctx);
-		if (binding && (!binding.accepts || binding.accepts(ctx)) && (!previous || previous === binding || binding.resumes?.(sessionKey(ctx)))) return binding;
+		if (
+			binding &&
+			(!binding.accepts || binding.accepts(ctx)) &&
+			(!previous || previous === binding || binding.resumes?.(sessionKey(ctx)))
+		) {
+			return binding;
+		}
 		return isWorker(ctx) ? externalWorker : pureRoleOf(ctx, registry);
 	};
 	const guardStage = (ctx) => {
@@ -97,28 +104,23 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	};
 
 	const runHold = createRunHold({ getRootContext });
-	let usageWrites = Promise.resolve();
 	const eventBridge = createKanbanEventBridge(pi, () => engine?.station ?? null);
-	const resolveDefaultModel = () => defaultModelEnv(env) ?? (rootCtx?.model ? `${rootCtx.model.provider}/${rootCtx.model.id}` : null);
+	const resolveDefaultModel = () =>
+		defaultModelEnv(env) ?? (rootCtx?.model ? `${rootCtx.model.provider}/${rootCtx.model.id}` : null);
+
 	const taskRunner = createTaskRunner({
 		pi,
 		registry,
 		getRootContext,
 		getDefaultModel: resolveDefaultModel,
-		getMaxGoalNudges: () => engine.station.snapshot().limits.maxNudges,
-		// A stage's worker always lands in the engine's canonical project directory;
-		// the root context cwd can trail a cross-directory session switch. The cwd
-		// is captured at run() invocation time — never re-read lazily from the
-		// mutable module binding inside async windows.
+		getMaxGoalNudges: () => engine?.station?.snapshot()?.limits?.maxNudges ?? Infinity,
 		getBoardCwd: (cwd) => cwd ?? engineCwd,
 		runSubprocessOverride: options.runSubprocess ?? null,
 		extensionPath: options.extensionPath,
 		async onUsage({ owner, agentId, usage }) {
-			// Serialize off-screen writes so independent managers cannot open the same
-			// transcript at the same time. Recheck ownership inside the queue.
 			const pending = usageWrites.then(() => persistTaskUsage(owner, agentId, usage));
 			usageWrites = pending.catch(() => {});
-			if (!await pending) return;
+			if (!(await pending)) return;
 			if (rootCtx?.sessionManager?.getSessionId?.() === owner.sessionId) {
 				statusWidget.updateUsage(readBranchUsage(rootCtx.sessionManager));
 			}
@@ -126,23 +128,28 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		},
 	});
 
+	function engineForContext(ctx) {
+		const identity = roleOf(ctx);
+		if (identity?.engine) return identity.engine;
+		return ensureEngine(cwdOf(ctx));
+	}
+
 	function ensureEngine(cwd) {
 		const effectiveCwd = canonicalCwd(cwd);
 		if (engine && engineCwd === effectiveCwd) return engine;
 		engineCwd = effectiveCwd;
+		let selfEngine = null;
 		engine = registry.engineFor(effectiveCwd, () => {
-			const localStorage = createKanbanStorage(effectiveCwd, registry.ownerId, (error) => record("kanban-storage", error));
 			const maxConcurrent = Number.parseInt(env?.HERD_MAX_CONCURRENT ?? "", 10);
-			const limits = Number.isInteger(maxConcurrent) && maxConcurrent > 0
-				? { maxConcurrent }
-				: null;
+			const limits = Number.isInteger(maxConcurrent) && maxConcurrent > 0 ? { maxConcurrent } : null;
 			const created = createEngine({
 				chinese: chineseEnv(env),
 				defaultModel: resolveDefaultModel,
 				limits,
 				ownerId: registry.ownerId,
-				onDelta: (deliveries) => registry.broadcastDeltas(registry.peekEngine(effectiveCwd), deliveries),
-				canDeliverDelta: (subscriberId) => registry.canSteer(registry.peekEngine(effectiveCwd), subscriberId),
+				onDelta: (deliveries) => registry.broadcastDeltas(registry.peekEngine(effectiveCwd) ?? created, deliveries),
+				canDeliverDelta: (subscriberId) =>
+					registry.canSteer(registry.peekEngine(effectiveCwd) ?? created, subscriberId),
 				coalesceWakeMs: options.coalesceWakeMs ?? 50,
 				host: {
 					session: {
@@ -150,10 +157,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 						isInteractive: () => Boolean(rootCtx?.hasUI),
 					},
 					task: {
-						// The engine's canonical project cwd is fixed at creation and
-						// captured here in the closure — later cross-cwd engine switches
-						// can never redirect this engine's workers to a foreign board.
-						run: (spec) => taskRunner.run(spec, { cwd: effectiveCwd }),
+						run: (spec) => taskRunner.run(spec, { cwd: effectiveCwd, engine: selfEngine ?? created }),
 					},
 					steward: {
 						async wake(prompt) {
@@ -163,15 +167,27 @@ export function wireExtension(pi, env = process.env, options = {}) {
 							return { ok: true };
 						},
 					},
-					storage: {
-						loadBoard: () => localStorage.loadBoard(),
-						saveBoard: localStorage.saveBoard,
-						prepareSkill: localStorage.prepareSkill,
-						readDeliverable: localStorage.readDeliverable,
-						readSharedFiles: localStorage.readSharedFiles,
-						readDevOpsChronicle,
-						appendCardLog: (cardId, entry) => localStorage.appendCardLog(cardId, entry),
-						scanNumberingFloor: () => localStorage.scanNumberingFloor(),
+					journal: {
+						appendEntry(entry) {
+							const manager = rootCtx?.sessionManager ?? null;
+							const sessionId = manager?.getSessionId?.() ?? null;
+							const owner = {
+								manager,
+								sessionId,
+								file: manager?.getSessionFile?.() ?? null,
+								pi,
+							};
+							// Fast synchronous commit when the live root sessionManager owns the journal.
+							if (manager && typeof manager.appendCustomEntry === "function") {
+								const currentId = typeof manager.getSessionId === "function" ? manager.getSessionId() : sessionId;
+								if (!sessionId || currentId === sessionId) {
+									return appendSessionJournal(owner, entry);
+								}
+							}
+							const pending = journalWrites.then(() => appendSessionJournal(owner, entry));
+							journalWrites = pending.catch(() => {});
+							return pending;
+						},
 					},
 					runHold: {
 						sync: (active) => runHold.sync(active),
@@ -181,20 +197,44 @@ export function wireExtension(pi, env = process.env, options = {}) {
 							statusWidget.update(snapshot);
 							eventBridge.publish(snapshot);
 						},
+						publishWorkerLog(payload) {
+							eventBridge.recordWorkerLog(payload);
+						},
 					},
 					report: {
 						record,
 					},
 				},
 			});
-			engineStorage.set(created, localStorage);
+			selfEngine = created;
 			return created;
 		});
-		storage = engineStorage.get(engine);
+		selfEngine = engine;
 		return engine;
 	}
 
-	// Build a temporary engine template so tool metadata is registered eagerly at load time.
+	function branchSignatureOf(manager, cwd) {
+		if (!manager) return `cwd:${cwd}`;
+		const sid = manager.getSessionId?.() ?? "anon";
+		const leaf = manager.getLeafId?.() ?? "root";
+		return `${cwd}:${sid}:${leaf}`;
+	}
+
+	function hydrateSessionBranch(ctx, liveEngine, { force = false } = {}) {
+		const manager = ctx?.sessionManager;
+		if (!manager) return;
+		const targetCwd = cwdOf(ctx);
+		const sig = branchSignatureOf(manager, targetCwd);
+		if (!force && hydratedBranchKey === sig) return;
+		const { branchEntries, allEntries } = readSessionJournal(manager);
+		// Only hydrate when forcing (session_start/switch/branch/clear/compact) or when
+		// the engine sits at revision 0 against a non-empty journal.
+		if (force || (liveEngine.station.revision() === 0 && (branchEntries.length > 0 || allEntries.length > 0))) {
+			liveEngine.station.hydrateFromBranch({ branchEntries, allEntries });
+		}
+		hydratedBranchKey = sig;
+	}
+
 	const initialCwd = options.cwd ?? process.cwd();
 	const bootEngine = ensureEngine(initialCwd);
 
@@ -202,15 +242,11 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		pi.registerTool({
 			...tool,
 			async execute(toolCallId, params, signal, onUpdate, ctx) {
-				const liveEngine = ensureEngine(cwdOf(ctx));
+				const liveEngine = engineForContext(ctx);
 				const identity = roleOf(ctx);
 				const liveTool = liveEngine.tools.find((t) => t.name === tool.name) ?? tool;
-				const execute = () => guardStage(ctx)
-					? liveTool.execute(toolCallId, params, signal, onUpdate, ctx)
-					: documentError("This Kanban stage is no longer active.");
-				const result = await (tool.name === "kanban_verdict" ? writeQueue.serializeWrite(tool.name, params, cwdOf(ctx), execute, signal) : execute());
-				const skills = result.details?.emitted?.map(({ id }) => id) ?? result.details?.triageIds;
-				if (skills?.length) await liveEngine.prepareSkills(skills);
+				if (!guardStage(ctx)) return documentError("This Worker stage is no longer active.");
+				const result = await liveTool.execute(toolCallId, params, signal, onUpdate, ctx);
 				if (isTerminalResult(result)) identity.onTerminal?.(tool.name);
 				return result;
 			},
@@ -222,6 +258,34 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		hasRunner: () => hasRunSubprocess(pi, options.runSubprocess ?? null),
 	});
 
+	const inputBridge = installInputBridge({
+		pi,
+		roleOf,
+		loadOmp: options.loadOmp,
+		async captureFactForContext(ctx, rawText) {
+			if (ctx?.sessionManager && typeof ctx.sessionManager === "object") {
+				managerToCtx.set(ctx.sessionManager, ctx);
+			}
+			rootCtx = ctx ?? rootCtx;
+			const liveEngine = ensureEngine(cwdOf(ctx));
+			hydrateSessionBranch(ctx, liveEngine);
+			const res = liveEngine.station.recordUserFact(rawText);
+			if (!res.ok) return null;
+			hydratedBranchKey = branchSignatureOf(ctx?.sessionManager, cwdOf(ctx));
+			return res.deltaText;
+		},
+		async captureFactForSessionManager(sessionManager, rawText) {
+			const ctx = managerToCtx.get(sessionManager) ?? (rootCtx?.sessionManager === sessionManager ? rootCtx : null);
+			if (!ctx || roleOf(ctx).role !== "steward") return null;
+			const liveEngine = ensureEngine(cwdOf(ctx));
+			hydrateSessionBranch(ctx, liveEngine);
+			const res = liveEngine.station.recordUserFact(rawText);
+			if (!res.ok) return null;
+			hydratedBranchKey = branchSignatureOf(sessionManager, cwdOf(ctx));
+			return res.deltaText;
+		},
+	});
+
 	installToolGate({
 		pi,
 		roleOf,
@@ -229,13 +293,18 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		guardStage,
 		loadOmp: options.loadOmp,
 		protocolFor(ctx) {
-			const engine = ensureEngine(cwdOf(ctx));
+			const liveEngine = engineForContext(ctx);
 			const live = sessionFor(ctx);
-			return { engine, storage: engineStorage.get(engine) ?? storage, subscribe: (entity) => registry.subscribeSession(live, entity) };
+			const identity = roleOf(ctx);
+			return {
+				engine: liveEngine,
+				subscriberId: live?.subscriberId ?? identity?.subscriberId ?? null,
+				sessionKey: live?.subscriberId ?? identity?.workerId ?? identity?.role ?? "steward",
+			};
 		},
 		onAgent(ctx, agent, session) {
 			roleOf(ctx).onAgent?.(agent, session);
-			const live = registerSession(ctx, ensureEngine(cwdOf(ctx)));
+			const live = registerSession(ctx, engineForContext(ctx));
 			if (live) {
 				live.agent = agent;
 				if (session?.agent?.state && typeof agent?.steer === "function") live.nativeAgent = agent;
@@ -246,138 +315,108 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		},
 	});
 
-	function registerSession(ctx, engine) {
+	function registerSession(ctx, liveEngine) {
 		const key = sessionKey(ctx);
 		const identity = roleOf(ctx);
-		const { role, cardId } = identity;
+		const { role } = identity;
+		const workerId = identity.workerId ?? identity.cardId ?? null;
 		if (role === "external") return null;
 		const binding = role === "steward" ? null : identity;
 		const previous = sessions.get(key);
-		if (previous?.engine === engine && previous.binding === binding) return previous;
+		if (previous?.engine === liveEngine && previous.binding === binding) return previous;
 		if (previous) registry.unregisterSession(previous.engine, previous.subscriberId, previous);
 		const agentId = agentIdOf(ctx);
-		const subscriberId = binding ? binding.subscriberId ?? agentId : `steward:${randomUUID()}`;
-		const session = { engine, subscriberId, role, cardId, binding, agentId, pi, agent: ctx?.session?.agent ?? ctx?.agent, pending: [],
-			onDetach() { if (sessions.get(key) === session) sessions.delete(key); },
+		const subscriberId = binding ? (binding.subscriberId ?? agentId) : `steward:${randomUUID()}`;
+		const session = {
+			engine: liveEngine,
+			subscriberId,
+			role,
+			workerId,
+			binding,
+			agentId,
+			pi,
+			agent: ctx?.session?.agent ?? ctx?.agent,
+			pending: [],
+			onDetach() {
+				if (sessions.get(key) === session) sessions.delete(key);
+			},
 		};
-		if (!registry.registerSession(engine, session)) return null;
+		if (!registry.registerSession(liveEngine, session)) return null;
 		if (binding && key && typeof key === "object") bindingKeys.set(key, binding);
 		sessions.set(key, session);
 		return session;
 	}
 
-	// Restore bookkeeping is tracked per canonical cwd. A Herdchestra board is
-	// PROJECT-scoped (`.kanban/board.json` under the project root), not
-	// session-scoped: every session whose recorded cwd resolves to the same
-	// project shares one board and one numbering sequence. Correctness therefore
-	// reduces to two rules:
-	//   1. the engine is keyed by the session's canonical project cwd;
-	//   2. each engine hydrates its board exactly once, before any K/T allocation.
-	// `serial` chains concurrent first-starts so two simultaneous attachments
-	// cannot both hydrate (a second restore would clobber live in-memory state).
-	const restoreState = (cwd) => {
-		let entry = restoreStateByCwd.get(cwd);
-		if (!entry) {
-			entry = { restored: false, serial: Promise.resolve() };
-			restoreStateByCwd.set(cwd, entry);
-		}
-		return entry;
-	};
-
-	async function hydrateBoard(cwd, liveEngine) {
-		const state = restoreState(cwd);
-		const store = engineStorage.get(liveEngine);
-		const res = await liveEngine.restoreFromDisk();
-		if (shouldQuarantineRestore(res)) {
-			// Preserve the corrupt bytes before any persistBoard overwrites board.json.
-			try {
-				const moved = await store?.quarantineBoard();
-				record("restore", new Error(`Corrupt .kanban/board.json quarantined to ${moved}`), { code: res.code });
-			} catch (error) {
-				record("restore", error, { phase: "quarantine" });
-			}
-		}
-		// Hydration bookkeeping: a restore outcome is definitive (numbering
-		// settled) when the station actually reconciled — success, empty board,
-		// or quarantined-corrupt bytes whose high water was applied. A transient
-		// IO failure (RESTORE_ERROR with no reconciliation) must NOT latch
-		// `restored`, or every later attachment is short-circuited onto a
-		// never-hydrated board whose counters sit at 1.
-		state.restored = res.ok === true || shouldQuarantineRestore(res);
-		if (store) await store.publishPeer(liveEngine.station.serializedBoard());
-	}
-
-	/**
-	 * Numbering-critical hydration gate. Runs inside the per-cwd serial chain.
-	 * Every Steward session attachment must pass through here before any triage
-	 * or card allocation can happen, or K/T numbering restarts at 1 against a
-	 * populated board. Once an engine has hydrated, later sessions in the same
-	 * project share the live board without re-restoring.
-	 */
-	async function ensureBoardHydrated(cwd, liveEngine) {
-		const state = restoreState(cwd);
-		const run = async () => {
-			if (state.restored) return;
-			await hydrateBoard(cwd, liveEngine);
-		};
-		const chained = state.serial.then(run, run);
-		state.serial = chained.catch(() => {});
-		return chained;
-	}
-
 	pi.on("session_start", async (_event, ctx) => {
 		const { role } = roleOf(ctx);
 		if (role === "external") return;
-		// Capture the canonical project cwd BEFORE the first await: reading the
-		// module-level mutable `engineCwd` after an async window races with any
-		// concurrent cross-cwd engine switch.
 		const targetCwd = cwdOf(ctx);
-		const liveEngine = ensureEngine(targetCwd);
+		const liveEngine = engineForContext(ctx);
 		const session = registerSession(ctx, liveEngine);
 		if (!session) return;
 		liveEngine.markNeedsFullResync(session.subscriberId);
 		if (role === "steward") {
 			rootCtx = ctx;
+			if (ctx?.sessionManager && typeof ctx.sessionManager === "object") {
+				managerToCtx.set(ctx.sessionManager, ctx);
+			}
+			await inputBridge.ready;
 			await statusWidget.attach(ctx);
 			eventBridge.attach();
 			installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
-			if (!goalGuard) goalGuard = createGoalNudgeGuard({ ctx, station: liveEngine.station, report: record, load: options.loadOmp });
+			if (!goalGuard) {
+				goalGuard = createGoalNudgeGuard({
+					ctx,
+					station: liveEngine.station,
+					report: record,
+					load: options.loadOmp,
+				});
+			}
 			await goalGuard;
-			await ensureBoardHydrated(targetCwd, liveEngine);
+			hydrateSessionBranch(ctx, ensureEngine(targetCwd), { force: true });
 			statusWidget.updateUsage(readBranchUsage(ctx?.sessionManager));
 			statusWidget.update(liveEngine.station.snapshot());
 			eventBridge.publish(liveEngine.station.snapshot());
 		}
 	});
+
 	const resyncSession = (_event, ctx) => {
 		if (roleOf(ctx).role === "external") return;
-		const liveEngine = ensureEngine(cwdOf(ctx));
+		const liveEngine = engineForContext(ctx);
 		const session = registerSession(ctx, liveEngine);
 		if (session) liveEngine.markNeedsFullResync(session.subscriberId);
 	};
-	// `session_switch` covers in-process conversation changes: `switch_session`,
-	// fork, and resume. A resume can attach a conversation whose canonical project
-	// cwd differs from the one this process launched in; the board for THAT cwd
-	// must be hydrated before the next turn or K/T numbering restarts from 1.
+
 	const refreshSession = async (event, ctx) => {
-		// Same immutable-binding rule as session_start: capture once, use the
-		// local binding across every async window below.
 		const targetCwd = cwdOf(ctx);
 		resyncSession(event, ctx);
 		if (roleOf(ctx).role === "steward") {
 			rootCtx = ctx;
+			if (ctx?.sessionManager && typeof ctx.sessionManager === "object") {
+				managerToCtx.set(ctx.sessionManager, ctx);
+			}
 			const liveEngine = ensureEngine(targetCwd);
-			await ensureBoardHydrated(targetCwd, liveEngine);
-			statusWidget.updateUsage(readBranchUsage(ctx.sessionManager));
+			// On compact, branch state in memory is already current; on switch/branch/clear, rehydrate from branch!
+			const shouldForceHydrate = event?.type !== "session_compact";
+			if (shouldForceHydrate) {
+				hydrateSessionBranch(ctx, liveEngine, { force: true });
+			}
+			statusWidget.updateUsage(readBranchUsage(ctx?.sessionManager));
 			statusWidget.update(liveEngine.station.snapshot());
 			eventBridge.publish(liveEngine.station.snapshot());
 			return statusWidget.attach(ctx);
 		}
+		return undefined;
 	};
+
 	pi.on("session_compact", refreshSession);
 	pi.on("session_switch", refreshSession);
 	for (const event of ["session_branch", "session_clear"]) {
-		try { pi.on(event, refreshSession); } catch { /* Optional host event. */ }
+		try {
+			pi.on(event, refreshSession);
+		} catch {
+			/* Optional host event. */
+		}
 	}
 
 	pi.on("tool_execution_end", (event, ctx) => {
@@ -385,9 +424,11 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	});
 
 	pi.on("message_end", (event, ctx) => {
+		const identity = roleOf(ctx);
+		const text = assistantTextOf(event?.message);
+		if (text) identity.onAssistantText?.(text);
 		const usage = messageUsage(event?.message);
 		if (!usage) return undefined;
-		const identity = roleOf(ctx);
 		if (shouldObserveUsage(event.message.stopReason)) identity.onUsage?.(usage);
 		if (identity.role === "steward") statusWidget.updateUsage(readBranchUsage(ctx.sessionManager));
 		return undefined;
@@ -396,32 +437,40 @@ export function wireExtension(pi, env = process.env, options = {}) {
 	const refreshCommittedUsage = (_event, ctx) => {
 		if (roleOf(ctx).role === "steward") statusWidget.updateUsage(readBranchUsage(ctx.sessionManager));
 	};
-	// OMP can emit message_end before appending the message to the journal.
 	pi.on("turn_end", refreshCommittedUsage);
-	pi.on("agent_end", refreshCommittedUsage);
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (!guardStage(ctx)) return undefined;
 		const identity = roleOf(ctx);
 		if (identity.role === "external") return undefined;
-		const liveEngine = ensureEngine(cwdOf(ctx));
+		const liveEngine = engineForContext(ctx);
 		const live = registerSession(ctx, liveEngine);
 		if (!live) return undefined;
 		const { role, subscriberId } = live;
 		const retryContext = buildRetryContext(event);
-		const message = await registry.drainSession(liveEngine, engineStorage.get(liveEngine) ?? storage, subscriberId, retryContext);
+		const message = await registry.drainSession(liveEngine, subscriberId, retryContext);
 		if (!guardStage(ctx) || (role !== "steward" && roleOf(ctx) !== identity)) return undefined;
 		if (role !== "steward") {
 			const workerMessage = addChineseReminder(message, liveEngine.station.chineseReminder());
 			return !identity.resuming && workerMessage ? { message: workerMessage } : undefined;
 		}
 		rootCtx = ctx;
+		if (ctx?.sessionManager && typeof ctx.sessionManager === "object") {
+			managerToCtx.set(ctx.sessionManager, ctx);
+		}
 		installUserAbortCapture(ctx, (reason) => liveEngine.station.onUserAbort(reason));
+		if (typeof event?.prompt === "string") {
+			inputBridge.consumeMinted(event.prompt);
+		}
 		if (shouldRecordUserPrompt(event)) {
 			liveEngine.station.onUserPrompt();
 		}
 		liveEngine.station.onStewardStart();
-		return stewardStartResponse(addChineseReminder(message, liveEngine.station.chineseReminder()), liveEngine.stewardSystemPrompt, event?.systemPrompt);
+		return stewardStartResponse(
+			addChineseReminder(message, liveEngine.station.chineseReminder()),
+			liveEngine.stewardSystemPrompt,
+			event?.systemPrompt,
+		);
 	});
 
 	const commitDelivered = (_event, ctx) => {
@@ -430,11 +479,16 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		if (session) registry.commitSession(session.engine, session.subscriberId);
 	};
 	for (const event of ["agent_start", "turn_start"]) {
-		try { pi.on(event, commitDelivered); } catch { /* Optional host event. */ }
+		try {
+			pi.on(event, commitDelivered);
+		} catch {
+			/* Optional host event. */
+		}
 	}
 
 	pi.on("agent_end", (event, ctx) => {
 		commitDelivered(event, ctx);
+		refreshCommittedUsage(event, ctx);
 		const { role } = roleOf(ctx);
 		if (role !== "steward") return undefined;
 		const liveEngine = ensureEngine(cwdOf(ctx));
@@ -461,6 +515,7 @@ export function wireExtension(pi, env = process.env, options = {}) {
 			registry.unregisterSession(session.engine, session.subscriberId, session);
 		}
 		if ((session?.role ?? roleOf(ctx).role) !== "steward") return;
+		inputBridge.dispose();
 		const activeGuard = goalGuard;
 		goalGuard = null;
 		activeGuard?.then((dispose) => dispose()).catch((error) => record("goal-nudge-guard", error));
@@ -468,12 +523,9 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		eventBridge.detach();
 		statusWidget.clear();
 		rootCtx = null;
-		await storage?.closePeer();
+		await journalWrites.catch(() => {});
 		if (engine && registry.peekEngine(engineCwd) === engine) registry.clearEngine(engineCwd);
-		// The next attachment in this cwd must re-hydrate: process exit can lose
-		// the newest in-memory board revision, and a fresh process never inherits
-		// this one's restore bookkeeping.
-		if (engineCwd) restoreStateByCwd.delete(engineCwd);
+		hydratedBranchKey = null;
 		engine = null;
 	});
 
@@ -486,54 +538,45 @@ export function wireExtension(pi, env = process.env, options = {}) {
 				return result.message;
 			},
 		});
-		pi.registerCommand("kanban", {
-			description: "Show Herdchestra 3 Kanban board summary",
-			handler: (_args, ctx) => {
-				const liveEngine = ensureEngine(cwdOf(ctx));
-				const text = formatBoardCommandOutput(liveEngine.station, formatKanbanStatusLine);
-				ctx?.ui?.notify?.(text, "info");
-				return text;
-			},
-		});
-		pi.registerCommand("kanban-pause", {
-			description: "Toggle soft pause (stop dispatching new cards; in-flight finish naturally)",
-			handler: (_args, ctx) => {
-				const liveEngine = ensureEngine(cwdOf(ctx));
-				const res = liveEngine.station.onPauseToggle("toggle-soft");
-				const msg = softPauseMessage(res.enginePaused);
-				ctx?.ui?.notify?.(msg, "info");
-				return msg;
-			},
-		});
-		pi.registerCommand("kanban-stop", {
-			description: "Hard stop: abort all in-flight cards and return them safely to todo",
-			handler: (_args, ctx) => {
-				const liveEngine = ensureEngine(cwdOf(ctx));
-				const res = liveEngine.station.onPauseToggle("hard", "Stopped via /kanban-stop.");
-				const msg = hardStopMessage(res);
-				ctx?.ui?.notify?.(msg, "warning");
-				return msg;
-			},
-		});
-		pi.registerCommand("kanban-resume", {
-			description: "Resume Kanban board from soft or hard pause",
-			handler: (_args, ctx) => {
-				const liveEngine = ensureEngine(cwdOf(ctx));
-				const res = liveEngine.station.onPauseToggle("resume");
-				const msg = resumeMessage(res);
-				ctx?.ui?.notify?.(msg, "info");
-				return msg;
-			},
-		});
-		pi.registerCommand("kanban-diag", {
-			description: "Show recent 64-entry Herdchestra 3 diagnostics",
-			handler: (_args, ctx) => {
-				const entries = diagSnapshot();
-				const text = entries.length > 0 ? formatDiagnostics(entries) : "No diagnostics recorded.";
-				ctx?.ui?.notify?.(text, "info");
-				return text;
-			},
-		});
+		const summaryHandler = (_args, ctx) => {
+			const liveEngine = ensureEngine(cwdOf(ctx));
+			const text = formatBoardCommandOutput(liveEngine.station, formatKanbanStatusLine);
+			ctx?.ui?.notify?.(text, "info");
+			return text;
+		};
+		const pauseHandler = (_args, ctx) => {
+			const liveEngine = ensureEngine(cwdOf(ctx));
+			const res = liveEngine.station.onPauseToggle("toggle-soft");
+			const msg = softPauseMessage(res.enginePaused);
+			ctx?.ui?.notify?.(msg, "info");
+			return msg;
+		};
+		const stopHandler = (_args, ctx) => {
+			const liveEngine = ensureEngine(cwdOf(ctx));
+			const res = liveEngine.station.onPauseToggle("hard", "Stopped via operator command.");
+			const msg = hardStopMessage(res);
+			ctx?.ui?.notify?.(msg, "warning");
+			return msg;
+		};
+		const resumeHandler = (_args, ctx) => {
+			const liveEngine = ensureEngine(cwdOf(ctx));
+			const res = liveEngine.station.onPauseToggle("resume");
+			const msg = resumeMessage(res);
+			ctx?.ui?.notify?.(msg, "info");
+			return msg;
+		};
+		const diagHandler = (_args, ctx) => {
+			const entries = diagSnapshot();
+			const text = entries.length > 0 ? formatDiagnostics(entries) : "No diagnostics recorded.";
+			ctx?.ui?.notify?.(text, "info");
+			return text;
+		};
+
+		pi.registerCommand("kanban", { description: "Show Herdchestra 3 Todo whiteboard summary", handler: summaryHandler });
+		pi.registerCommand("kanban-pause", { description: "Toggle soft pause on Todo whiteboard", handler: pauseHandler });
+		pi.registerCommand("kanban-stop", { description: "Hard stop all running Workers", handler: stopHandler });
+		pi.registerCommand("kanban-resume", { description: "Resume Todo whiteboard from pause/stop", handler: resumeHandler });
+		pi.registerCommand("kanban-diag", { description: "Show recent 64-entry diagnostics", handler: diagHandler });
 	}
 
 	return Object.freeze({
@@ -543,5 +586,6 @@ export function wireExtension(pi, env = process.env, options = {}) {
 		runHold,
 		statusWidget,
 		eventBridge,
+		inputBridge,
 	});
 }

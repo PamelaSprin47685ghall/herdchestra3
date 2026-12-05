@@ -1,7 +1,7 @@
 {
 	"name": "herdchestra3-host-omp",
-	"version": "3.6.0",
-	"description": "OMP host binding for Herdchestra 3: native task runner, per-path write lock, role tool gate, and Kanban slash commands",
+	"version": "4.0.0",
+	"description": "OMP host binding for Herdchestra 3: todo:// virtual whiteboard, universal input Fact capture, official JSONL journal, and Worker task runner",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",
 	"private": true,

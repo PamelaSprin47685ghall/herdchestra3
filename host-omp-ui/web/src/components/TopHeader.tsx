@@ -132,10 +132,14 @@ export function TopHeader({
           onClick={() => onViewMode("kanban")}
         >
           <Columns3Icon className="size-3" />
-          Kanban
+          Todo
           {state.kanban && (
             <Badge variant="outline" className="h-4 px-1 font-mono text-[9px]">
-              {state.kanban.counts.triage + state.kanban.counts.todo + state.kanban.counts.inProgress + state.kanban.counts.inReview}
+              {(state.kanban.counts.factsOpen ?? 0) +
+                (state.kanban.counts.todosReady ?? 0) +
+                (state.kanban.counts.todosBlockedOnDep ?? 0) +
+                (state.kanban.counts.workersRunning ?? 0) +
+                (state.kanban.counts.assumptionsOpen ?? 0)}
             </Badge>
           )}
         </Button>
