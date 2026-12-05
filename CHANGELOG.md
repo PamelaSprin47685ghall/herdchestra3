@@ -1,5 +1,11 @@
 # Changelog
 
+## 4.4.0 - 2026-12-05
+
+- **`/goal` completion guard**: prevent Steward from closing `/goal` mode while the `todo://` whiteboard still has pending `T-xxx` Todos, uncovered `F-xxx` Facts, unacknowledged `A-xxx` Assumptions, or active `W-xxx` Workers; completing `goal` returns the concrete list of remaining items while keeping `/goal` mode active.
+- **Explicit Steward self-dispatch (`model: "self"`)**: forbid skipping the dispatch flow—Steward must explicitly call `todo_dispatch({ todos, model: "self" })` before invoking execution tools (repository `read`/`write`/`edit`, shell, search/LSP, MCP) or marking a Todo `done`. Self-dispatched slots (`W-xxx` with `self: true`) run inline in Steward without spawning background subprocesses and automatically transition to `completed` once their Todos reach a terminal status.
+- **Scoped persistent tool-result shake on `done`**: when a self-dispatched slot completes upon marking its Todo(s) `done`, all intermediate `toolResult` messages between the `todo_dispatch` call and the `done` write are shaken in-place across both `agent.state.messages` and `sessionManager` branch entries (bumping `omp.messageEstimateVersion`) and persisted to the session `.jsonl` via `sessionManager.rewriteEntries()`.
+
 ## 4.3.0 - 2026-12-05
 
 - **Steward gains the full Worker toolset plus `goal`**: Steward inherits repository `read`/`edit`/`write`, shell, search/LSP, and configured MCP tools alongside `goal` and its `todo_*` orchestration tools (only conflicting native `todo`/`task` and Worker-only `todo_side` stay denied), so it can either dispatch parallel `W-xxx` Workers or self-assign and execute ready `T-xxx` Todos directly, always explicitly writing `todo://T-xxx/status` = `done` upon completion. Steward tool selection now preserves the session-level active tool inventory as its basis and keeps `todo_dispatch`/`todo_resurrect`/`todo_cancel`/`todo_ack` guaranteed whenever registered.
