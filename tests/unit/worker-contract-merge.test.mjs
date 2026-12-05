@@ -45,9 +45,14 @@ describe("L2 worker contract merge", () => {
 		expect(systemPrompt).toContain("/status");
 		expect(systemPrompt).toContain("Steward");
 		expect(systemPrompt).toContain("exclusively for Steward");
+		// Single-pass accountability without separate audit hops.
+		expect(systemPrompt).not.toContain("git diff slice");
+		expect(systemPrompt).toContain("self-contained delivery");
+		expect(systemPrompt).toContain("without a separate follow-up audit pass");
 		// Exit semantics: evidence in final response, recorded as todo://A-xxx.
 		expect(systemPrompt).toContain("prose summary files");
 		expect(systemPrompt).toContain("todo://A-xxx");
+		expect(systemPrompt).toContain("ready for immediate `/status = done`");
 		expect(systemPrompt).toContain("todo_side");
 		expect(systemPrompt).toContain("strictly for decisive mid-run insights");
 	});

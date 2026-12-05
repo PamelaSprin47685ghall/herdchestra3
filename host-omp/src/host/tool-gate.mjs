@@ -69,6 +69,7 @@ export function installToolGate({
 	let nativeInspector;
 	let lastSelection;
 	let lastActive = [];
+	let stewardActiveSnapshot = null;
 	let workerMutatedExtensionActive = false;
 	let diagnosed = false;
 
@@ -187,8 +188,14 @@ export function installToolGate({
 			const { infos, session } = captureInventory(pi, ctx, runtime && (await runtime).AgentSession);
 			const agent = session?.agent ?? ctx?.agent;
 			onAgent?.(ctx, agent, session);
-			const preserved = preserveTools ? new Set(session?.getEnabledToolNames?.() ?? pi.getActiveTools()) : null;
-			const next = computeToolSelection(infos, role, preserved);
+			const sessionActive = session?.getEnabledToolNames?.();
+			const hostActive = sessionActive ?? pi.getActiveTools?.();
+			if (role === "steward" && (sessionActive || !workerMutatedExtensionActive)) {
+				stewardActiveSnapshot = hostActive ? [...hostActive] : null;
+			}
+			const preserved = preserveTools ? new Set(hostActive) : null;
+			const selectionBasis = role === "steward" ? (sessionActive ?? stewardActiveSnapshot) : hostActive;
+			const next = computeToolSelection(infos, role, preserved, selectionBasis);
 			let changed = false;
 			for (const info of infos) {
 				const { name, sourceInfo } = info;
@@ -214,7 +221,8 @@ export function installToolGate({
 					else workerMutatedExtensionActive = false;
 				}
 				lastSelection = selection;
-				lastActive = pi.getActiveTools?.() ?? [];
+				lastActive = [...(session?.getEnabledToolNames?.() ?? pi.getActiveTools?.() ?? [])];
+				if (role === "steward") stewardActiveSnapshot = [...lastActive];
 			}
 			if (checkContract && role !== "steward" && guardStage(ctx)) {
 				const activeTools = new Set(session?.getEnabledToolNames?.() ?? pi.getActiveTools?.());
@@ -266,6 +274,7 @@ export function installToolGate({
 		wrapped.clear();
 		lastSelection = undefined;
 		lastActive = [];
+		stewardActiveSnapshot = null;
 		workerMutatedExtensionActive = false;
 	});
 }
