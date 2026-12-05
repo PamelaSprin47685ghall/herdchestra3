@@ -319,14 +319,19 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 
 		await pi.emit("session_start", {}, rootCtx);
 
-		// Built-in `todo` tool is blacklisted for Steward; repo file reads and `todo://` listing are denied!
+		// Built-in `todo` tool is blacklisted for Steward; `todo://` listing is denied, while Steward can read repo files and use `goal`!
 		expect(pi.getActiveTools()).not.toContain("todo");
+		expect(pi.getActiveTools()).toContain("goal");
+		expect(pi.getActiveTools()).toContain("bash");
 		expect(await pi.emit("tool_call", { toolName: "todo", input: { op: "view" } }, rootCtx)).toMatchObject({ block: true });
+		expect(await pi.emit("tool_call", { toolName: "goal", input: { op: "complete" } }, rootCtx)).toBeUndefined();
 
 		const readTool = pi.tools.get("read");
 		const writeTool = pi.tools.get("write");
 		const editTool = pi.tools.get("edit");
-		expect((await readTool.execute("r0", { path: "target.txt" }, undefined, undefined, rootCtx)).isError).toBe(true);
+		const repoRead = await readTool.execute("r0", { path: path.join(cwd, "target.txt") }, undefined, undefined, rootCtx);
+		expect(repoRead.isError).toBeUndefined();
+		expect(repoRead.content[0].text).toBe("v1\n");
 		expect((await readTool.execute("r1", { path: "todo://" }, undefined, undefined, rootCtx)).isError).toBe(true);
 
 		// User submits two-sentence request -> F-001
@@ -433,6 +438,72 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		await writeTool.execute("w6", { path: "todo://new:after_branch/key", content: "T-001" }, undefined, undefined, rootCtx);
 		const postBranch = await writeTool.execute("w7", { path: "todo://new:after_branch/value", content: "Post-branch check" }, undefined, undefined, rootCtx);
 		expect(postBranch.details.entityId).toBe("T-004");
+
+		await pi.emit("session_shutdown", {}, rootCtx);
+	});
+
+	test("allows Steward to self-assign and execute ready Todos directly with Worker tools while still requiring explicit status = done", async () => {
+		const cwd = makeTempDir();
+		const targetFile = path.join(cwd, "direct.txt");
+		writeFileSync(targetFile, "before\n", "utf8");
+
+		const pi = createFakePi();
+		const journal = createJournalManager(cwd);
+		const wired = wireExtension(pi, {}, {
+			cwd,
+			coalesceWakeMs: 5,
+			loadOmp: async () => ({}),
+		});
+
+		const rootCtx = {
+			cwd,
+			hasUI: false,
+			sessionManager: journal.manager,
+			native(name, params) {
+				if (name === "read") return { content: [{ type: "text", text: readFileSync(params.path, "utf8") }] };
+				if (name === "write") {
+					writeFileSync(params.path, params.content, "utf8");
+					return { content: [{ type: "text", text: "wrote" }] };
+				}
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		};
+
+		await pi.emit("session_start", {}, rootCtx);
+		const inputDelta = await pi.emit("input", { type: "input", text: "更新 direct.txt 为 after。", source: "rpc" }, rootCtx);
+		await pi.emit("before_agent_start", { prompt: inputDelta.text, systemPrompt: [] }, rootCtx);
+
+		const writeTool = pi.tools.get("write");
+		await writeTool.execute("k1", { path: "todo://new:self/key", content: "更新 direct.txt 为 after。" }, undefined, undefined, rootCtx);
+		await writeTool.execute("v1", { path: "todo://new:self/value", content: "direct.txt 内容为 after" }, undefined, undefined, rootCtx);
+
+		// Steward executes the Todo directly using repository write tool without spawning a Worker.
+		const repoWrite = await writeTool.execute("rw1", { path: targetFile, content: "after\n" }, undefined, undefined, rootCtx);
+		expect(repoWrite.isError).toBeUndefined();
+		expect(readFileSync(targetFile, "utf8")).toBe("after\n");
+
+		// Before marking /status = done, T-001 stays pending and F-001 stays covered (not done).
+		const pendingSnap = wired.engine.station.snapshot();
+		expect(pendingSnap.workers).toHaveLength(0);
+		expect(pendingSnap.todos[0].status).toBe("pending");
+		expect(pendingSnap.facts[0].status).toBe("covered");
+		expect(pendingSnap.active).toBe(true);
+
+		// Ending turn without marking T-001 done in unattended mode nudges Steward with the ready Todo.
+		await pi.emit("agent_end", { messages: [] }, rootCtx);
+		await Bun.sleep(20);
+		expect(pi.wakeMessages).toHaveLength(1);
+		expect(pi.wakeMessages[0].prompt).toContain("[Todo Nudge]");
+		expect(pi.wakeMessages[0].prompt).toContain("T-001");
+
+		// Steward explicitly writes todo://T-001/status = done -> F-001 settles to done!
+		await pi.emit("before_agent_start", { prompt: pi.wakeMessages[0].prompt, systemPrompt: [] }, rootCtx);
+		const doneOut = await writeTool.execute("done1", { path: "todo://T-001/status", content: "done" }, undefined, undefined, rootCtx);
+		expect(doneOut.isError).toBeUndefined();
+		const settledSnap = wired.engine.station.snapshot();
+		expect(settledSnap.todos[0].status).toBe("done");
+		expect(settledSnap.facts[0].status).toBe("done");
+		expect(settledSnap.active).toBe(false);
 
 		await pi.emit("session_shutdown", {}, rootCtx);
 	});

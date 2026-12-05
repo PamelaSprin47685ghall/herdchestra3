@@ -40,12 +40,10 @@ export function isTodoPath(value) {
 export function documentDescription(role, name) {
 	if (!FILE_TOOLS.has(name)) return undefined;
 	if (name === "read") {
-		return role === "steward"
-			? "Steward reads only known todo:// paths (listing forbidden)."
-			: "Read repository files or known todo:// paths.";
+		return "Read repository files or known todo:// paths.";
 	}
 	if (role === "steward") {
-		return "Steward writes/edits only concrete todo:// field paths (/key, /value, /depend, /status, /note).";
+		return "Write/edit repository files or concrete todo:// fields (/key, /value, /depend, /status, /note).";
 	}
 	return "Write/edit repository files; on todo:// write todo://new:<slug>/{key,value,depend,note} or T-xxx/note.";
 }
@@ -68,15 +66,9 @@ export function pathTargets(name, params, mode) {
 	return paths;
 }
 
-export function documentDenial({ role }, name, params, mode, nativePaths = []) {
+export function documentDenial(_identity, name, params, mode, nativePaths = []) {
 	if (!FILE_TOOLS.has(name)) return undefined;
 	const paths = [...pathTargets(name, params, mode), ...nativePaths.map(unwrapPath)];
-	if (role === "steward") {
-		if (paths.length === 0 || paths.some((target) => !isTodoPath(target))) {
-			return "Steward reads and writes only todo:// paths.";
-		}
-		return undefined;
-	}
 	// Do not allow mixing todo:// virtual paths and physical repository paths in one multi-file edit.
 	const hasTodo = paths.some(isTodoPath);
 	const hasRepo = paths.some((target) => !isTodoPath(target));

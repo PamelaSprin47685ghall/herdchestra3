@@ -74,6 +74,18 @@ function fallbackSessionDir(cwd) {
 	return path.join(os.tmpdir(), "herdchestra3-sessions", `${process.pid}-${digest}`);
 }
 
+function awaitPriorRun(priorRun, signal) {
+	if (!priorRun || signal?.aborted) return Promise.resolve();
+	return new Promise((resolve) => {
+		const done = () => {
+			signal?.removeEventListener("abort", done);
+			resolve();
+		};
+		signal?.addEventListener("abort", done, { once: true });
+		priorRun.then(done, done);
+	});
+}
+
 export function createTaskRunner({
 	pi,
 	registry,
@@ -87,6 +99,7 @@ export function createTaskRunner({
 	onUsage = null,
 }) {
 	let launchSeq = 0;
+	const activeRunsByAgent = new Map();
 
 	async function run(spec, { cwd: boundCwd = null, engine = null } = {}) {
 		const capturedCwd = getBoardCwd?.(boundCwd) ?? null;
@@ -249,6 +262,12 @@ export function createTaskRunner({
 			},
 		};
 		registry.bindAgent(agentId, binding);
+		const previousRun = activeRunsByAgent.get(agentId) ?? null;
+		let releaseRunBarrier;
+		const currentRunDone = new Promise((resolve) => {
+			releaseRunBarrier = resolve;
+		});
+		activeRunsByAgent.set(agentId, currentRunDone);
 
 		spec.onLog?.({
 			type: "stage_start",
@@ -260,6 +279,10 @@ export function createTaskRunner({
 		const index = launchSeq++;
 
 		try {
+			if (previousRun) {
+				await awaitPriorRun(previousRun, runController.signal);
+				runController.signal.throwIfAborted();
+			}
 			const parentModel = rootCtx?.model ? modelIdentity(rootCtx.model) : undefined;
 			const defaultModel = typeof getDefaultModel === "function" ? getDefaultModel() : getDefaultModel;
 			const resolvedModel = resolveSpawnModel({ specModel: spec.model, defaultModel, parentModel });
@@ -490,23 +513,34 @@ export function createTaskRunner({
 			};
 		} finally {
 			registry.unbindAgent(agentId, binding);
-			if (stopped && nativeStarted) {
-				const prior = nativeRefAtAbort ?? (!registry.bindingOf?.(agentId) ? ompRegistry?.get(agentId) : undefined);
-				await abortPromise;
-				if (prior && prior.sessionFile === sessionFile) {
-					try {
-						if (lifecycle) await lifecycle.release(agentId, prior);
-						else {
-							await prior.session?.dispose?.();
-							ompRegistry.unregister(agentId, prior);
+			try {
+				if (stopped && nativeStarted) {
+					await abortPromise;
+					// Only release/dispose the native session if no newer run (e.g. todo_resurrect)
+					// has claimed ownership of this agentId.
+					if (!registry.bindingOf?.(agentId)) {
+						const prior = nativeRefAtAbort ?? ompRegistry?.get(agentId);
+						if (prior && prior.sessionFile === sessionFile) {
+							try {
+								if (lifecycle) await lifecycle.release(agentId, prior);
+								else {
+									await prior.session?.dispose?.();
+									ompRegistry.unregister(agentId, prior);
+								}
+							} catch (error) {
+								reportAbort(error);
+							}
 						}
-					} catch (error) {
-						reportAbort(error);
 					}
 				}
-			}
-			if (spec.signal) {
-				spec.signal.removeEventListener("abort", onExternalAbort);
+			} finally {
+				if (activeRunsByAgent.get(agentId) === currentRunDone) {
+					activeRunsByAgent.delete(agentId);
+				}
+				releaseRunBarrier();
+				if (spec.signal) {
+					spec.signal.removeEventListener("abort", onExternalAbort);
+				}
 			}
 		}
 	}

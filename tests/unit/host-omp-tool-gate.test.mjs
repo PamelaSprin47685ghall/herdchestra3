@@ -49,9 +49,10 @@ function start(role, { live = true, preserveTools = role === "worker" } = {}) {
 }
 
 const workerTools = ["bash", "eval", "read", "edit", "write", "todo_side", "mcp__docs_lookup"];
+const stewardTools = ["bash", "eval", "read", "edit", "write", "goal", "todo_dispatch", "mcp__docs_lookup"];
 for (const [role, allowed, forbidden] of [
 	["worker", workerTools, ["todo", "goal", "task", "todo_dispatch"]],
-	["steward", ["read", "edit", "write", "todo_dispatch"], ["todo", "goal", "bash", "eval", "task", "todo_side", "mcp__docs_lookup"]],
+	["steward", stewardTools, ["todo", "task", "todo_side"]],
 ]) {
 	test(`${role} enforces its tool surface, including MCP`, async () => {
 		const { handlers, ctx, pi, extensionSelections, sessionSelections } = start(role);
@@ -64,21 +65,94 @@ for (const [role, allowed, forbidden] of [
 				block: true,
 			});
 		}
-		if (role === "worker") {
-			expect(await handlers.get("tool_call")({ toolName: "mcp__docs_lookup", input: {} }, ctx)).toBeUndefined();
+		expect(await handlers.get("tool_call")({ toolName: "mcp__docs_lookup", input: {} }, ctx)).toBeUndefined();
+		if (role === "steward") {
+			expect(await handlers.get("tool_call")({ toolName: "goal", input: { op: "complete" } }, ctx)).toBeUndefined();
+			expect(await handlers.get("tool_call")({ toolName: "bash", input: { command: "echo ok" } }, ctx)).toBeUndefined();
+			expect(await handlers.get("tool_call")({ toolName: "read", input: { path: "README.md" } }, ctx)).toBeUndefined();
 		}
 	});
 }
 
-test("late MCP discovery stays out of Steward's tool selection", async () => {
+test("late MCP discovery enters Steward's tool selection and is callable", async () => {
 	const { handlers, ctx, pi, infos } = start("steward");
 	await handlers.get("session_start")({}, ctx);
 	const name = "mcp__docs_summarize";
 	infos.push({ name, sourceInfo: { source: "mcp" } });
 	pi.getActiveTools().push(name);
 	await handlers.get("before_agent_start")({}, ctx);
-	expect(pi.getActiveTools()).not.toContain(name);
-	expect(await handlers.get("tool_call")({ toolName: name, input: {} }, ctx)).toMatchObject({ block: true });
+	expect(pi.getActiveTools()).toContain(name);
+	expect(await handlers.get("tool_call")({ toolName: name, input: {} }, ctx)).toBeUndefined();
+});
+
+test("Steward preserves host-activated goal tool across Worker runs while Worker stays blocked", async () => {
+	const handlers = new Map();
+	const infos = [...inventory];
+	const stewardManager = {};
+	const workerManager = {};
+	let stewardActive = infos.map(({ name }) => name).filter((name) => name !== "goal");
+	let workerActive = infos.map(({ name }) => name);
+	class AgentSession {
+		constructor(sessionManager, getActive, setActive) {
+			this.sessionManager = sessionManager;
+			this.getEnabledToolNames = getActive;
+			this.setActiveToolsByName = async (names) => setActive(names);
+		}
+		getAllToolInfos() {
+			return infos;
+		}
+	}
+	const stewardSession = new AgentSession(
+		stewardManager,
+		() => stewardActive,
+		(names) => {
+			stewardActive = names;
+		},
+	);
+	const workerSession = new AgentSession(
+		workerManager,
+		() => workerActive,
+		(names) => {
+			workerActive = names;
+		},
+	);
+	const pi = {
+		on: (event, handler) => handlers.set(event, handler),
+		getAllTools: () => infos,
+		getActiveTools: () => stewardActive,
+		async setActiveTools(names) {
+			stewardActive = names;
+		},
+	};
+	const stewardCtx = { sessionManager: stewardManager, session: stewardSession, cwd: "/tmp" };
+	const workerCtx = { sessionManager: workerManager, session: workerSession, cwd: "/tmp", agent: { id: "W-001" } };
+	installToolGate({
+		pi,
+		roleOf: (ctx) =>
+			ctx === workerCtx
+				? { role: "worker", preserveTools: true, epoch: 1, workerId: "W-001" }
+				: { role: "steward", preserveTools: false, epoch: 1, workerId: null },
+		writeQueue: { serializeWrite: (_n, _a, _c, run) => run() },
+		protocolFor: () => ({}),
+		loadOmp: async () => ({ AgentSession }),
+	});
+
+	// Non-goal session: hidden `goal` tool is not forced active.
+	await handlers.get("session_start")({}, stewardCtx);
+	expect(stewardActive).not.toContain("goal");
+
+	// Host activates `/goal`, then a Worker runs before Steward's next turn.
+	stewardActive = [...stewardActive, "goal"];
+	await handlers.get("session_start")({}, workerCtx);
+	expect(workerActive).not.toContain("goal");
+	expect(await handlers.get("tool_call")({ toolName: "goal", input: { op: "complete" } }, workerCtx)).toMatchObject({
+		block: true,
+	});
+
+	// Returning to Steward must retain host-activated `goal` and allow invoking it.
+	await handlers.get("before_agent_start")({}, stewardCtx);
+	expect(stewardActive).toContain("goal");
+	expect(await handlers.get("tool_call")({ toolName: "goal", input: { op: "complete" } }, stewardCtx)).toBeUndefined();
 });
 
 test("worker tool selection falls back to extension API without a live session", async () => {

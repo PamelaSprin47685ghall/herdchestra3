@@ -69,6 +69,7 @@ export function installToolGate({
 	let nativeInspector;
 	let lastSelection;
 	let lastActive = [];
+	let workerMutatedExtensionActive = false;
 	let diagnosed = false;
 
 	function wrap(live, ctx, session, role) {
@@ -165,7 +166,7 @@ export function installToolGate({
 		const reason = documentDenial(identity, "edit", params, mode, paths);
 		if (reason) return documentError(reason);
 		const operands = new Set(todoTargets("edit", params, mode));
-		if ((identity.role !== "worker" && !paths.length) || paths.some((p) => isTodoPath(p) && !operands.has(p))) {
+		if (paths.some((p) => isTodoPath(p) && !operands.has(p))) {
 			return documentError("Native edit paths could not be translated; use explicit todo:// paths.");
 		}
 		return run();
@@ -201,7 +202,7 @@ export function installToolGate({
 					if (originals.has(tool)) instrumented.add(name);
 				}
 			}
-			const active = pi.getActiveTools?.();
+			const active = sessionActive ?? pi.getActiveTools?.();
 			const selectionDriftedNow = selectionDrifted(active, role, lastActive);
 			const selection = next.join("\0");
 			if (changed || selection !== lastSelection || selectionDriftedNow) {
@@ -209,6 +210,8 @@ export function installToolGate({
 					await session.setActiveToolsByName(next);
 				} else {
 					await pi.setActiveTools(next);
+					if (role === "worker") workerMutatedExtensionActive = true;
+					else workerMutatedExtensionActive = false;
 				}
 				lastSelection = selection;
 				lastActive = pi.getActiveTools?.() ?? [];
@@ -263,5 +266,6 @@ export function installToolGate({
 		wrapped.clear();
 		lastSelection = undefined;
 		lastActive = [];
+		workerMutatedExtensionActive = false;
 	});
 }

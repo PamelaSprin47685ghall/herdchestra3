@@ -136,8 +136,17 @@ export function claimWakeSignals(state, wakeEpoch, deliveredSet, { nudge = false
 			? nextAssumptions.filter((a) => !a.ack).map(cloneAssumption)
 			: [];
 	const allAssumptions = assumptions.length > 0 ? assumptions : unackedForNudge;
+	const readyForNudge =
+		nudge &&
+		frontierIds.length === 0 &&
+		uncovered.length === 0 &&
+		allAssumptions.length === 0 &&
+		!hasActiveWorkers(state)
+			? computeReadyFrontier(state)
+			: [];
+	const allFrontierIds = frontierIds.length > 0 ? frontierIds : readyForNudge;
 
-	if (allAssumptions.length === 0 && frontierIds.length === 0 && uncovered.length === 0) {
+	if (allAssumptions.length === 0 && allFrontierIds.length === 0 && uncovered.length === 0) {
 		return {
 			ok: false,
 			assumptions: [],
@@ -155,7 +164,7 @@ export function claimWakeSignals(state, wakeEpoch, deliveredSet, { nudge = false
 		ok: true,
 		assumptions: allAssumptions,
 		assumptionIds,
-		frontierIds,
+		frontierIds: allFrontierIds,
 		uncovered,
 		nextState: {
 			...state,
@@ -244,12 +253,12 @@ export function reconcileStewardEnd(state, deliveredSet, { askedUser = false, ab
 
 	const uncovered = uncoveredFactsOf(state);
 	const needsCoverageNudge = uncovered.length > 0 && idleSteward.wakeNudgeStreak < state.limits.maxNudges;
-	const needsUnattendedAckNudge =
+	const needsUnattendedNudge =
 		!interactive &&
-		hasUnackedAssumptions(state) &&
+		(hasUnackedAssumptions(state) || (!hasActiveWorkers(state) && computeReadyFrontier(state).length > 0)) &&
 		idleSteward.wakeNudgeStreak < state.limits.maxNudges;
 
-	if (needsCoverageNudge || needsUnattendedAckNudge) {
+	if (needsCoverageNudge || needsUnattendedNudge) {
 		const wakeEpoch = idleSteward.wakeEpoch + 1;
 		return {
 			wake: true,

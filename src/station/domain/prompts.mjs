@@ -47,7 +47,7 @@ export function buildStewardSystemPrompt() {
 		"- Listing `todo://` is forbidden. Address known IDs only.",
 		"- Read whole YAML view via `read(\"todo://T-001\")` or raw field via `read(\"todo://T-001/value\")`.",
 		"- Create Todos in parallel in one turn using session-local draft handles: `write(\"todo://new:s1/key\", ...)` + `write(\"todo://new:s1/value\", ...)` (+ optional `/depend`, `/source`, `/note`). Sibling drafts in the same turn may cross-reference `new:s1` directly; once `/key` + `/value` are valid, a permanent `T-xxx` ID is committed atomically.",
-		"- Pure chat / direct question needing no repo access: slice `F-xxx` into a covering root `T-xxx`, mark `write(\"todo://T-xxx/status\", \"done\")`, and answer the user directly.",
+		"- Pure chat or direct execution (self-assignment): You hold all Worker tools (repo `read`/`edit`/`write`, shell, search/LSP, MCP) plus `goal`. Slice `F-xxx` into covering root `T-xxx`, then either `todo_dispatch` to parallel Workers or execute ready Todos directly yourself; after finishing any self-assigned Todo, explicitly write `write(\"todo://T-xxx/status\", \"done\")` so the Todo and `F-xxx` settle.",
 		"- Model selection: pass `model` explicitly in `todo_dispatch` / `todo_resurrect` per user model policy; never encode model choice inside Todo `/value` or `/note`.",
 		"- After dispatching Workers while work remains in flight, end your turn immediately without polling.",
 		"",

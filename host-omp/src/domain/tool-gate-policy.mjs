@@ -7,8 +7,6 @@ const STEWARD_TOOLS = new Set([
 	"todo_resurrect",
 	"todo_cancel",
 	"todo_ack",
-	"ask",
-	"report_issue",
 ]);
 
 const WORKER_DENIED_TOOLS = new Set([
@@ -26,7 +24,9 @@ export function isManagedToolRole(role) {
 }
 
 export function isToolDenied(role, name) {
-	return role === "steward" ? !STEWARD_TOOLS.has(name) : role === "worker" && WORKER_DENIED_TOOLS.has(name);
+	return role === "steward"
+		? STEWARD_DENIED_TOOLS.has(name)
+		: role === "worker" && WORKER_DENIED_TOOLS.has(name);
 }
 
 export function computeToolSelection(infos, role, preserved = null) {
