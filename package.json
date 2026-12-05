@@ -1,6 +1,6 @@
 {
 	"name": "herdchestra3",
-	"version": "4.1.0",
+	"version": "4.2.0",
 	"description": "Herdchestra 3: zero-paraphrase F/T/A/W orchestrator over the shared todo:// whiteboard (Ticket Station Method)",
 	"type": "module",
 	"license": "SEE LICENSE IN LICENSE",

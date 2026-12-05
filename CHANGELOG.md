@@ -1,5 +1,10 @@
 # Changelog
 
+## 4.2.0 - 2026-12-05
+
+- **Worker-only MCP tools**: Workers inherit configured MCP tools from OMP. Steward retains `todo://` access and coordination tools, but cannot call external MCP tools.
+- **Less repeated context for Steward and Workers**: dispatch confirmations omit the closure already sent to the Worker; coverage nudges point to uncovered excerpts and the original Fact. When Chinese is enabled, resumed Workers receive the same turn-start reminder as new Workers.
+
 ## 4.1.0 - 2026-12-05
 
 - **Standard OMP task completion for Workers**: remove Worker `goal` mode (`goalRuntime`, `armGoal` prompt duplication, infinite goal continuation nudges, and `TODO_TERMINAL` forced aborts), blacklist `goal` for Workers alongside `todo`, and preserve real subprocess startup/exit errors instead of masking them.
