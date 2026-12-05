@@ -104,7 +104,13 @@ describe("P1: Fact verbatim character coverage & automatic completion", () => {
 					expect(snapCovered.facts[0].covered).toBe(true);
 					expect(snapCovered.facts[0].status).toBe("covered");
 
-					// Mark all Todos done -> Fact automatically becomes done!
+					// Explicitly self-dispatch all Todos, then mark them done -> Fact automatically becomes done!
+					expect(
+						h.station.executeDispatch({
+							todos: snapCovered.todos.map((t) => t.id),
+							model: "self",
+						}).ok,
+					).toBe(true);
 					for (const t of snapCovered.todos) {
 						expect(h.station.writeUri(`todo://${t.id}/status`, "done", { role: "steward" }).ok).toBe(true);
 					}

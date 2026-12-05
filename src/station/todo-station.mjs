@@ -722,6 +722,7 @@ export class TodoStation {
 				entityId,
 				committed: [],
 				newlyReady: [],
+				completedSelfWorkers: [],
 				text: `Unchanged todo://${entityId}/${field}`,
 			});
 		}
@@ -729,10 +730,11 @@ export class TodoStation {
 			entityId,
 			uri: `todo://${entityId}/${field}`,
 			committed: [],
+			completedSelfWorkers: res.completedSelfWorkers ?? [],
 		});
 	}
 
-	#finalizeUriMutation(nextState, caller, { entityId = null, uri, committed = [] }) {
+	#finalizeUriMutation(nextState, caller, { entityId = null, uri, committed = [], completedSelfWorkers = [] }) {
 		const undelivered = computeUndeliveredFrontier(nextState, this.#frontierDelivered);
 		let finalState = nextState;
 		let wake = null;
@@ -774,6 +776,7 @@ export class TodoStation {
 			entityId: entityId ?? committed[0]?.todo.id ?? null,
 			committed,
 			newlyReady: caller.role === "steward" ? undelivered : [],
+			completedSelfWorkers,
 			text: renderYamlView(summaryObj),
 		});
 	}
@@ -945,11 +948,13 @@ export class TodoStation {
 	// Tool Commands (Steward / Worker)
 	// =========================================================================
 
-	executeDispatch(params) {
+	executeDispatch(params, options = {}) {
 		const now = this.#now();
 		const res = dispatchWorker(this.#state, {
 			todos: params?.todos,
 			model: params?.model ?? null,
+			self: params?.self ?? false,
+			toolCallId: options?.toolCallId ?? params?.toolCallId ?? null,
 			ownerId: this.#ownerId,
 			now,
 		});
@@ -962,13 +967,16 @@ export class TodoStation {
 			publish: true,
 			workerSpecs,
 		});
+		const dispatched = res.worker.self
+			? [res.worker.id, ...workerSpecs.map((s) => s.workerId)]
+			: workerSpecs.map((s) => s.workerId);
 		return ok({
 			worker: res.worker,
-			dispatched: workerSpecs.map((s) => s.workerId),
+			dispatched,
 		});
 	}
 
-	executeResurrect(params) {
+	executeResurrect(params, options = {}) {
 		const id = trimOrNull(params?.id);
 		const parsed = parseEntityId(id, "W");
 		const workerId = parsed?.id ?? id;
@@ -988,6 +996,8 @@ export class TodoStation {
 			id: workerId,
 			todos: params?.todos,
 			model: params?.model,
+			self: params?.self,
+			toolCallId: options?.toolCallId ?? params?.toolCallId ?? null,
 			hasSlot: Boolean(slot),
 			now,
 		});
@@ -1008,10 +1018,14 @@ export class TodoStation {
 			workerSpecs,
 			aborts,
 		});
+		const latestWorker = cloneWorker(this.#state.workers.find((w) => w.id === res.worker.id));
+		const dispatched = latestWorker.self
+			? [latestWorker.id, ...workerSpecs.map((s) => s.workerId)]
+			: workerSpecs.map((s) => s.workerId);
 		return ok({
-			worker: cloneWorker(this.#state.workers.find((w) => w.id === res.worker.id)),
+			worker: latestWorker,
 			unchanged: res.unchanged,
-			dispatched: workerSpecs.map((s) => s.workerId),
+			dispatched,
 		});
 	}
 

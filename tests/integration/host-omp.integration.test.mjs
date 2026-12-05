@@ -329,9 +329,10 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		const readTool = pi.tools.get("read");
 		const writeTool = pi.tools.get("write");
 		const editTool = pi.tools.get("edit");
-		const repoRead = await readTool.execute("r0", { path: path.join(cwd, "target.txt") }, undefined, undefined, rootCtx);
-		expect(repoRead.isError).toBeUndefined();
-		expect(repoRead.content[0].text).toBe("v1\n");
+		// Before explicit self-dispatch, Steward cannot read repository files directly; only todo:// is open.
+		const undispatchedRepoRead = await readTool.execute("r0", { path: path.join(cwd, "target.txt") }, undefined, undefined, rootCtx);
+		expect(undispatchedRepoRead.isError).toBe(true);
+		expect(undispatchedRepoRead.details).toEqual({ code: "DISPATCH_REQUIRED" });
 		expect((await readTool.execute("r1", { path: "todo://" }, undefined, undefined, rootCtx)).isError).toBe(true);
 
 		// User submits two-sentence request -> F-001
@@ -413,10 +414,23 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		expect(wakeText).toContain("T-003");
 		expect(wakeText).toContain("Updated target.txt to v2");
 
-		// Steward verifies and marks T-001, T-002, T-003 done -> A-001 auto-acks and F-001 auto-transitions to `done`!
+		// Steward verifies and marks T-001 done -> T-002 enters Ready Frontier;
+		// marking undispatched T-002 done directly is forbidden until explicitly self-dispatched!
 		await pi.emit("before_agent_start", { prompt: wakeText, systemPrompt: [] }, rootCtx);
 		const done1 = await writeTool.execute("s1", { path: "todo://T-001/status", content: "done" }, undefined, undefined, rootCtx);
 		expect(done1.details.newlyReady).toContain("T-002");
+		const prematureDone2 = await writeTool.execute("s2-denied", { path: "todo://T-002/status", content: "done" }, undefined, undefined, rootCtx);
+		expect(prematureDone2.isError).toBe(true);
+		expect(prematureDone2.details).toEqual({ code: "DISPATCH_REQUIRED" });
+
+		const selfDisp = await pi.tools.get("todo_dispatch").execute(
+			"d-self",
+			{ todos: ["T-002", "T-003"], model: "self" },
+			undefined,
+			undefined,
+			rootCtx,
+		);
+		expect(selfDisp.isError).toBeUndefined();
 		await writeTool.execute("s2", { path: "todo://T-002/status", content: "done" }, undefined, undefined, rootCtx);
 		await writeTool.execute("s3", { path: "todo://T-003/status", content: "done" }, undefined, undefined, rootCtx);
 
@@ -442,13 +456,32 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		await pi.emit("session_shutdown", {}, rootCtx);
 	});
 
-	test("allows Steward to self-assign and execute ready Todos directly with Worker tools while still requiring explicit status = done", async () => {
+	test("enforces explicit Steward self-dispatch (`model: 'self'`) and persistently shakes tool results from dispatch to done", async () => {
 		const cwd = makeTempDir();
 		const targetFile = path.join(cwd, "direct.txt");
 		writeFileSync(targetFile, "before\n", "utf8");
 
 		const pi = createFakePi();
 		const journal = createJournalManager(cwd);
+		let rewriteCalls = 0;
+		const estimateSym = Symbol("omp.messageEstimateVersion");
+		const agentMessages = [];
+		journal.manager.rewriteEntries = async () => {
+			rewriteCalls += 1;
+		};
+		const pushToolResult = (toolCallId, toolName, text) => {
+			const msg = {
+				role: "toolResult",
+				toolCallId,
+				toolName,
+				content: [{ type: "text", text }],
+				[estimateSym]: 1,
+			};
+			agentMessages.push(msg);
+			journal.allEntries.push({ type: "message", id: `entry-${toolCallId}`, message: msg });
+			return msg;
+		};
+
 		const wired = wireExtension(pi, {}, {
 			cwd,
 			coalesceWakeMs: 5,
@@ -458,52 +491,120 @@ describe("Herdchestra 3 v4.0.0 end-to-end integration", () => {
 		const rootCtx = {
 			cwd,
 			hasUI: false,
+			agent: { state: { messages: agentMessages } },
 			sessionManager: journal.manager,
 			native(name, params) {
 				if (name === "read") return { content: [{ type: "text", text: readFileSync(params.path, "utf8") }] };
 				if (name === "write") {
 					writeFileSync(params.path, params.content, "utf8");
-					return { content: [{ type: "text", text: "wrote" }] };
+					return { content: [{ type: "text", text: `wrote ${params.path} (${params.content.length} bytes)` }] };
 				}
 				return { content: [{ type: "text", text: "ok" }] };
 			},
 		};
 
 		await pi.emit("session_start", {}, rootCtx);
+		// Pre-dispatch tool result must NEVER be shaken when the later self-dispatched Todo finishes.
+		const preDispatchMsg = pushToolResult("call-pre", "read", "pre-dispatch context that must remain untouched");
+
 		const inputDelta = await pi.emit("input", { type: "input", text: "更新 direct.txt 为 after。", source: "rpc" }, rootCtx);
 		await pi.emit("before_agent_start", { prompt: inputDelta.text, systemPrompt: [] }, rootCtx);
 
+		const readTool = pi.tools.get("read");
 		const writeTool = pi.tools.get("write");
+		const dispatchTool = pi.tools.get("todo_dispatch");
 		await writeTool.execute("k1", { path: "todo://new:self/key", content: "更新 direct.txt 为 after。" }, undefined, undefined, rootCtx);
 		await writeTool.execute("v1", { path: "todo://new:self/value", content: "direct.txt 内容为 after" }, undefined, undefined, rootCtx);
 
-		// Steward executes the Todo directly using repository write tool without spawning a Worker.
-		const repoWrite = await writeTool.execute("rw1", { path: targetFile, content: "after\n" }, undefined, undefined, rootCtx);
+		// Skipping todo_dispatch is strictly forbidden: repo write and marking /status = done both fail with DISPATCH_REQUIRED.
+		const blockedRepoWrite = await writeTool.execute("rw-denied", { path: targetFile, content: "after\n" }, undefined, undefined, rootCtx);
+		expect(blockedRepoWrite.isError).toBe(true);
+		expect(blockedRepoWrite.details).toEqual({ code: "DISPATCH_REQUIRED" });
+		expect(readFileSync(targetFile, "utf8")).toBe("before\n");
+
+		const blockedDone = await writeTool.execute("done-denied", { path: "todo://T-001/status", content: "done" }, undefined, undefined, rootCtx);
+		expect(blockedDone.isError).toBe(true);
+		expect(blockedDone.details).toEqual({ code: "DISPATCH_REQUIRED" });
+
+		// Steward explicitly self-dispatches T-001 via `todo_dispatch({ todos: ["T-001"], model: "self" })`.
+		const selfDisp = await dispatchTool.execute("call-self-dispatch", { todos: ["T-001"], model: "self" }, undefined, undefined, rootCtx);
+		expect(selfDisp.isError).toBeUndefined();
+		const dispatchMsg = pushToolResult("call-self-dispatch", "todo_dispatch", selfDisp.content[0].text);
+
+		// Now Steward can execute repository tools; record their toolResult messages in session & journal.
+		const repoRead = await readTool.execute("call-repo-read", { path: targetFile }, undefined, undefined, rootCtx);
+		expect(repoRead.isError).toBeUndefined();
+		const readMsg = pushToolResult("call-repo-read", "read", repoRead.content[0].text.repeat(20));
+
+		const repoWrite = await writeTool.execute("call-repo-write", { path: targetFile, content: "after\n" }, undefined, undefined, rootCtx);
 		expect(repoWrite.isError).toBeUndefined();
 		expect(readFileSync(targetFile, "utf8")).toBe("after\n");
+		const writeMsg = pushToolResult("call-repo-write", "write", repoWrite.content[0].text.repeat(10));
 
-		// Before marking /status = done, T-001 stays pending and F-001 stays covered (not done).
+		// Before marking /status = done, T-001 stays pending in self-worker W-001 and F-001 stays covered (not done).
 		const pendingSnap = wired.engine.station.snapshot();
-		expect(pendingSnap.workers).toHaveLength(0);
+		expect(pendingSnap.workers).toHaveLength(1);
+		expect(pendingSnap.workers[0]).toMatchObject({
+			id: "W-001",
+			status: "running",
+			self: true,
+			model: "self",
+			dispatchToolCallId: "call-self-dispatch",
+		});
 		expect(pendingSnap.todos[0].status).toBe("pending");
+		expect(pendingSnap.todos[0].inWorkerId).toBe("W-001");
 		expect(pendingSnap.facts[0].status).toBe("covered");
 		expect(pendingSnap.active).toBe(true);
 
-		// Ending turn without marking T-001 done in unattended mode nudges Steward with the ready Todo.
+		// Attempting to complete `/goal` while T-001 is still pending is rejected with remaining work details.
+		const blockedGoalCall = await pi.emit("tool_call", { toolName: "goal", input: { op: "complete" } }, rootCtx);
+		expect(blockedGoalCall).toMatchObject({ block: true });
+		expect(blockedGoalCall.reason).toContain("T-001 [in worker W-001]: direct.txt 内容为 after");
+		const goalTool = pi.tools.get("goal");
+		const blockedGoalExec = await goalTool.execute("g-pending", { op: "complete" }, undefined, undefined, rootCtx);
+		expect(blockedGoalExec.isError).toBe(true);
+		expect(blockedGoalExec.content[0].text).toContain("T-001 [in worker W-001]: direct.txt 内容为 after");
+
+		// Ending turn without marking T-001 done in unattended mode nudges Steward with the self-dispatched Todo.
 		await pi.emit("agent_end", { messages: [] }, rootCtx);
 		await Bun.sleep(20);
 		expect(pi.wakeMessages).toHaveLength(1);
 		expect(pi.wakeMessages[0].prompt).toContain("[Todo Nudge]");
 		expect(pi.wakeMessages[0].prompt).toContain("T-001");
 
-		// Steward explicitly writes todo://T-001/status = done -> F-001 settles to done!
+		// Steward explicitly writes todo://T-001/status = done -> W-001 completes, F-001 settles to done,
+		// and all intermediate tool results between `call-self-dispatch` and `done1` are shaken in-place & rewritten to journal!
 		await pi.emit("before_agent_start", { prompt: pi.wakeMessages[0].prompt, systemPrompt: [] }, rootCtx);
 		const doneOut = await writeTool.execute("done1", { path: "todo://T-001/status", content: "done" }, undefined, undefined, rootCtx);
 		expect(doneOut.isError).toBeUndefined();
+		expect(doneOut.details.shaken).toMatchObject({
+			shakenCount: 2,
+			shakenToolCallIds: ["call-repo-read", "call-repo-write"],
+		});
+		expect(rewriteCalls).toBe(1);
+
+		// Verify in-place mutation and consistency across agent.state.messages and sessionManager branch entries:
+		expect(preDispatchMsg.content[0].text).toBe("pre-dispatch context that must remain untouched");
+		expect(preDispatchMsg.prunedAt).toBeUndefined();
+		expect(dispatchMsg.content[0].text).toContain("worker: W-001");
+		expect(dispatchMsg.prunedAt).toBeUndefined();
+		expect(readMsg.content[0].text).toMatch(/^\[shaken ~\d+ tokens \(W-001: T-001 done\)\]$/);
+		expect(typeof readMsg.prunedAt).toBe("number");
+		expect(readMsg[estimateSym]).toBe(2);
+		expect(writeMsg.content[0].text).toMatch(/^\[shaken ~\d+ tokens \(W-001: T-001 done\)\]$/);
+		expect(typeof writeMsg.prunedAt).toBe("number");
+		expect(writeMsg[estimateSym]).toBe(2);
+
 		const settledSnap = wired.engine.station.snapshot();
 		expect(settledSnap.todos[0].status).toBe("done");
+		expect(settledSnap.workers[0].status).toBe("completed");
 		expect(settledSnap.facts[0].status).toBe("done");
 		expect(settledSnap.active).toBe(false);
+
+		// Once all cards are settled, completing `/goal` is allowed.
+		expect(await pi.emit("tool_call", { toolName: "goal", input: { op: "complete" } }, rootCtx)).toBeUndefined();
+		const allowedGoalExec = await goalTool.execute("g-done", { op: "complete" }, undefined, undefined, rootCtx);
+		expect(allowedGoalExec.isError).toBeUndefined();
 
 		await pi.emit("session_shutdown", {}, rootCtx);
 	});

@@ -7,7 +7,7 @@
 //      or leaves unacknowledged Assumptions / ready Todos in unattended mode.
 
 import { computeFactCoverage } from "./fact-coverage.mjs";
-import { cloneAssumption } from "./primitives.mjs";
+import { cloneAssumption, isSelfWorker } from "./primitives.mjs";
 import { computeReadyFrontier } from "./todo-dag.mjs";
 
 export const STEWARD_STATES = Object.freeze(["IDLE", "WAKING", "ACTIVE"]);
@@ -23,6 +23,22 @@ export function uncoveredFactsOf(state) {
 
 export function hasActiveWorkers(state) {
 	return state.workers.some((w) => w.status === "queued" || w.status === "running");
+}
+
+export function hasActiveSubagentWorkers(state) {
+	return state.workers.some((w) => !isSelfWorker(w) && (w.status === "queued" || w.status === "running"));
+}
+
+function pendingSelfDispatchedTodoIds(state) {
+	const pendingSet = new Set(state.todos.filter((t) => t.status === "pending").map((t) => t.id));
+	const ids = [];
+	for (const w of state.workers) {
+		if (!isSelfWorker(w) || (w.status !== "running" && w.status !== "queued")) continue;
+		for (const id of w.todos) {
+			if (pendingSet.has(id) && !ids.includes(id)) ids.push(id);
+		}
+	}
+	return ids;
 }
 
 export function hasPendingTodos(state) {
@@ -57,7 +73,7 @@ export function shouldHoldRun(state, { interactive = false, runningCount = 0 } =
 	if (
 		!interactive &&
 		runningCount === 0 &&
-		!hasActiveWorkers(state) &&
+		!hasActiveSubagentWorkers(state) &&
 		!hasUnpresentedAssumptions(state) &&
 		state.steward.state === "IDLE" &&
 		state.steward.wakeNudgeStreak >= state.limits.maxNudges
@@ -141,8 +157,8 @@ export function claimWakeSignals(state, wakeEpoch, deliveredSet, { nudge = false
 		frontierIds.length === 0 &&
 		uncovered.length === 0 &&
 		allAssumptions.length === 0 &&
-		!hasActiveWorkers(state)
-			? computeReadyFrontier(state)
+		!hasActiveSubagentWorkers(state)
+			? [...new Set([...computeReadyFrontier(state), ...pendingSelfDispatchedTodoIds(state)])]
 			: [];
 	const allFrontierIds = frontierIds.length > 0 ? frontierIds : readyForNudge;
 
@@ -255,7 +271,9 @@ export function reconcileStewardEnd(state, deliveredSet, { askedUser = false, ab
 	const needsCoverageNudge = uncovered.length > 0 && idleSteward.wakeNudgeStreak < state.limits.maxNudges;
 	const needsUnattendedNudge =
 		!interactive &&
-		(hasUnackedAssumptions(state) || (!hasActiveWorkers(state) && computeReadyFrontier(state).length > 0)) &&
+		(hasUnackedAssumptions(state) ||
+			(!hasActiveSubagentWorkers(state) &&
+				(computeReadyFrontier(state).length > 0 || pendingSelfDispatchedTodoIds(state).length > 0))) &&
 		idleSteward.wakeNudgeStreak < state.limits.maxNudges;
 
 	if (needsCoverageNudge || needsUnattendedNudge) {

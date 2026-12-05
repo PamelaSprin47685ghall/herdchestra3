@@ -26,15 +26,15 @@ export function createToolCatalog({ station, host }) {
 				},
 				model: {
 					type: "string",
-					description: "Out-of-band model selector (e.g. provider/model:effort).",
+					description: "Model selector (e.g. provider/model:effort, or 'self' for Steward).",
 				},
 			},
 		},
-		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		execute(toolCallId, params, _signal, _onUpdate, ctx) {
 			const identity = resolveIdentity(host.session.roleOf(ctx));
 			const denied = requireRole(identity, ["steward"], "todo_dispatch");
 			if (denied) return formatResult(denied, () => "");
-			const res = station.executeDispatch(params);
+			const res = station.executeDispatch(params, { toolCallId });
 			return formatResult(res, toolText.dispatch, (out) => ({
 				workerId: out.worker.id,
 				dispatched: out.dispatched,
@@ -69,11 +69,11 @@ export function createToolCatalog({ station, host }) {
 				},
 			},
 		},
-		execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		execute(toolCallId, params, _signal, _onUpdate, ctx) {
 			const identity = resolveIdentity(host.session.roleOf(ctx));
 			const denied = requireRole(identity, ["steward"], "todo_resurrect");
 			if (denied) return formatResult(denied, () => "");
-			const res = station.executeResurrect(params);
+			const res = station.executeResurrect(params, { toolCallId });
 			return formatResult(res, toolText.resurrect, (out) => ({
 				workerId: out.worker.id,
 				dispatched: out.dispatched,

@@ -24,6 +24,8 @@ import {
 	formatId,
 	isNonEmptyString,
 	isPlainObject,
+	isSelfDispatchModel,
+	isSelfWorker,
 	normalizeModel,
 	ok,
 	parseDraftToken,
@@ -402,6 +404,15 @@ export function mutateEntityField(state, { entityId, prefix, field, value, now, 
 		if (!TODO_STATUS_SET.has(status)) {
 			return failure("INVALID_STATUS", `Todo /status must be one of [${TODO_STATUSES.join(", ")}].`);
 		}
+		if (status === "done") {
+			const hasDispatchedWorker = state.workers.some((w) => w.todos.includes(entityId));
+			if (!hasDispatchedWorker) {
+				return failure(
+					"DISPATCH_REQUIRED",
+					`Cannot mark Todo "${entityId}" done before dispatching it. Explicitly call todo_dispatch({ todos: ["${entityId}"], model: "self" }) (or dispatch a Worker) first.`,
+				);
+			}
+		}
 		updated.status = status;
 	} else if (field === "source") {
 		const keyText = Array.isArray(current.key) ? current.key.join(", ") : current.key;
@@ -445,17 +456,22 @@ export function mutateEntityField(state, { entityId, prefix, field, value, now, 
 
 	const nextTodos = state.todos.slice();
 	nextTodos[idx] = updated;
-	const nextAssumptions =
-		field === "status" && (updated.status === "done" || updated.status === "blocked")
-			? ackResolvedAssumptionsForTodos(state.assumptions, nextTodos, entityId)
-			: state.assumptions;
+	const isTerminalStatus = field === "status" && (updated.status === "done" || updated.status === "blocked");
+	const nextAssumptions = isTerminalStatus
+		? ackResolvedAssumptionsForTodos(state.assumptions, nextTodos, entityId)
+		: state.assumptions;
+	const { nextWorkers, completedSelfWorkers } = isTerminalStatus
+		? completeSettledSelfWorkers(state.workers, nextTodos, entityId, now)
+		: { nextWorkers: state.workers, completedSelfWorkers: [] };
 	return ok({
 		changed: true,
 		entity: cloneTodo(updated),
+		completedSelfWorkers,
 		nextState: {
 			...state,
 			revision: state.revision + 1,
 			todos: nextTodos,
+			workers: nextWorkers,
 			assumptions: nextAssumptions,
 			steward: {
 				...state.steward,
@@ -463,6 +479,35 @@ export function mutateEntityField(state, { entityId, prefix, field, value, now, 
 			},
 		},
 	});
+}
+
+function completeSettledSelfWorkers(workers, todos, touchedTodoId, now) {
+	const todoById = new Map(todos.map((t) => [t.id, t]));
+	let nextWorkers = workers;
+	const completedSelfWorkers = [];
+	for (let i = 0; i < workers.length; i += 1) {
+		const w = workers[i];
+		if (!isSelfWorker(w) || (w.status !== "running" && w.status !== "queued")) continue;
+		if (touchedTodoId && !w.todos.includes(touchedTodoId)) continue;
+		const targetTodos = w.todos.filter((id) => id.startsWith("T-"));
+		if (targetTodos.length === 0) continue;
+		const allTerminal = targetTodos.every((id) => {
+			const s = todoById.get(id)?.status;
+			return s === "done" || s === "blocked";
+		});
+		if (!allTerminal) continue;
+		const updatedWorker = {
+			...w,
+			status: "completed",
+			epoch: w.epoch + 1,
+			updatedAt: now,
+			finishedAt: now,
+		};
+		if (nextWorkers === workers) nextWorkers = workers.slice();
+		nextWorkers[i] = updatedWorker;
+		completedSelfWorkers.push(cloneWorker(updatedWorker));
+	}
+	return { nextWorkers, completedSelfWorkers };
 }
 
 function ackResolvedAssumptionsForTodos(assumptions, todos, touchedTodoId = null) {
@@ -545,24 +590,28 @@ function validateWorkerTodosBatch(state, rawTodos, { excludeWorkerId = null } = 
 	return ok({ ids: parsed.ids });
 }
 
-export function dispatchWorker(state, { todos, model = null, ownerId = null, now }) {
+export function dispatchWorker(state, { todos, model = null, self = false, toolCallId = null, ownerId = null, now }) {
 	if (model != null && typeof model !== "string") {
 		return failure("INVALID_MODEL", "model must be a string.");
 	}
 	const validated = validateWorkerTodosBatch(state, todos);
 	if (!validated.ok) return validated;
 
+	const isSelf = Boolean(self) || isSelfDispatchModel(model);
+	const cleanToolCallId = trimOrNull(toolCallId);
 	const worker = {
 		id: formatId("W", state.nextWorkerSeq),
 		...(ownerId ? { ownerId } : {}),
-		status: "queued",
+		status: isSelf ? "running" : "queued",
 		todos: validated.ids,
-		model: normalizeModel(model),
-		epoch: 0,
+		model: isSelf ? "self" : normalizeModel(model),
+		...(isSelf ? { self: true } : {}),
+		...(cleanToolCallId ? { dispatchToolCallId: cleanToolCallId } : {}),
+		epoch: isSelf ? 1 : 0,
 		resurrectCount: 0,
 		createdAt: now,
 		updatedAt: now,
-		startedAt: null,
+		startedAt: isSelf ? now : null,
 		finishedAt: null,
 	};
 	const nextState = {
@@ -579,7 +628,7 @@ export function dispatchWorker(state, { todos, model = null, ownerId = null, now
 	return ok({ worker: cloneWorker(worker), nextState });
 }
 
-export function resurrectWorker(state, { id, todos, model = undefined, hasSlot = false, now }) {
+export function resurrectWorker(state, { id, todos, model = undefined, self = undefined, toolCallId = null, hasSlot = false, now }) {
 	const parsedId = parseEntityId(id, "W");
 	if (!parsedId || parsedId.prefix !== "W") {
 		return failure("INVALID_WORKER_ID", `todo_resurrect requires a Worker ID (W-xxx), got "${String(id)}".`);
@@ -599,27 +648,38 @@ export function resurrectWorker(state, { id, todos, model = undefined, hasSlot =
 	const validated = validateWorkerTodosBatch(state, nextTodosInput, { excludeWorkerId: current.id });
 	if (!validated.ok) return validated;
 
+	const nextModel = self === true ? "self" : model === undefined ? current.model : normalizeModel(model);
+	const isSelf =
+		self === true ||
+		(self !== false && (isSelfDispatchModel(nextModel) || (model === undefined && isSelfWorker(current))));
+	const targetStatus = isSelf ? "running" : "queued";
+	const cleanToolCallId = trimOrNull(toolCallId);
+
 	const unchanged =
-		current.status === "queued" &&
+		current.status === targetStatus &&
+		Boolean(current.self) === isSelf &&
 		!hasSlot &&
 		JSON.stringify(current.todos) === JSON.stringify(validated.ids) &&
-		(model === undefined || normalizeModel(model) === current.model);
+		nextModel === current.model;
 	if (unchanged) {
 		return ok({ worker: cloneWorker(current), unchanged: true, nextState: state });
 	}
 
-	const nextModel = model === undefined ? current.model : normalizeModel(model);
 	const updated = {
 		...current,
-		status: "queued",
+		status: targetStatus,
 		todos: validated.ids,
-		model: nextModel,
+		model: isSelf ? "self" : nextModel,
+		...(isSelf ? { self: true } : {}),
+		...(cleanToolCallId ? { dispatchToolCallId: cleanToolCallId } : {}),
 		epoch: current.epoch + 1,
 		resurrectCount: (current.resurrectCount ?? 0) + 1,
-		pendingResume: { kind: "resurrection", at: now },
+		...(isSelf ? { startedAt: current.startedAt ?? now } : { pendingResume: { kind: "resurrection", at: now } }),
 		updatedAt: now,
 		finishedAt: null,
 	};
+	if (!isSelf) delete updated.self;
+	else delete updated.pendingResume;
 	const nextWorkers = state.workers.slice();
 	nextWorkers[idx] = updated;
 	return ok({
@@ -886,6 +946,7 @@ export function enterGlobalPause(state, { reason, emitBlocker = false, workerSta
 	const affectedWorkerIds = [];
 	const pauseQueued = workerStatus === "paused";
 	const nextWorkers = state.workers.map((worker) => {
+		if (isSelfWorker(worker)) return worker;
 		if (worker.status === "running") {
 			affectedWorkerIds.push(worker.id);
 			return {

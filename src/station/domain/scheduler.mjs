@@ -1,6 +1,6 @@
 // Pure FIFO concurrency slot scheduler for `queued` Workers (`W-xxx`).
 
-import { cloneWorker } from "./primitives.mjs";
+import { cloneWorker, isSelfWorker } from "./primitives.mjs";
 
 function fifoCompare(left, right) {
 	if (left.updatedAt !== right.updatedAt) return left.updatedAt - right.updatedAt;
@@ -15,6 +15,7 @@ export function selectWorkerDispatches(state, runningWorkerIds, ownerId = null) 
 
 	const ready = [];
 	for (const worker of state.workers) {
+		if (isSelfWorker(worker)) continue;
 		if (worker.ownerId && worker.ownerId !== ownerId) continue;
 		if (runningWorkerIds.has(worker.id)) continue;
 		if (worker.status === "queued") ready.push(worker);

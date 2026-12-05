@@ -12,9 +12,11 @@ import {
 } from "../domain/tool-document-policy.mjs";
 import {
 	computeToolSelection,
+	goalCompletionDenial,
 	isManagedToolRole,
 	isToolDenied,
 	selectionDrifted,
+	stewardSelfDispatchDenial,
 } from "../domain/tool-gate-policy.mjs";
 import { record } from "./diagnostics.mjs";
 import { invokeTodoFile } from "./todo-protocol.mjs";
@@ -76,9 +78,6 @@ export function installToolGate({
 	function wrap(live, ctx, session, role) {
 		const name = live.name;
 		const description = documentDescription(role, name);
-		if (!description && !isWriteTool(name) && name !== "todo" && name !== "goal") {
-			return false;
-		}
 		if (originals.has(live)) return false;
 
 		const target = session?.extensionRunner && live.runner === session.extensionRunner ? live.tool : live;
@@ -101,6 +100,19 @@ export function installToolGate({
 						if (isToolDenied(activeRole, name)) {
 							return documentError(`${activeRole} cannot call ${name}.`);
 						}
+						const snapshot = protocolFor(ctx)?.engine?.station?.snapshot?.();
+						const goalReason = goalCompletionDenial(name, params, snapshot);
+						if (goalReason) return documentError(goalReason, "GOAL_INCOMPLETE");
+						const selfDispatchReason = stewardSelfDispatchDenial(
+							activeRole,
+							name,
+							params,
+							mode,
+							snapshot,
+							[],
+							{ deferNativeEditInspection: true },
+						);
+						if (selfDispatchReason) return documentError(selfDispatchReason, "DISPATCH_REQUIRED");
 						const reason = documentDenial(identity, name, params, mode);
 						if (reason) return documentError(reason);
 
@@ -114,7 +126,11 @@ export function installToolGate({
 						const virtual = hasTodoTarget(name, params, mode);
 						const route = () =>
 							virtual
-								? invokeTodoFile(protocolFor(ctx), identity, name, params, invoke, mode)
+								? invokeTodoFile(protocolFor(ctx), identity, name, params, invoke, mode, {
+										toolCallId: id,
+										ctx: toolCtx ?? ctx,
+										session,
+									})
 								: isWriteTool(name)
 									? lock(params, () => invoke(params))
 									: invoke(params);
@@ -164,6 +180,15 @@ export function installToolGate({
 			...inspection.paths,
 			...inspection.fileOps.flatMap(({ path: p, to }) => (to ? [p, to] : [p])),
 		].map(unwrapPath);
+		const selfDispatchReason = stewardSelfDispatchDenial(
+			identity.role,
+			"edit",
+			params,
+			mode,
+			protocolFor(ctx)?.engine?.station?.snapshot?.(),
+			paths,
+		);
+		if (selfDispatchReason) return documentError(selfDispatchReason, "DISPATCH_REQUIRED");
 		const reason = documentDenial(identity, "edit", params, mode, paths);
 		if (reason) return documentError(reason);
 		const operands = new Set(todoTargets("edit", params, mode));
@@ -254,6 +279,19 @@ export function installToolGate({
 		const name = event.toolName;
 		const mode = editModes.get(ctx.sessionManager ?? ctx)?.();
 		if (isToolDenied(role, name)) return { block: true, reason: `${role} cannot call ${name}.` };
+		const snapshot = protocolFor(ctx)?.engine?.station?.snapshot?.();
+		const goalReason = goalCompletionDenial(name, event.input, snapshot);
+		if (goalReason) return { block: true, reason: goalReason };
+		const selfDispatchReason = stewardSelfDispatchDenial(
+			role,
+			name,
+			event.input,
+			mode,
+			snapshot,
+			[],
+			{ deferNativeEditInspection: true },
+		);
+		if (selfDispatchReason) return { block: true, reason: selfDispatchReason };
 		const reason = documentDenial(identity, name, event.input, mode);
 		if (reason) return { block: true, reason };
 		if (!synced.has(name)) {

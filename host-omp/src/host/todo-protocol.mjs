@@ -20,6 +20,7 @@ import {
 	translateToolPaths,
 	unwrapPath,
 } from "../domain/tool-document-policy.mjs";
+import { shakeCompletedSelfWorkers } from "./shake.mjs";
 
 const LINE_RANGE = "(?:\\d+(?:-\\d*|\\+\\d+)?|-\\d+)";
 const LINE_SELECTOR = `${LINE_RANGE}(?:,${LINE_RANGE})*`;
@@ -74,7 +75,15 @@ function aliasHashlineResult(out, aliases) {
 	};
 }
 
-export async function invokeTodoFile({ engine, subscriberId, sessionKey }, identity, name, params, invoke, mode) {
+export async function invokeTodoFile(
+	{ engine, subscriberId, sessionKey },
+	identity,
+	name,
+	params,
+	invoke,
+	mode,
+	hostContext = {},
+) {
 	const station = engine.station;
 	const caller = {
 		role: identity.role,
@@ -82,6 +91,17 @@ export async function invokeTodoFile({ engine, subscriberId, sessionKey }, ident
 		epoch: identity.epoch ?? null,
 		subscriberId: subscriberId ?? identity.subscriberId ?? null,
 		sessionKey: sessionKey ?? identity.workerId ?? identity.role,
+	};
+	const maybeShake = async (completedSelfWorkers) => {
+		if (!Array.isArray(completedSelfWorkers) || completedSelfWorkers.length === 0) return null;
+		return shakeCompletedSelfWorkers({
+			completedSelfWorkers,
+			doneToolCallId: hostContext.toolCallId ?? null,
+			snapshot: station.snapshot(),
+			ctx: hostContext.ctx ?? null,
+			session: hostContext.session ?? null,
+			agent: hostContext.session?.agent ?? hostContext.ctx?.agent ?? null,
+		});
 	};
 
 	if (name === "read") {
@@ -103,11 +123,13 @@ export async function invokeTodoFile({ engine, subscriberId, sessionKey }, ident
 		const rawPath = typeof params?.path === "string" ? unwrapPath(params.path).trim() : "";
 		const res = station.writeUri(rawPath, params?.content ?? "", caller);
 		if (!res.ok) return documentError(res.message, res.code);
+		const shaken = await maybeShake(res.completedSelfWorkers);
 		return result(res.text, {
 			uri: res.uri,
 			entityId: res.entityId,
 			staged: res.staged,
 			newlyReady: res.newlyReady,
+			...(shaken && shaken.shakenCount > 0 ? { shaken } : {}),
 		});
 	}
 
@@ -125,10 +147,12 @@ export async function invokeTodoFile({ engine, subscriberId, sessionKey }, ident
 				caller,
 			);
 			if (!res.ok) return documentError(res.message, res.code);
+			const shaken = await maybeShake(res.completedSelfWorkers);
 			return result(res.text, {
 				uri: res.uri,
 				entityId: res.entityId,
 				newlyReady: res.newlyReady,
+				...(shaken && shaken.shakenCount > 0 ? { shaken } : {}),
 			});
 		}
 
@@ -161,12 +185,17 @@ export async function invokeTodoFile({ engine, subscriberId, sessionKey }, ident
 			const out = await invoke(translated);
 			if (out?.isError) return out;
 
+			const completedSelfWorkers = [];
 			for (const { uri, tempFile, before } of mapping.values()) {
 				const after = await fs.readFile(tempFile, "utf8");
 				if (after === before) continue;
 				const writeRes = station.writeUri(uri, after, caller);
 				if (!writeRes.ok) return documentError(writeRes.message, writeRes.code);
+				if (Array.isArray(writeRes.completedSelfWorkers)) {
+					completedSelfWorkers.push(...writeRes.completedSelfWorkers);
+				}
 			}
+			await maybeShake(completedSelfWorkers);
 			return aliasHashlineResult(out, aliases);
 		} finally {
 			await fs.rm(tempRoot, { recursive: true, force: true }).catch(() => {});

@@ -45,9 +45,27 @@ describe("todo:// virtual whiteboard rules", () => {
 		expect(yaml1.ok).toBe(true);
 		expect(yaml1.text).toBe("key: First sentence.\nvalue: Build base module\n");
 
-		// T-002 has unfinished depend: [T-001]; once T-001 is marked done, depend disappears from YAML!
+		// Marking an undispatched Todo done is rejected (explicit dispatch required even for self-assigned work)
+		expect(station.writeUri("todo://T-001/status", "done", { role: "steward" }).code).toBe("DISPATCH_REQUIRED");
+
+		// Explicitly self-dispatch T-001 -> W-001 runs inline without launching a background worker
+		const selfDisp = station.executeDispatch({ todos: ["T-001"], model: "self" }, { toolCallId: "call-disp-1" });
+		expect(selfDisp.ok).toBe(true);
+		expect(selfDisp.worker).toMatchObject({
+			id: "W-001",
+			status: "running",
+			self: true,
+			model: "self",
+			dispatchToolCallId: "call-disp-1",
+		});
+
+		// T-002 has unfinished depend: [T-001]; once T-001 is marked done, W-001 auto-completes and depend disappears from YAML!
 		expect(station.readUri("todo://T-002/depend", { role: "steward" }).text).toBe("T-001");
-		expect(station.writeUri("todo://T-001/status", "done", { role: "steward" }).newlyReady).toEqual(["T-002"]);
+		const doneRes = station.writeUri("todo://T-001/status", "done", { role: "steward" });
+		expect(doneRes.newlyReady).toEqual(["T-002"]);
+		expect(doneRes.completedSelfWorkers).toHaveLength(1);
+		expect(doneRes.completedSelfWorkers[0]).toMatchObject({ id: "W-001", status: "completed", self: true });
+		expect(station.snapshot().workers[0].status).toBe("completed");
 		expect(station.readUri("todo://T-002/depend", { role: "steward" }).text).toBe("");
 		expect(station.readUri("todo://T-002", { role: "steward" }).text).toBe("key:\n  - T-001\nvalue: Build consumer on first\n");
 	});

@@ -28,7 +28,18 @@ export function trimOrNull(value) {
 export function normalizeModel(value) {
 	const trimmed = trimOrNull(value);
 	if (!trimmed || trimmed.toLowerCase() === "default") return null;
+	if (isSelfDispatchModel(trimmed)) return "self";
 	return trimmed;
+}
+
+export function isSelfDispatchModel(value) {
+	if (typeof value !== "string") return false;
+	const norm = value.trim().toLowerCase();
+	return norm === "self" || norm === "steward";
+}
+
+export function isSelfWorker(worker) {
+	return Boolean(worker && (worker.self === true || isSelfDispatchModel(worker.model)));
 }
 
 export function ok(data = {}) {
@@ -178,6 +189,8 @@ export function cloneWorker(worker) {
 	return {
 		...worker,
 		todos: Array.isArray(worker.todos) ? [...worker.todos] : [],
+		...(worker.self ? { self: true } : {}),
+		...(worker.dispatchToolCallId ? { dispatchToolCallId: worker.dispatchToolCallId } : {}),
 		...(worker.sessionRef ? { sessionRef: { ...worker.sessionRef } } : {}),
 		...(worker.contextManifest ? { contextManifest: { ...worker.contextManifest } } : {}),
 		...(worker.contextUsage ? { contextUsage: { ...worker.contextUsage } } : {}),

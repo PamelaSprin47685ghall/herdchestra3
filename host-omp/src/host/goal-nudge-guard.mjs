@@ -7,9 +7,16 @@ export function shouldSuppressGoalNudge(snapshot) {
 	if (snapshot.runningCount > 0) return true;
 	if (snapshot.enginePaused || snapshot.globalPause) return false;
 	const c = snapshot.counts ?? {};
+	const hasSubagentWorker = Array.isArray(snapshot.workers)
+		? snapshot.workers.some(
+				(w) =>
+					(w.status === "queued" || w.status === "running") &&
+					!w.self &&
+					String(w.model ?? "").trim().toLowerCase() !== "self",
+			)
+		: Boolean(c.workersQueued || c.workersRunning);
 	return Boolean(
-		c.workersQueued ||
-			c.workersRunning ||
+		hasSubagentWorker ||
 			snapshot.steward?.state === "WAKING" ||
 			snapshot.assumptions?.some((item) => !item.presented),
 	);

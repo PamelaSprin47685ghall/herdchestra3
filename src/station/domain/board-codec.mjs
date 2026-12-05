@@ -25,6 +25,7 @@ import {
 	failure,
 	isNonEmptyString,
 	isPlainObject,
+	isSelfDispatchModel,
 	normalizeModel,
 	ok,
 	parseEntityId,
@@ -205,18 +206,22 @@ export function deserializeBoardSnapshot(raw, { limitsOverride = null, now = 0, 
 		}
 		if (seenWorkers.has(id.id)) return failure("INVALID_BOARD", `Duplicate worker id "${id.id}".`);
 		seenWorkers.add(id.id);
+		const isSelf = Boolean(w.self) || isSelfDispatchModel(w.model);
 		const isActive = w.status === "queued" || w.status === "running";
-		const recoverToPaused = !wasPaused && isActive;
-		const recoverToQueued = wasPaused && w.status === "running";
+		const recoverToPaused = !isSelf && !wasPaused && isActive;
+		const recoverToQueued = !isSelf && wasPaused && w.status === "running";
 		const isOrphan = recoverToPaused || recoverToQueued;
 		if (isOrphan) recoveredWorkerIds.push(id.id);
-		const recoveredStatus = recoverToPaused ? "paused" : recoverToQueued ? "queued" : w.status;
+		const recoveredStatus = recoverToPaused ? "paused" : recoverToQueued ? "queued" : (isSelf && w.status === "queued" ? "running" : w.status);
+		const dispatchToolCallId = trimOrNull(w.dispatchToolCallId);
 		workers.push({
 			id: id.id,
 			...(w.ownerId ? { ownerId: w.ownerId } : {}),
 			status: recoveredStatus,
 			todos: Array.isArray(w.todos) ? w.todos.filter((x) => typeof x === "string") : [],
-			model: normalizeModel(w.model),
+			model: isSelf ? "self" : normalizeModel(w.model),
+			...(isSelf ? { self: true } : {}),
+			...(dispatchToolCallId ? { dispatchToolCallId } : {}),
 			epoch: nonNegInt(w.epoch, 0) + (isOrphan ? 1 : 0),
 			resurrectCount: nonNegInt(w.resurrectCount, 0),
 			...(isPlainObject(w.sessionRef) ? { sessionRef: { ...w.sessionRef } } : {}),
