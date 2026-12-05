@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.3.0 - 2026-12-05
+
+- **Steward gains the full Worker toolset plus `goal`**: Steward inherits repository `read`/`edit`/`write`, shell, search/LSP, and configured MCP tools alongside `goal` and its `todo_*` orchestration tools (only conflicting native `todo`/`task` and Worker-only `todo_side` stay denied), so it can either dispatch parallel `W-xxx` Workers or self-assign and execute ready `T-xxx` Todos directly, always explicitly writing `todo://T-xxx/status` = `done` upon completion. Steward tool selection now preserves the session-level active tool inventory as its basis and keeps `todo_dispatch`/`todo_resurrect`/`todo_cancel`/`todo_ack` guaranteed whenever registered.
+- **Single-pass ownership & decisive settlement**: Steward and Worker prompts reworked toward front-loaded rigor—crisp acceptance boundaries in `T-xxx` `/value`, one Worker pass owning execution and proof, and Steward settling `A-xxx` directly on concrete evidence instead of spinning up separate verification passes.
+- **Serialized per-agent runs & resurrection safety**: overlapping runs on one `agentId` await the prior run before starting, and abort cleanup only releases/disposes the native session when no newer run (e.g. `todo_resurrect`) has claimed ownership, fixing resurrection losing its session to stale abort disposal.
+- **Ready-frontier nudges**: non-interactive Steward is nudged when ready frontier Todos sit unattended (not only on unacked Assumptions), and nudge wakes now carry the frontier IDs themselves.
+
 ## 4.2.1 - 2026-12-05
 
 - **Steward orchestration & communication guidance**: add engineering stance, parallel slicing and CPS forward-driving, evidence-led verification, clean-repository discipline, prose clarity, and focused `ask` guidance to Steward's system prompt.
